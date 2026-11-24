@@ -24,7 +24,7 @@ std::mutex mutex;
 MemoState state;
 bool loaded = false;
 std::atomic<uint32_t> revision{1};
-std::atomic<bool> busy{false}, stop_audio{false};
+std::atomic<bool> busy{false}, recording_audio{false}, reminder_audio{false}, released{false};
 
 void Notice(const std::string& text) {
     state.notice = text;
@@ -46,6 +46,20 @@ int LocalDate(time_t t) {
     if (t <= 0 || !localtime_r(&t,&local) || local.tm_year < 120 || local.tm_year > 199) return 0;
     return (local.tm_year+1900)*10000 + (local.tm_mon+1)*100 + local.tm_mday;
 }
+void PowerDownAudio() {
+    Application::GetInstance().Schedule([] { Application::GetInstance().PowerDownUnusedAudio(); });
+}
+
+void SetActivity(Activity activity) {
+    std::lock_guard lock(mutex);
+    state.activity = activity;
+    ++revision;
+}
+
+void ReleaseMicrophone() {
+    if (recording_audio.exchange(false)) PowerDownAudio();
+}
+
 std::string Record(Memo& memo) {
     size_t total = 0, used = 0;
     if (esp_spiffs_info("assets",&total,&used)!=ESP_OK || total <= used) return "无法读取可用空间";
@@ -60,75 +74,89 @@ std::string Record(Memo& memo) {
     size_t samples = 0;
     constexpr size_t block = 320;
     bool ok = codec->input_enabled();
-    while (ok && samples < limit && !stop_audio.load()) {
+    if (ok && !released.load()) Board::GetInstance().FlashActivityLed();
+    while (ok && samples < limit && !released.load()) {
         const auto n = std::min(block, limit-samples);
         ok = codec->ReadPcm(reinterpret_cast<int16_t*>(buffer.get())+samples,n);
         if (ok) samples += n;
     }
     codec->EnableInput(false);
+    ReleaseMicrophone();
     if (!ok) return "麦克风读取失败";
     if (samples < store::kRate/10) return "录音太短，未保存";
+    SetActivity(Activity::Saving);
     memo.duration_ms = samples*1000/store::kRate;
     if (!store::SaveAudio(memo,buffer.get(),samples*2)) return "保存失败，请检查可用空间";
     return {};
 }
-std::string Playback(const int16_t* pcm, size_t size) {
-    if (stop_audio.load()) return {};
-    auto* codec = Board::GetInstance().GetAudioCodec();
-    if (!codec || codec->input_enabled() || codec->output_enabled()) return "音频正在使用，请稍后重试";
-    codec->EnableOutput(true);
-    bool ok = codec->output_enabled();
-    size_t sent = 0;
-    while (ok && sent<size && !stop_audio.load()) {
-        const int count = std::min<size_t>(320,size-sent);
-        ok = codec->WritePcm(pcm+sent,count);
-        sent += count;
+bool Connected(const ProviderConfig& config) {
+    if (config.allow_lan_mock || WifiManager::GetInstance().IsConnected()) return true;
+    SetActivity(Activity::Connecting);
+    if (!Application::GetInstance().RequestVoiceConnection()) return false;
+    for (int i = 0; i < 40; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (WifiManager::GetInstance().IsConnected()) return true;
     }
-    // The final samples may still be in the I2S DMA descriptors.
-    if (ok && !stop_audio.load()) vTaskDelay(pdMS_TO_TICKS(100));
-    codec->EnableOutput(false);
-    return ok ? "" : "扬声器播放失败";
+    return false;
 }
-std::string CloudAction(Activity action, Memo& memo, planner::Task& draft) {
-    ProviderConfig config;
-    std::string error;
-    if (!LoadProviderConfig(config,error)) return error.empty() ? "请先配置语音服务" : error;
-    if (!config.allow_lan_mock && !WifiManager::GetInstance().IsConnected()) return "请先在设置中连接 Wi-Fi";
-    if (action == Activity::Transcribing) {
-        store::Buffer wav;
-        size_t bytes = 0;
-        if (!store::LoadAudio(memo,wav,bytes)) return "无法读取录音";
-        if (!Transcribe(config,wav.get(),bytes,memo.transcript,error)) return error.empty() ? "转写失败" : error;
-        if (!store::SaveTranscript(memo,memo.transcript)) return "转写未能保存";
-    } else if (action == Activity::Extracting) {
-        const int date = LocalDate(memo.created);
-        if (!date) return "录音时未校时，请手动新建待办";
-        if (!ExtractTask(config,memo.transcript,date,draft,error)) return error.empty() ? "未生成明确的待办" : error;
+
+std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::Task>& added) {
+    // If power was lost between committing the tasks and unlinking the
+    // request, cleanup on retry needs neither network access nor another model call.
+    std::vector<planner::Task> tasks;
+    if (!planner::ReadTasks(tasks)) return "日程存储不可用，请重试";
+    const bool already_added = std::any_of(tasks.begin(), tasks.end(), [&](const planner::Task& task) {
+        return task.source_memo == memo.id;
+    });
+    if (already_added) {
+        for (const auto& task : tasks) if (task.source_memo == memo.id) added.push_back(task);
+        saved_notice = "事项已在日程中";
     } else {
-        std::vector<std::string_view> phrases;
-        if (!SplitSpeechText(memo.transcript,phrases)) return "朗读文本无效";
-        for (const auto phrase : phrases) {
-            if (stop_audio.load()) break;
-            std::vector<int16_t> pcm;
-            if (!Synthesize(config,std::string(phrase),pcm,error)) return error.empty() ? "语音合成失败" : error;
-            if (pcm.empty()) return "没有可播报的音频";
-            error = Playback(pcm.data(),pcm.size());
-            if (!error.empty()) return error;
+        // Older firmware saved both text and WAV. Migrate these only upon
+        // explicit processing, just like queued recordings created offline.
+        if (!memo.transcript.empty() && !store::RetainTranscript(memo, memo.transcript))
+            return "转写保存失败，请重试";
+        ProviderConfig config;
+        std::string error;
+        if (!LoadProviderConfig(config, error)) return error.empty() ? "请先配置语音服务" : error;
+        if (!Connected(config)) return "已暂存，联网后选择重试";
+        if (memo.transcript.empty()) {
+            SetActivity(Activity::Transcribing);
+            store::Buffer wav;
+            size_t bytes = 0;
+            if (!store::LoadAudio(memo, wav, bytes)) return "无法读取暂存录音";
+            std::string text;
+            if (!Transcribe(config, wav.get(), bytes, text, error)) return error.empty() ? "转写失败" : error;
+            if (!store::RetainTranscript(memo, text)) return "转写保存失败，请重试";
+            memo.transcript = std::move(text);
         }
+
+        SetActivity(Activity::Extracting);
+        struct tm local{};
+        time_t recorded = memo.created;
+        const int date = LocalDate(recorded);
+        if (!date || !localtime_r(&recorded, &local)) return "录音时未校时，可查看文字后手动添加";
+        tasks.clear();
+        if (!ExtractTasks(config, memo.transcript, date, tasks, error, local.tm_hour * 60 + local.tm_min))
+            return error.empty() ? "时间不明确，请重新录制或手动添加" : error;
+        const auto result = planner::AddMemoTasks(memo.id, tasks);
+        if (result != planner::Result::Saved)
+            return result == planner::Result::Full ? "日程已满，清理后重试" : "事项写入失败，请重试";
+        saved_notice = tasks.size() == 1 ? "已加入日程 · " + tasks.front().title
+                                      : "已加入日程 · 共 " + std::to_string(tasks.size()) + " 项";
+        added = std::move(tasks);
     }
-    return {};
+    return store::Remove(memo) ? "" : "事项已保存，暂存清理待重试";
 }
 
 void Work(void*) {
-    // Run the work in a function scope that releases its C++ objects before
-    // deleting the FreeRTOS task (vTaskDelete does not unwind C++ locals).
     [] {
-        Activity action;
         Memo memo;
+        bool recording;
         {
             std::lock_guard lock(mutex);
-            action = state.activity;
-            if (action == Activity::Recording) {
+            recording = state.activity == Activity::Recording;
+            if (recording) {
                 memo.id = state.active_id;
                 const auto now = time(nullptr);
                 memo.created = LocalDate(now) ? now : 0;
@@ -136,69 +164,72 @@ void Work(void*) {
                 memo = *Find(state.active_id);
             }
         }
-        planner::Task draft;
+
         std::string error;
-        if (action == Activity::Recording) {
+        if (recording) {
             error = Record(memo);
-        } else if (action == Activity::Playing) {
-            store::Buffer wav;
-            size_t bytes = 0;
-            if (!store::LoadAudio(memo,wav,bytes)) error = "无法读取录音";
-            else error = Playback(reinterpret_cast<const int16_t*>(wav.get()+44),(bytes-44)/2);
-        } else {
-            error = CloudAction(action,memo,draft);
+            ReleaseMicrophone();  // Also release if setup failed before opening the codec.
+            if (error.empty()) {
+                std::lock_guard lock(mutex);
+                state.memos.insert(state.memos.begin(), memo);
+                state.activity = Activity::Transcribing;
+                ++revision;
+            }
         }
+        std::string saved_notice;
+        std::vector<planner::Task> added;
+        if (error.empty()) error = Process(memo, saved_notice, added);
         std::lock_guard lock(mutex);
-        if (!error.empty()) Notice(error);
-        else if (action == Activity::Recording) {
-            state.memos.insert(state.memos.begin(),std::move(memo));
-            Notice("录音已保存");
-        } else if (action == Activity::Transcribing) {
-            Find(memo.id)->transcript = std::move(memo.transcript);
-            Notice("转写已保存");
-        } else if (action == Activity::Extracting) {
-            state.draft_id = memo.id;
-            state.draft = std::move(draft);
-            Notice("请核对日期、时间和标题");
-        } else {
-            Notice(stop_audio.load() ? "已停止播放" : "播放结束");
+        auto item = Find(memo.id);
+        if (item != state.memos.end()) {
+            if (error.empty()) state.memos.erase(item);
+            else {
+                item->transcript = std::move(memo.transcript);
+                // Reconcile a published .req if source unlink failed partway.
+                loaded = false;
+            }
+        }
+        if (!added.empty()) {
+            state.added = std::move(added);
+            state.last_saved_memo = memo.id;
         }
         state.activity = Activity::Idle;
         state.active_id = 0;
+        Notice(error.empty() ? saved_notice : error);
         busy.store(false);
-    }();
-    Application::GetInstance().Schedule([] { Application::GetInstance().PowerDownUnusedAudio(); });
+    }();  // Destroy PSRAM buffers, tasks and strings before deleting the FreeRTOS task.
     vTaskDelete(nullptr);
 }
 
-bool Start(Activity action, uint32_t id) {
+bool Start(bool recording, uint32_t id) {
     std::lock_guard lock(mutex);
     if (busy.load() || !Load()) return false;
     if (FactoryTestService::Instance().IsRunning()) { Notice("工厂自检正在使用音频"); return false; }
-    if (action == Activity::Recording) {
-        if (state.memos.size() >= store::kMaxMemos) { Notice("备忘已满，请先删除一条"); return false; }
-        do { id = esp_random(); } while (!id || Find(id)!=state.memos.end());
-    } else {
-        const auto item = Find(id);
-        if (item==state.memos.end()) { Notice("找不到这条录音"); return false; }
-        if (action==Activity::Transcribing && !item->transcript.empty()) { Notice("已有转写文本"); return false; }
-        if ((action==Activity::Extracting || action==Activity::Speaking) && item->transcript.empty()) {
-            Notice("请先转写这条录音"); return false;
-        }
+    if (recording) {
+        if (reminder_audio.load()) { Notice("正在播放提醒，播完后再按住录音"); return false; }
+        if (state.memos.size() >= store::kMaxMemos) { Notice("待处理已满，请先处理或删除"); return false; }
+        std::vector<planner::Task> tasks;
+        if (!planner::ReadTasks(tasks)) { Notice("日程存储不可用，请重试"); return false; }
+        // A deleted recording can still own a live task. Reusing its ID
+        // would make a genuinely new dictation look like a committed retry.
+        do { id = esp_random(); }
+        while (!id || Find(id) != state.memos.end() ||
+               std::any_of(tasks.begin(), tasks.end(), [id](const planner::Task& t) { return t.source_memo == id; }));
+        recording_audio.store(true);
+        released.store(false);
+    } else if (Find(id) == state.memos.end()) {
+        Notice("找不到这条暂存");
+        return false;
     }
-    // Listening to the source is part of reviewing a suggestion. Only a new
-    // extraction supersedes it. A failed replacement cannot confirm stale text.
-    if (action == Activity::Extracting) {
-        state.draft_id = 0;
-        state.draft = {};
-    }
-    state.activity = action;
+    state.activity = recording ? Activity::Recording : Activity::Extracting;
     state.active_id = id;
-    stop_audio.store(false);
+    state.last_saved_memo = 0;
+    state.added.clear();
     busy.store(true);
     Notice("");
-    if (xTaskCreate(Work,"voice_memo",12*1024,nullptr,4,nullptr)==pdPASS) return true;
+    if (xTaskCreate(Work, "voice_memo", 12 * 1024, nullptr, 4, nullptr) == pdPASS) return true;
     busy.store(false);
+    recording_audio.store(false);
     state.activity = Activity::Idle;
     state.active_id = 0;
     Notice("无法启动语音任务");
@@ -208,19 +239,24 @@ bool Start(Activity action, uint32_t id) {
 
 MemoState GetMemoState() { std::lock_guard lock(mutex); Load(); return state; }
 uint32_t MemoRevision() { return revision.load(); }
-bool MemoBusy() { return busy.load(); }
-bool StartRecording() { return Start(Activity::Recording,0); }
-bool PlayMemo(uint32_t id) { return Start(Activity::Playing,id); }
-bool TranscribeMemo(uint32_t id) { return Start(Activity::Transcribing,id); }
-bool ExtractMemo(uint32_t id) { return Start(Activity::Extracting,id); }
-bool SpeakMemo(uint32_t id) { return Start(Activity::Speaking,id); }
-void StopAudio() { stop_audio.store(true); }
-void CancelDraft() {
+bool MemoBusy() { return busy.load() || reminder_audio.load(); }
+bool RecordingAudioActive() { return recording_audio.load(); }
+bool AudioInUse() { return recording_audio.load() || reminder_audio.load(); }
+bool StartRecording() { return Start(true, 0); }
+void FinishRecording() { released.store(true); }
+bool RetryMemo(uint32_t id) { return Start(false, id); }
+
+bool TryClaimReminderAudio() {
     std::lock_guard lock(mutex);
-    state.draft = {};
-    state.draft_id = 0;
-    Notice("");
+    if (AudioInUse() || FactoryTestService::Instance().IsRunning()) return false;
+    reminder_audio.store(true);
+    return true;
 }
+void ReleaseReminderAudio() {
+    reminder_audio.store(false);
+    PowerDownAudio();
+}
+
 bool DeleteMemo(uint32_t id) {
     std::lock_guard lock(mutex);
     if (busy.load() || !Load()) return false;
@@ -228,28 +264,11 @@ bool DeleteMemo(uint32_t id) {
     if (it == state.memos.end()) return false;
     if (!store::Remove(*it)) {
         loaded = false;
-        Notice("删除失败，请重试"); return false;
+        Notice("删除失败，请重试");
+        return false;
     }
     state.memos.erase(it);
-    if (state.draft_id == id) { state.draft_id=0; state.draft={}; }
-    Notice("备忘已删除");
-    return true;
-}
-bool ConfirmDraft(uint32_t id) {
-    std::lock_guard lock(mutex);
-    if (busy.load() || !id || state.draft_id!=id) return false;
-    auto draft = state.draft;
-    draft.source_memo = id;
-    std::vector<planner::Task> existing;
-    uint32_t version;
-    if (!planner::ReadTasks(existing,&version)) { Notice("日程存储不可用"); return false; }
-    const auto result = planner::ChangeTask(planner::Operation::Add,draft,version);
-    if (result!=planner::Result::Saved) {
-        Notice(result==planner::Result::Full ? "日程已满" : "保存失败，请重试"); return false;
-    }
-    state.draft_id = 0;
-    state.draft = {};
-    Notice("已加入日程");
+    Notice("暂存已删除");
     return true;
 }
 }  // namespace voice

@@ -69,7 +69,8 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
 
 The recording checks cover WAV headers and PCM bytes after reopening,
 recording length and count limits, concurrent scans and writes, transcript
-retry, recovery from a bad WAV or transcript, filesystem read errors, removal
+retry, publication of a standalone transcript before removing the WAV, recovery
+from a bad WAV or transcript, filesystem read errors, removal
 after an interrupted delete and preservation of unrelated files.
 
 ## Voice provider contract
@@ -85,6 +86,35 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
 ```
 
 The contract tests check the completion envelope, UTF-8, JSON types and duplicate
-keys, civil dates and times, audio headers, and provider configuration. To exercise
+keys, interval boundaries, all-or-nothing batch parsing, civil dates and times,
+audio headers, and provider configuration. To exercise
 the same protocol on a device, run `tests/voice_mock_server.py` on a computer
 using the [local mock walkthrough](../../docs/deepseek-voice-memos.md#用本地模拟服务验证).
+
+## Reminder scheduling and cache
+
+From `firmware/`, run the cross-year, overlapping reminders, cache priority,
+capacity, corruption and G.711 audio checks in a private temporary directory.
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
+  -DREMINDER_DIRECTORY='"."' -I main tests/reminder_test.cc \
+  main/common/reminder_schedule.cc main/common/reminder_cache.cc main/common/planner.cc \
+  -o /tmp/note4c_reminder_test
+/tmp/note4c_reminder_test
+```
+
+## Timed reminders and offline audio
+
+From `firmware/`, run the deadline, PCM companding and flash-cache checks.
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
+  -DREMINDER_DIRECTORY='"."' -I main tests/reminder_test.cc main/common/planner.cc \
+  main/common/reminder_schedule.cc main/common/reminder_cache.cc -o /tmp/note4c_reminder_test
+/tmp/note4c_reminder_test
+```
+
+The fixture covers a cross-year overnight event containing two simultaneous
+point reminders, the 24-hour prefetch boundary, the late-delivery limit, silent
+all-day and completed items, file quotas and offline audio integrity.

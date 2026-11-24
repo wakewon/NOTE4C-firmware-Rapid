@@ -13,7 +13,8 @@ R"VOICE(<!doctype html>
 </section><section><h2>整理为待办</h2><label for="chat">对话服务地址</label><input id="chat" type="url" required maxlength="240" autocapitalize="none" spellcheck="false">
 <label for="model">对话模型</label><input id="model" required maxlength="96" autocapitalize="none" spellcheck="false">
 <div id="chatSecret"><label><input id="share" type="checkbox"> 同一服务共用语音密钥</label><label for="chatKey">对话 API 密钥</label><input id="chatKey" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></div>
-</section><small>密钥只写入设备。地址相同时留空会保留原密钥。更改地址请重新填写。设备本机 Flash 的保护取决于其加密配置。</small>
+</section><section><h2>到期提醒</h2><label><input id="cacheReminders" type="checkbox"> 预先合成提醒语音</label>
+<small>联网时，设备会把未来 24 小时内有时刻的事项标题和时间发给语音服务，包括网页添加的事项。缓存可供断网播放。关闭后，到点使用本机提示音。</small></section><small>密钥只写入设备。地址相同时留空会保留原密钥。更改地址请重新填写。设备本机 Flash 的保护取决于其加密配置。</small>
 <p class="actions"><button id="save" class="primary" type="submit">保存配置</button><button id="clear" type="button">清除配置和密钥</button></p>
 </form></main><script>
 'use strict';
@@ -30,6 +31,7 @@ function sync(){
 }
 function loadFields(j){
   saved=j;token=j.csrf;
+  el('cacheReminders').checked=j.cache_reminders;
   el('mode').value=j.mock?'mock':'cloud';el('audio').value=j.audio_base;el('chat').value=j.chat_base;el('model').value=j.chat_model;
   el('audioKey').value='';el('chatKey').value='';
   el('audioKey').placeholder=j.has_audio_key?'已设置，留空保留':'填写 API 密钥';
@@ -61,7 +63,7 @@ async function write(body,message){
 }
 el('form').onsubmit=e=>{
   e.preventDefault();const mock=el('mode').value==='mock';
-  write({op:'save',mock,audio_base:el('audio').value.trim(),chat_base:el('chat').value.trim(),chat_model:el('model').value.trim(),audio_key:mock?'':el('audioKey').value,chat_key:mock||el('share').checked?'':el('chatKey').value,use_audio_key:!mock&&el('share').checked},'配置已保存到设备');
+  write({op:'save',mock,cache_reminders:el('cacheReminders').checked,audio_base:el('audio').value.trim(),chat_base:el('chat').value.trim(),chat_model:el('model').value.trim(),audio_key:mock?'':el('audioKey').value,chat_key:mock||el('share').checked?'':el('chatKey').value,use_audio_key:!mock&&el('share').checked},'配置已保存到设备');
 };
 el('clear').onclick=()=>{if(confirm('清除本机的语音配置及两项密钥？'))write({op:'clear'},'语音配置已清除')};
 load('').catch(()=>{el('result').textContent='设备未响应，请检查热点连接后刷新。'});

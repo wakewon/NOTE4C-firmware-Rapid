@@ -14,6 +14,7 @@ a{color:inherit;text-underline-offset:4px}
 form{margin:22px 0 18px;padding:18px;background:#fffdf8;border:1px solid #d2cabd;border-top:4px solid #ab3027}
 label{display:block;margin:10px 0 0;font-size:14px;font-weight:600}
 .dates{align-items:end;flex-wrap:wrap}.dates label{flex:1;min-width:140px}
+[hidden]{display:none!important}
 input,button{font:inherit;color:inherit}
 input:not([type=checkbox]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
 button{background:#fffdf8;border:1px solid #a99f90;border-radius:3px;padding:6px 12px;cursor:pointer}
@@ -25,12 +26,15 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 #status{min-height:1.5em;color:#852820;font-size:14px}footer{margin-top:25px;border-top:1px solid #d2cabd;padding-top:12px}
 </style></head><body><main>
 <header><h1>日程手册</h1><nav aria-label="设备管理"><a href="/">设备首页</a><a href="/gallery">相册传图</a></nav></header>
-<form id="editor"><h2 id="form-title">添加待办</h2>
+<form id="editor"><h2 id="form-title">添加事项</h2>
 <label>事项<input id="title" type="text" required maxlength="120" autocomplete="off" placeholder="待办内容"></label>
 <div class="dates"><label>日期<input id="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
-<label>时间（留空为全天）<input id="time" type="time"></label></div>
-<div class="actions"><button id="save" class="primary" type="submit" disabled>保存待办</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
-<div class="summary"><h2>全部待办</h2><button id="reload">刷新</button></div>
+<label><span id="time-label">提醒时间（留空为全天）</span><input id="time" type="time"></label></div>
+<label><input id="interval" type="checkbox" aria-controls="ends"> 设置结束时间</label>
+<div id="ends" class="dates" hidden><label>结束日期<input id="end-date" type="date" min="0001-01-01" max="9999-12-31"></label>
+<label>结束时间<input id="end-time" type="time"></label></div>
+<div class="actions"><button id="save" class="primary" type="submit" disabled>保存事项</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
+<div class="summary"><h2>全部事项</h2><button id="reload">刷新</button></div>
 <p id="status" role="status" aria-live="polite"></p><div id="tasks"></div>
 <footer><button id="clock">用手机校时</button> <small>设备使用 UTC+8</small></footer>
 </main><script>
@@ -44,16 +48,29 @@ function dateText(date){
 function timeText(minutes){
   return minutes<0?'':String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
 }
+function updateInterval(){
+  const active=el('interval').checked;
+  el('ends').hidden=!active;
+  el('time-label').textContent=active?'开始时间':'提醒时间（留空为全天）';
+  el('time').required=active;
+  el('end-date').required=active;
+  el('end-time').required=active;
+  if(active&&!el('end-date').value)el('end-date').value=el('date').value;
+}
 function resetEditor(){
-  draftChanged=false;editId=0;el('form-title').textContent='添加待办';el('title').value='';el('time').value='';
+  draftChanged=false;editId=0;el('form-title').textContent='添加事项';el('title').value='';el('time').value='';
   el('date').value=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  el('interval').checked=false;el('end-date').value='';el('end-time').value='';updateInterval();
   el('cancel').hidden=true;
 }
 function edit(item){
   if(busy || (draftChanged && !confirm('放弃当前草稿并编辑选中的待办？')))return;
   draftChanged=false;editId=item.id;editDone=item.done;editRevision=revision;
-  el('form-title').textContent='编辑待办';el('title').value=item.title;
+  el('form-title').textContent='编辑事项';el('title').value=item.title;
   el('date').value=dateText(item.date);el('time').value=timeText(item.minutes);
+  el('interval').checked=!!item.end_date;
+  el('end-date').value=item.end_date?dateText(item.end_date):'';
+  el('end-time').value=item.end_date?timeText(item.end_minutes):'';updateInterval();
   el('cancel').hidden=false;el('title').focus();
 }
 function render(tasks){
@@ -67,6 +84,9 @@ function render(tasks){
     const body=document.createElement('div');body.className='item';
     const title=document.createElement('strong');title.textContent=item.title;
     const when=document.createElement('time');when.textContent=dateText(item.date)+' · '+(timeText(item.minutes)||'全天');
+    if(item.end_date){
+      when.textContent+=' — '+(item.end_date===item.date?'':dateText(item.end_date)+' · ')+timeText(item.end_minutes);
+    }
     body.append(title,when);
     const change=document.createElement('button');change.textContent='编辑';change.onclick=()=>edit(item);
     const remove=document.createElement('button');remove.textContent='删除';
@@ -85,7 +105,7 @@ async function mutate(command){
   if(busy || (command.op!=='clock' && revision===null))return;
   busy=true;el('status').textContent='正在提交…';
   const writingDraft=command.op==='add'||command.op==='edit';
-  const fields=['title','date','time','save','cancel'];
+  const fields=['title','date','time','interval','end-date','end-time','save','cancel'];
   if(writingDraft)fields.forEach(id=>el(id).disabled=true);
   try{
     const res=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command)});
@@ -116,12 +136,18 @@ el('editor').onsubmit=event=>{
   if(!title || new TextEncoder().encode(title).length>120){
     el('status').textContent='事项须为 1–120 个 UTF-8 字节，约 40 个汉字。';return;
   }
-  const t=el('time').value;
-  mutate({op:editId?'edit':'add',id:editId,title,date:Number(el('date').value.replaceAll('-','')),
-          minutes:t?Number(t.slice(0,2))*60+Number(t.slice(3,5)):-1,done:editId?editDone:false,
+  const civilDate=id=>Number(el(id).value.replaceAll('-',''));
+  const minute=id=>{const t=el(id).value;return t?Number(t.slice(0,2))*60+Number(t.slice(3,5)):-1};
+  const date=civilDate('date'), minutes=minute('time'), interval=el('interval').checked;
+  const end_date=interval?civilDate('end-date'):0, end_minutes=interval?minute('end-time'):-1;
+  if(interval&&(minutes<0||end_minutes<0||end_date<date||(end_date===date&&end_minutes<=minutes))){
+    el('status').textContent='结束时间须晚于开始时间。跨天时请调整结束日期。';return;
+  }
+  mutate({op:editId?'edit':'add',id:editId,title,date,minutes,end_date,end_minutes,done:editId?editDone:false,
           revision:editId?editRevision:revision});
 };
 el('editor').oninput=()=>{draftChanged=true};
+el('interval').onchange=updateInterval;
 el('cancel').onclick=resetEditor;
 async function reload(){
   if(busy)return;busy=true;

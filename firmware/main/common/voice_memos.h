@@ -6,7 +6,7 @@
 #include <vector>
 
 namespace voice {
-enum class Activity { Idle, Recording, Playing, Transcribing, Extracting, Speaking };
+enum class Activity { Idle, Recording, Connecting, Transcribing, Extracting, Saving };
 
 struct Memo {
     uint32_t id = 0;
@@ -18,20 +18,20 @@ struct MemoState {
     std::vector<Memo> memos;
     Activity activity = Activity::Idle;
     uint32_t active_id = 0;
-    uint32_t draft_id = 0;
-    planner::Task draft;
     std::string notice;
+    uint32_t last_saved_memo = 0;
+    std::vector<planner::Task> added;  // Most recent committed batch shown on the screen.
 };
 MemoState GetMemoState();
 uint32_t MemoRevision();
 bool MemoBusy();
+bool AudioInUse();
+bool RecordingAudioActive();
 bool StartRecording();
-void StopAudio();
-bool PlayMemo(uint32_t id);
-bool TranscribeMemo(uint32_t id);
-bool ExtractMemo(uint32_t id);
-bool SpeakMemo(uint32_t id);
+// Physical release is consumed immediately, even during display refresh or boot.
+void FinishRecording();
+bool RetryMemo(uint32_t id);
 bool DeleteMemo(uint32_t id);
-bool ConfirmDraft(uint32_t id);
-void CancelDraft();
+bool TryClaimReminderAudio();
+void ReleaseReminderAudio();
 }  // namespace voice

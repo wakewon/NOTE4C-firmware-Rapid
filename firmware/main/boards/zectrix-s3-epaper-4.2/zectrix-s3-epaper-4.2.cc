@@ -307,7 +307,7 @@ public:
 
     void PowerOffIdleAudioRail() {
         ScopedI2cBusLock bus_lock("CustomBoard::PowerOffIdleAudioRail");
-        if (!bus_lock.locked() || (nfc_ && nfc_->IsPowered())) return;
+        if (!bus_lock.locked() || voice::AudioInUse() || (nfc_ && nfc_->IsPowered())) return;
         if (power_ != nullptr) {
             power_->PowerAmpOff();
             power_->PowerAudioOff();
@@ -605,6 +605,9 @@ private:
                 Application::ButtonAction::BootClick);
         });
 
+        confirm_button_.OnPressUp([]() {
+            Application::GetInstance().PostButtonAction(Application::ButtonAction::BootReleased);
+        });
         confirm_button_.OnLongPress([]() {
             Application::GetInstance().PostButtonAction(
                 Application::ButtonAction::BootLongPress);

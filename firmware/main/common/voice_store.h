@@ -12,6 +12,6 @@ Buffer Allocate(size_t bytes);
 bool List(std::vector<Memo>& memos);
 bool SaveAudio(const Memo& memo, const uint8_t* pcm, size_t bytes);
 bool LoadAudio(const Memo& memo, Buffer& wav, size_t& bytes);
-bool SaveTranscript(const Memo& memo, const std::string& text);
+bool RetainTranscript(const Memo& memo, const std::string& text);
 bool Remove(const Memo& memo);
 }  // namespace voice::store

@@ -450,7 +450,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
 
     if (photo_ids_.empty()) {
         const char* title = "暂无回忆";
-        const char* body = "长按 BOOT 打开网页管理，用手机上传照片。";
+        const char* body = "长按下键，选网页管理，用手机上传照片。";
         const int safe_x = info_x + 12;
         const int safe_w = left_w - 24;
         const int title_box_y = card_y + 34;
@@ -469,7 +469,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
         RenderPhotoInRect(fb, width, PhotoEntry{}, photo_x, card_y, photo_w, card_h, false);
         FooterBar footer;
         footer.SetBounds(width, height);
-        footer.SetText("长按 BOOT 传图", nullptr, "长按下键 菜单");
+        footer.SetText("长按 BOOT 录音", nullptr, "长按下键 菜单");
         footer.Draw(fb, width, height);
         return;
     }

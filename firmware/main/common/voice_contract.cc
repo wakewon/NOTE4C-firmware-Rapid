@@ -181,6 +181,58 @@ Json Object(const std::string& text) {
     if (!cJSON_IsObject(node.get()) || !UniqueKeys(node.get())) node.reset();
     return node;
 }
+// A balanced square-bracket note may appear in explanatory prose, but an
+// opening bracket on one side and closing bracket on the other is a JSON
+// array wrapper. Never extract an item out of an array or a partial object.
+bool PlainWrapper(View text) {
+    int brackets = 0;
+    for (char c : text) {
+        if (c == '{' || c == '}') return false;
+        if (c == '[') ++brackets;
+        if (c == ']' && --brackets < 0) return false;
+    }
+    return brackets == 0;
+}
+
+bool JsonSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+Json AssistantObject(View text) {
+    Json invalid(nullptr, cJSON_Delete);
+    if (!contract::ValidText(text, 24 * 1024)) return invalid;
+    const size_t first = text.find('{');
+    const size_t last = text.rfind('}');
+    if (first == View::npos || last == View::npos || last <= first ||
+        !PlainWrapper(text.substr(0, first)) || !PlainWrapper(text.substr(last + 1))) return invalid;
+
+    // Parse the entire span between the outer braces. Two candidate objects,
+    // even inside separate fences, fail together. No content is selected from
+    // the middle and no brackets or missing fields are invented.
+    text = text.substr(first, last - first + 1);
+    std::string json;
+    json.reserve(text.size());
+    bool quoted = false, escaped = false;
+    char previous = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quoted = false;
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == ',') {
+            size_t next = i + 1;
+            while (next < text.size() && JsonSpace(text[next])) ++next;
+            if (next < text.size() && (text[next] == '}' || text[next] == ']')) {
+                if (previous == ',' || previous == '[' || previous == '{' || previous == ':') return invalid;
+                continue;
+            }
+        }
+        json += c;
+        if (!JsonSpace(c)) previous = c;
+    }
+    return Object(json);
+}
 const cJSON* Field(const cJSON* obj, const char* name) {
     return cJSON_GetObjectItemCaseSensitive(obj, name);
 }
@@ -192,6 +244,29 @@ bool ClockDate(View s, int& date) {
         return false;
     date = int(y * 10000 + m * 100 + d);
     return planner::ValidDate(date);
+}
+bool ClockTime(const cJSON* value, int& minutes) {
+    const auto clock = String(value);
+    unsigned hour, minute;
+    if (clock.size() != 5 || clock[2] != ':' || !Decimal(clock.substr(0, 2), 23, hour) ||
+        !Decimal(clock.substr(3), 59, minute)) return false;
+    minutes = int(hour * 60 + minute);
+    return true;
+}
+
+bool ReadItem(const cJSON* item, planner::Task& task) {
+    if (!cJSON_IsObject(item) || cJSON_GetArraySize(item) != 5) return false;
+    task.title = String(Field(item, "title"));
+    if (!ClockDate(String(Field(item, "date")), task.date)) return false;
+    const auto* start = Field(item, "time");
+    if (!cJSON_IsNull(start) && !ClockTime(start, task.minutes)) return false;
+    const auto* end_date = Field(item, "end_date");
+    const auto* end_time = Field(item, "end_time");
+    if (!cJSON_IsNull(end_date) || !cJSON_IsNull(end_time)) {
+        if (!ClockDate(String(end_date), task.end_date) || !ClockTime(end_time, task.end_minutes))
+            return false;
+    }
+    return planner::ValidTask(task);
 }
 uint32_t Le32(const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -296,9 +371,9 @@ bool ParseTranscript(const std::string& body, std::string& transcript) {
     return true;
 }
 
-bool ParseTaskResponse(const std::string& body, planner::Task& task, std::string& error) {
-    task = {};
-    error = "待办解析失败，请重试";
+bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tasks, std::string& error) {
+    tasks.clear();
+    error = "事项格式有误，请重试";
     const auto outer = Object(body);
     const auto* choices = Field(outer.get(), "choices");
     if (Field(outer.get(), "error") || !cJSON_IsArray(choices) || cJSON_GetArraySize(choices) != 1)
@@ -311,27 +386,31 @@ bool ParseTaskResponse(const std::string& body, planner::Task& task, std::string
         String(Field(choice, "finish_reason")) != "stop" || String(Field(msg, "role")) != "assistant" ||
         (refusal && !cJSON_IsNull(refusal)) || Field(msg, "tool_calls") || Field(msg, "function_call"))
         return false;
-    const auto inner = Object(std::string(String(Field(msg, "content"))));
+    const auto inner = AssistantObject(String(Field(msg, "content")));
     const auto status = String(Field(inner.get(), "status"));
     if (status == "clarify" && cJSON_GetArraySize(inner.get()) == 1) {
-        error = "请说明一件待办和具体日期";
+        error = "请说明事项和具体日期时间";
         return false;
     }
-    if (status != "ready" || cJSON_GetArraySize(inner.get()) != 4) return false;
-    planner::Task candidate;
-    candidate.title = String(Field(inner.get(), "title"));
-    if (!ClockDate(String(Field(inner.get(), "date")), candidate.date)) return false;
-    const auto* time = Field(inner.get(), "time");
-    if (!cJSON_IsNull(time)) {
-        const auto hhmm = String(time);
-        unsigned hour, minute;
-        if (hhmm.size() != 5 || hhmm[2] != ':' || !Decimal(hhmm.substr(0, 2), 23, hour) ||
-            !Decimal(hhmm.substr(3, 2), 59, minute))
-            return false;
-        candidate.minutes = int(hour * 60 + minute);
+    if (status != "ready") return false;
+    const auto* items = Field(inner.get(), "items");
+    if (cJSON_GetArraySize(inner.get()) != 2 || !cJSON_IsArray(items)) return false;
+    const auto count = cJSON_GetArraySize(items);
+    if (count < 1 || count > static_cast<int>(planner::kMaxMemoTasks)) return false;
+    std::vector<planner::Task> parsed;
+    parsed.reserve(count);
+    for (const auto* item = items->child; item; item = item->next) {
+        planner::Task task;
+        if (!ReadItem(item, task)) return false;
+        const bool duplicate = std::any_of(parsed.begin(), parsed.end(), [&](const planner::Task& previous) {
+            return previous.title == task.title && previous.date == task.date &&
+                   previous.minutes == task.minutes && previous.end_date == task.end_date &&
+                   previous.end_minutes == task.end_minutes;
+        });
+        if (duplicate) return false;
+        parsed.push_back(std::move(task));
     }
-    if (!planner::ValidTask(candidate)) return false;
-    task = std::move(candidate);
+    tasks = std::move(parsed);
     error.clear();
     return true;
 }

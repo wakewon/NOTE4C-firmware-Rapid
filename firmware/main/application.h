@@ -45,6 +45,7 @@ public:
 
     void Schedule(std::function<void()>&& callback);
     void PowerDownUnusedAudio();
+    void ShowReminderNotice(const std::vector<std::string>& lines);
     void PlaySound(const std::string_view& sound);
     void PlaySound(const std::string_view& sound, int duration_ms);
     void MuteSound();
@@ -63,6 +64,7 @@ public:
     void UpdateStatusBarForUi(bool request_refresh = true);
     void OnSntpSynchronized();
     bool RequestPlannerClock(int64_t epoch_seconds);
+    bool RequestVoiceConnection();
 
     // Cross-task request surface. Every one of these may be called from an
     // HTTP handler, a network event task or the button task; each only
@@ -81,6 +83,7 @@ public:
         DownLongPress,
         BootLongPress,
         WifiConfigCombo,
+        BootReleased,
     };
     // The only entry point for physical buttons. Called on the button task at
     // the moment of the event, which is where input readiness has to be
@@ -123,6 +126,7 @@ private:
     bool network_sync_pending_ = false;
     uint32_t scheduled_network_jobs_pending_ = 0;
     static constexpr uint32_t kScheduledNetworkJobTimeSync = 1u << 0;
+    static constexpr uint32_t kScheduledNetworkJobReminderCache = 1u << 1;
     std::atomic<bool> manual_sleep_requested_{false};
     std::atomic<bool> sntp_sync_pending_{false};
     std::atomic<bool> wifi_disable_requested_{false};
@@ -140,6 +144,7 @@ private:
     int slideshow_interval_minutes_ = 0;
     int network_sync_interval_minutes_ = 0;
     int64_t network_sync_deadline_us_ = 0;
+    bool cache_connection_extended_ = false;
     int64_t wifi_connect_deadline_us_ = 0;
     int64_t interactive_sleep_deadline_us_ = 0;
     int64_t external_power_probe_deadline_us_ = 0;
@@ -199,7 +204,7 @@ private:
     void ApplyPendingWifiDisableRequest();
     void DisableWifiAndPersist(const char* reason);
     void StartInteractiveWifiAttempt();
-    void StartScheduledNetworkSync();
+    void StartScheduledNetworkSync(bool sync_clock, bool cache_reminders);
     void CompleteScheduledNetworkJob(uint32_t job);
     void FinishScheduledNetworkSession(const char* reason);
     void EnterLowPowerSleep(const char* reason);
@@ -216,9 +221,10 @@ private:
     void OnDownLongPress();
     void OnWifiConfigComboLongPress();
     void OnBootClick();
-    void OnBootLongPress();
-    void DispatchButtonAction(ButtonAction action);
-    void HandleInputDuringScheduledWake(ButtonAction action);
+    void OnBootLongPress(uint32_t releases);
+    std::atomic<uint32_t> boot_release_count_{0};
+    void DispatchButtonAction(ButtonAction action, uint32_t releases);
+    void HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases);
     void PromoteScheduledWakeToInteractive(const char* reason);
     void StopIdleLocalServices(int64_t idle_us);
     void ApplyPendingWebServiceClose();

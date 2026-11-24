@@ -71,8 +71,8 @@ FileState Inspect(FILE* file, size_t& bytes) {
     return FileState::Ready;
 }
 
-FileState ReadTranscript(const Memo& memo, std::string& text) {
-    File file(fopen(Name(memo, "txt").c_str(), "rb"), fclose);
+FileState ReadTranscript(const Memo& memo, const char* ext, std::string& text) {
+    File file(fopen(Name(memo, ext).c_str(), "rb"), fclose);
     if (!file) return errno == ENOENT ? FileState::Missing : FileState::IoError;
     if (fseek(file.get(), 0, SEEK_END) != 0) return FileState::IoError;
     const long size = ftell(file.get());
@@ -85,11 +85,17 @@ FileState ReadTranscript(const Memo& memo, std::string& text) {
     return FileState::Ready;
 }
 
-bool AudioEntries(std::vector<Memo>& memos, bool clean_orphans) {
+bool UnlinkIfPresent(const std::string& path) {
+    return unlink(path.c_str()) == 0 || errno == ENOENT;
+}
+
+// A .req is a standalone durable transcript. A WAV and optional .txt are
+// legacy/pending input. Publish the .req first, then collect both source files.
+bool ReadEntries(std::vector<Memo>& memos) {
     using Dir = std::unique_ptr<DIR, decltype(&closedir)>;
     Dir dir(opendir(VOICE_DIRECTORY), closedir);
     if (!dir) return false;
-    std::vector<std::string> orphan_text;
+    std::vector<Memo> names;
     for (;;) {
         errno = 0;
         auto* entry = readdir(dir.get());
@@ -100,34 +106,36 @@ bool AudioEntries(std::vector<Memo>& memos, bool clean_orphans) {
         unsigned long created, id;
         char ext[4], extra;
         if (sscanf(entry->d_name, "vm%8lx-%8lx.%3[a-z]%c", &created, &id, ext, &extra) != 3 || !id) continue;
-        const bool wav = strcmp(ext, "wav") == 0;
-        if (!wav && (!clean_orphans || strcmp(ext, "txt") != 0)) continue;
+        if (strcmp(ext, "wav") && strcmp(ext, "txt") && strcmp(ext, "req")) continue;
         Memo memo;
         memo.created = created;
         memo.id = static_cast<uint32_t>(id);
         const auto path = Name(memo, ext);
         if (strcmp(strrchr(path.c_str(), '/') + 1, entry->d_name) != 0) continue;
-        if (!wav) {
-            // Deletion commits when the WAV is unlinked. A reset may leave
-            // its text behind. Only touch canonical sidecars of missing WAVs.
-            struct stat info{};
-            if (stat(Name(memo, "wav").c_str(), &info) != 0) {
-                if (errno != ENOENT) return false;
-                orphan_text.push_back(path);
-            }
-            continue;
-        }
-        File file(fopen(path.c_str(), "rb"), fclose);
-        size_t bytes = 0;
-        const auto state = Inspect(file.get(), bytes);
-        if (state == FileState::IoError) return false;
-        if (state == FileState::Damaged) continue;  // Preserve the file for recovery.
-        memo.duration_ms = (bytes - 44) * 1000 / (2 * kRate);
-        memos.push_back(std::move(memo));
+        if (std::none_of(names.begin(), names.end(), [&](const Memo& other) {
+                return memo.id == other.id && memo.created == other.created;
+            })) names.push_back(std::move(memo));
     }
     dir.reset();
-    for (const auto& path : orphan_text) {
-        if (unlink(path.c_str()) != 0 && errno != ENOENT) return false;
+    for (auto& memo : names) {
+        const auto request = ReadTranscript(memo, "req", memo.transcript);
+        if (request == FileState::IoError) return false;
+        if (request == FileState::Ready) {
+            if (!UnlinkIfPresent(Name(memo, "wav")) || !UnlinkIfPresent(Name(memo, "txt"))) return false;
+        } else {
+            File wav(fopen(Name(memo, "wav").c_str(), "rb"), fclose);
+            if (!wav) {
+                if (errno != ENOENT || !UnlinkIfPresent(Name(memo, "txt"))) return false;
+                continue;
+            }
+            size_t bytes = 0;
+            const auto state = Inspect(wav.get(), bytes);
+            if (state == FileState::IoError) return false;
+            if (state == FileState::Damaged) continue;
+            memo.duration_ms = (bytes - 44) * 1000 / (2 * kRate);
+            if (ReadTranscript(memo, "txt", memo.transcript) == FileState::IoError) return false;
+        }
+        memos.push_back(std::move(memo));
     }
     return true;
 }
@@ -165,10 +173,7 @@ bool List(std::vector<Memo>& memos) {
     std::lock_guard lock(store_mutex);
     unlink(kTemporary);
     std::vector<Memo> result;
-    if (!AudioEntries(result, true)) return false;
-    for (auto& memo : result) {
-        if (ReadTranscript(memo, memo.transcript) == FileState::IoError) return false;
-    }
+    if (!ReadEntries(result)) return false;
     std::sort(result.begin(), result.end(), [](const Memo& a, const Memo& b) {
         return a.created != b.created ? a.created > b.created : a.id > b.id;
     });
@@ -180,7 +185,7 @@ bool SaveAudio(const Memo& memo, const uint8_t* pcm, size_t bytes) {
     if (!ValidIdentity(memo) || !pcm || !bytes || bytes > kMaxBytes || bytes % 2) return false;
     std::lock_guard lock(store_mutex);
     std::vector<Memo> entries;
-    if (!AudioEntries(entries, true) || entries.size() >= kMaxMemos ||
+    if (!ReadEntries(entries) || entries.size() >= kMaxMemos ||
         std::any_of(entries.begin(), entries.end(), [&](const Memo& entry) { return entry.id == memo.id; })) {
         return false;
     }
@@ -201,24 +206,29 @@ bool LoadAudio(const Memo& memo, Buffer& wav, size_t& bytes) {
     return true;
 }
 
-bool SaveTranscript(const Memo& memo, const std::string& text) {
+bool RetainTranscript(const Memo& memo, const std::string& text) {
     if (!ValidIdentity(memo) || !contract::ValidText(text, contract::kMaxTranscriptBytes)) return false;
     std::lock_guard lock(store_mutex);
-    File wav(fopen(Name(memo, "wav").c_str(), "rb"), fclose);
-    size_t bytes = 0;
-    if (Inspect(wav.get(), bytes) != FileState::Ready) return false;
-    wav.reset();
     std::string previous;
-    const auto state = ReadTranscript(memo, previous);
-    if (state == FileState::Ready) return previous == text;
-    if (state == FileState::IoError) return false;
-    return Publish(Name(memo, "txt"), nullptr, 0, text.data(), text.size(), state == FileState::Damaged);
+    const auto request = ReadTranscript(memo, "req", previous);
+    if (request == FileState::IoError) return false;
+    if (request == FileState::Ready) {
+        if (previous != text) return false;
+    } else {
+        File wav(fopen(Name(memo, "wav").c_str(), "rb"), fclose);
+        size_t bytes = 0;
+        if (Inspect(wav.get(), bytes) != FileState::Ready) return false;
+        wav.reset();
+        if (!Publish(Name(memo, "req"), nullptr, 0, text.data(), text.size(),
+                     request == FileState::Damaged)) return false;
+    }
+    return UnlinkIfPresent(Name(memo, "wav")) && UnlinkIfPresent(Name(memo, "txt"));
 }
 
 bool Remove(const Memo& memo) {
     if (!ValidIdentity(memo)) return false;
     std::lock_guard lock(store_mutex);
-    if (unlink(Name(memo, "wav").c_str()) != 0 && errno != ENOENT) return false;
-    return unlink(Name(memo, "txt").c_str()) == 0 || errno == ENOENT;
+    return UnlinkIfPresent(Name(memo, "wav")) && UnlinkIfPresent(Name(memo, "txt")) &&
+           UnlinkIfPresent(Name(memo, "req"));
 }
 }  // namespace voice::store

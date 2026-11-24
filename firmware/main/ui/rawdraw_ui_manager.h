@@ -226,6 +226,7 @@ public:
     bool HandleInput(const rawdraw::ButtonEvent& event);
 
     // The menu takes precedence over the page it covers.
+    bool CanStartVoiceCapture() const;
     bool IsQuickSwitchOpen() const { return quick_switch_open_; }
     bool IsApTransferRunning() const {
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
@@ -470,6 +471,7 @@ public:
     // queues its full-colour refresh. The page state is left untouched, so a
     // later wake can rebuild the gallery from the retained selection.
     bool ShowLowBatteryNotice(int battery_level);
+    void SetReminderNotice(const std::vector<std::string>& lines);
     bool PrepareGalleryInteractiveWakeFrame(
         int retained_index, bool retained_fullscreen,
         const rawdraw::ButtonEvent& wake_event);
@@ -603,6 +605,9 @@ private:
 
     // Voice wakeup overlay state
     rawdraw::VoiceWakeupState voice_wakeup_state_;
+
+    std::vector<std::string> reminder_lines_;
+    size_t reminder_index_ = 0;
 
     // Global quick switch overlay
     bool quick_switch_open_ = false;

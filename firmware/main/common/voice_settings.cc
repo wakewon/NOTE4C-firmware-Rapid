@@ -2,6 +2,7 @@
 
 #include <nvs.h>
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -9,13 +10,16 @@ namespace voice {
 namespace {
 constexpr char kNamespace[] = "voice_api";
 constexpr char kKey[] = "provider";
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
+constexpr uint32_t kMockFlag = 1;
+constexpr uint32_t kCacheRemindersFlag = 2;
+std::atomic<uint32_t> revision{1};
 std::mutex store_mutex;
 
 // One NVS blob is replaced as a unit, so a reset cannot mix keys and hosts.
 struct StoredConfig {
     uint32_t version;
-    uint32_t mock;
+    uint32_t flags;  // Version 1 used this word for a 0/1 mock flag.
     char audio_base[241];
     char chat_base[241];
     char chat_model[97];
@@ -39,6 +43,8 @@ bool ReadText(const char (&in)[N], std::string& value) {
 }
 }  // namespace
 
+uint32_t ProviderConfigRevision() { return revision.load(); }
+
 ConfigState ReadProviderConfig(ProviderConfig& config, std::string& error) {
     std::lock_guard<std::mutex> lock(store_mutex);
     config = {};
@@ -56,8 +62,11 @@ ConfigState ReadProviderConfig(ProviderConfig& config, std::string& error) {
         return ConfigState::Missing;
     }
     ProviderConfig saved;
-    saved.allow_lan_mock = data.mock == 1;
-    if (result != ESP_OK || size != sizeof(data) || data.version != kVersion || data.mock > 1 ||
+    saved.allow_lan_mock = (data.flags & kMockFlag) != 0;
+    saved.cache_reminders = data.version == kVersion && (data.flags & kCacheRemindersFlag) != 0;
+    const bool known_format = (data.version == 1 && data.flags <= 1) ||
+                              (data.version == kVersion && data.flags <= (kMockFlag | kCacheRemindersFlag));
+    if (result != ESP_OK || size != sizeof(data) || !known_format ||
         !ReadText(data.audio_base, saved.audio_base) || !ReadText(data.chat_base, saved.chat_base) ||
         !ReadText(data.chat_model, saved.chat_model) || !ReadText(data.audio_key, saved.audio_key) ||
         !ReadText(data.chat_key, saved.chat_key) || !ValidateProviderConfig(saved, error)) {
@@ -76,7 +85,8 @@ bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
     if (!ValidateProviderConfig(config, error)) return false;
     StoredConfig data{};
     data.version = kVersion;
-    data.mock = config.allow_lan_mock ? 1 : 0;
+    data.flags = (config.allow_lan_mock ? kMockFlag : 0) |
+                 (config.cache_reminders ? kCacheRemindersFlag : 0);
     if (!StoreText(data.audio_base, config.audio_base) || !StoreText(data.chat_base, config.chat_base) ||
         !StoreText(data.chat_model, config.chat_model) || !StoreText(data.audio_key, config.audio_key) ||
         !StoreText(data.chat_key, config.chat_key)) {
@@ -95,6 +105,7 @@ bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
         error = "语音配置未能保存到设备";
         return false;
     }
+    ++revision;
     error.clear();
     return true;
 }
@@ -113,6 +124,7 @@ bool ClearProviderConfig(std::string& error) {
         error = "语音配置未能清除";
         return false;
     }
+    ++revision;
     error.clear();
     return true;
 }

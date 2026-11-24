@@ -1,6 +1,6 @@
 # 设备语音与可选的电脑中转
 
-NOTE4C 的板载麦克风可以离线录音，板载扬声器可以离线回听。启用转写、待办提取或朗读后，设备可通过 Wi-Fi 直连服务商，平时无需打开电脑。首次使用请看 [设备配置、操作与接口格式](deepseek-voice-memos.md)。
+NOTE4C 支持按住 BOOT 录入事项，联网后设备可直连语音服务商。到期提醒优先播放由事项文字合成的缓存，平时无需打开电脑。首次使用请看 [设备配置、操作与接口格式](deepseek-voice-memos.md)。
 
 板载 ES8311 以 16 kHz 单声道录制 16 位 PCM。30 秒的 WAV 约为 960 KB，和相册共用 8 MiB 的文件分区。ESP32-S3 有 8 MiB PSRAM；通用语音识别和大模型推理交给配置的服务执行。[板级音频配置](../firmware/main/boards/zectrix-s3-epaper-4.2/config.h) · [分区表](../firmware/partitions/v2/16m.csv)
 

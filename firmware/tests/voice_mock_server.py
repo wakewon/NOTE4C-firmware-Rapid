@@ -6,7 +6,7 @@ import math
 import re
 import struct
 import wave
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -51,7 +51,12 @@ class Mock(BaseHTTPRequestHandler):
                     first = next(levels)
                     varying = any(value != first for value in levels)
                     print(f"ASR received {w.getnframes()} PCM16 samples, varying={varying}", flush=True)
-                self.json({"request_id": "local-mock", "text": "明天下午三点做语音联调自检。",
+                scenario = self.server.current_scenario()
+                text = {
+                    "overnight": "明晚十点到后天早上六点值班，凌晨两点巡检。",
+                    "soon": "两分钟后做语音联调自检。",
+                }.get(scenario, "明天下午三点做语音联调自检。")
+                self.json({"request_id": "local-mock", "text": text,
                            "duration_ms": len(samples) * 1000 // 32000})
             elif self.path == "/chat/completions":
                 q = json.loads(payload)
@@ -62,16 +67,38 @@ class Mock(BaseHTTPRequestHandler):
                 if not reference:
                     raise ValueError("recording date missing")
                 tomorrow = date.fromisoformat(reference[1]) + timedelta(days=1)
-                scenario = self.server.scenarios[min(self.server.turn,len(self.server.scenarios)-1)]
+                scenario = self.server.current_scenario()
                 self.server.turn += 1
-                answer = {"status": "ready","title": "语音联调自检","date": tomorrow.isoformat(),"time": "15:00"}
+                item = {"title": "语音联调自检", "date": tomorrow.isoformat(), "time": "15:00",
+                        "end_date": None, "end_time": None}
+                answer = {"status": "ready", "items": [item]}
                 if scenario == "clarify":
                     answer = {"status": "clarify"}
-                if scenario == "invalid":
-                    answer["date"] = "2026-02-30"
+                elif scenario == "invalid":
+                    item["date"] = "2026-02-30"
+                elif scenario == "overnight":
+                    end_day = (tomorrow + timedelta(days=1)).isoformat()
+                    item.update(title="语音联调值班", time="22:00", end_date=end_day, end_time="06:00")
+                    answer["items"].append({"title": "语音联调巡检", "date": end_day, "time": "02:00",
+                                            "end_date": None, "end_time": None})
+                elif scenario == "soon":
+                    clock = re.search(r"\(星期[1-7]\) (\d{2}:\d{2})", q["messages"][0]["content"])
+                    if not clock:
+                        raise ValueError("recording time missing")
+                    due = datetime.fromisoformat(reference[1] + "T" + clock[1]) + timedelta(minutes=2)
+                    item.update(date=due.date().isoformat(), time=due.strftime("%H:%M"))
+                content = json.dumps(answer, ensure_ascii=False)
+                if scenario == "wrapped":
+                    # Deliberate model-output noise: an object trailing comma, a
+                    # Markdown fence and prose. The outer HTTP JSON stays valid.
+                    content = "已整理为以下事项。\n```json\n" + content[:-1] + ",}\n```"
+                elif scenario == "ambiguous":
+                    alternate = dict(item, date=(tomorrow + timedelta(days=1)).isoformat())
+                    other = {"status": "ready", "items": [alternate]}
+                    content += "\n" + json.dumps(other, ensure_ascii=False)
                 print("CHAT returned", scenario, flush=True)
-                self.json({"choices":[{"index": 0,"finish_reason": "stop","message":{
-                    "role": "assistant","content": json.dumps(answer, ensure_ascii=False)}}]})
+                self.json({"choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": content}}]})
             elif self.path == "/v1/tools/tts":
                 q = json.loads(payload)
                 if q["format"] != "pcm" or not q["text"].strip():
@@ -87,13 +114,18 @@ class Mock(BaseHTTPRequestHandler):
             self.send_error(400)
 
 
+class ScenarioServer(HTTPServer):
+    def current_scenario(self):
+        return self.scenarios[min(self.turn, len(self.scenarios) - 1)]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1",help="Computer's reachable LAN IPv4 address")
     parser.add_argument("--port", type=int, default=18787)
-    parser.add_argument("--scenarios", nargs="+", choices=("ready","invalid","clarify"), default=["ready"])
+    parser.add_argument("--scenarios", nargs="+", choices=("ready", "invalid", "clarify", "overnight", "soon", "wrapped", "ambiguous"), default=["ready"])
     args = parser.parse_args()
-    with HTTPServer((args.bind,args.port), Mock) as server:
+    with ScenarioServer((args.bind, args.port), Mock) as server:
         server.turn = 0
         server.scenarios = args.scenarios
         try:

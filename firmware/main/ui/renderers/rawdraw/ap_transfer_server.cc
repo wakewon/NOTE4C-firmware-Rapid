@@ -694,6 +694,7 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
             !cJSON_AddBoolToObject(result.get(), "configured", state == voice::ConfigState::Ready) ||
             !cJSON_AddBoolToObject(result.get(), "unreadable", state == voice::ConfigState::Error) ||
             !cJSON_AddBoolToObject(result.get(), "mock", old.allow_lan_mock) ||
+            !cJSON_AddBoolToObject(result.get(), "cache_reminders", old.cache_reminders) ||
             !cJSON_AddStringToObject(result.get(), "audio_base", old.audio_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_base", old.chat_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_model", old.chat_model.c_str()) ||
@@ -724,8 +725,9 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     const char* chat_key = VoiceString(body.get(), "chat_key");
     const cJSON* mock = cJSON_GetObjectItemCaseSensitive(body.get(), "mock");
     const cJSON* share = cJSON_GetObjectItemCaseSensitive(body.get(), "use_audio_key");
+    const cJSON* cache = cJSON_GetObjectItemCaseSensitive(body.get(), "cache_reminders");
     if (!op || strcmp(op, "save") != 0 || !audio_base || !chat_base || !model ||
-        !audio_key || !chat_key || !cJSON_IsBool(mock) || !cJSON_IsBool(share)) {
+        !audio_key || !chat_key || !cJSON_IsBool(mock) || !cJSON_IsBool(share) || (cache && !cJSON_IsBool(cache))) {
         return VoiceReply(req, "400 Bad Request", R"({"error":"请填写完整配置"})");
     }
     if (state == voice::ConfigState::Error) {
@@ -738,6 +740,7 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     next.audio_key = audio_key;
     next.chat_key = chat_key;
     next.allow_lan_mock = cJSON_IsTrue(mock);
+    next.cache_reminders = cache ? cJSON_IsTrue(cache) : (state == voice::ConfigState::Ready && old.cache_reminders);
     if (!voice::ValidateProviderConfig(next, error)) {
         return VoiceReply(req, "400 Bad Request", R"({"error":"请检查服务地址、模型和密钥格式"})");
     }
@@ -803,9 +806,9 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
             cJSON_Delete(title);
             if (!encoded) return reply("500 Internal Server Error", R"({"error":"内存不足"})");
             snprintf(fields, sizeof(fields),
-                     "%s{\"id\":%lu,\"date\":%d,\"minutes\":%d,\"done\":%s,\"title\":",
+                     "%s{\"id\":%lu,\"date\":%d,\"minutes\":%d,\"end_date\":%d,\"end_minutes\":%d,\"done\":%s,\"title\":",
                      first ? "" : ",", static_cast<unsigned long>(task.id), task.date, task.minutes,
-                     task.done ? "true" : "false");
+                     task.end_date, task.end_minutes, task.done ? "true" : "false");
             response += fields;
             response += escaped;
             response += '}';
@@ -872,6 +875,28 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         task.date = static_cast<int>(date);
         task.minutes = static_cast<int>(minutes);
         task.title = title->valuestring;
+        if (cJSON_GetObjectItemCaseSensitive(body.get(), "end_date") ||
+            cJSON_GetObjectItemCaseSensitive(body.get(), "end_minutes")) {
+            int64_t end_date, end_minutes;
+            if (!integer("end_date", 0, 99991231, end_date) ||
+                !integer("end_minutes", -1, 1439, end_minutes)) {
+                return reply("400 Bad Request", R"({"error":"请填写完整的结束日期和时间"})");
+            }
+            task.end_date = static_cast<int>(end_date);
+            task.end_minutes = static_cast<int>(end_minutes);
+        } else if (operation == planner::Operation::Edit) {
+            // Older clients know only the start. Retain an interval's end
+            // unless a client explicitly submits the no-end sentinel.
+            std::vector<planner::Task> previous;
+            if (!planner::ReadTasks(previous)) return reply("503 Service Unavailable", R"({"error":"无法读取日程"})");
+            for (const auto& entry : previous) {
+                if (entry.id == task.id) {
+                    task.end_date = entry.end_date;
+                    task.end_minutes = entry.end_minutes;
+                    break;
+                }
+            }
+        }
     }
     switch (planner::ChangeTask(operation, task, static_cast<uint32_t>(revision))) {
         case planner::Result::Saved: return reply("200 OK", R"({"success":true})");

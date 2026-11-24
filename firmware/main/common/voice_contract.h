@@ -10,5 +10,5 @@ bool ValidText(std::string_view text, size_t max_bytes);
 bool ValidWav(const uint8_t* wav, size_t size);
 std::string JsonString(std::string_view text);
 bool ParseTranscript(const std::string& body, std::string& transcript);
-bool ParseTaskResponse(const std::string& body, planner::Task& task, std::string& error);
+bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tasks, std::string& error);
 }  // namespace voice::contract

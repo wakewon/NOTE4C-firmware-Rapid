@@ -7,7 +7,9 @@
 // Include LVGL-containing header FIRST so font_engine.h detects LVGL types
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "common/photo_storage.h"
+#include "common/reminders.h"
 #include "rawdraw/style.h"
+#include "rawdraw/planner_font.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/theme.h"
 #include "rawdraw/clock.h"
@@ -624,7 +626,6 @@ bool RawDrawUiManager::IsInteractivePage(RawDrawPageId page) {
 }
 
 void RawDrawUiManager::SetCurrentPageId(RawDrawPageId page) {
-    if (current_page_ == RawDrawPageId::VoiceMemos && page != current_page_) memo_renderer_->Leave();
     current_page_ = page;
     // Menus and service pages are what the black/yellow fast refresh redraws,
     // so they are drawn on yellow paper; photos keep the runtime theme. Every
@@ -1074,7 +1075,28 @@ void RawDrawUiManager::StopHttpServicesForSleep() {
 // Input handling
 // ============================================================
 
+bool RawDrawUiManager::CanStartVoiceCapture() const {
+    return !quick_switch_open_ && (current_page_ == RawDrawPageId::Calendar ||
+           current_page_ == RawDrawPageId::VoiceMemos ||
+           (current_page_ == RawDrawPageId::Gallery && !photo_gallery_renderer_->IsDeleteDialogOpen()));
+}
+
 bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
+    if (!reminder_lines_.empty()) {
+        if (event.type == rawdraw::ButtonEvent::kDownClick || event.type == rawdraw::ButtonEvent::kUpClick) {
+            if (reminder_lines_.size() > 1) {
+                {
+                    std::lock_guard lock(ui_state_mutex_);
+                    const size_t count = reminder_lines_.size();
+                    reminder_index_ = (reminder_index_ + (event.type == rawdraw::ButtonEvent::kDownClick ? 1 : count - 1)) % count;
+                }
+                RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+            }
+            return true;
+        }
+        reminder::DismissNotice();
+        if (event.type == rawdraw::ButtonEvent::kBootClick) return true;
+    }
     const bool navigation_click = IsNavigationClick(event);
     const bool queue_input_during_refresh = lcd_ && lcd_->AllowsInputDuringRefresh();
     if (navigation_click && !queue_input_during_refresh &&
@@ -1085,17 +1107,9 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
 
     if (HandleDesktopMenuInput(event)) return true;
 
-    // The gallery's delete confirmation owns its BOOT-long cancel.
-    if (event.type == rawdraw::ButtonEvent::kBootLongPress &&
-        !(current_page_ == RawDrawPageId::Gallery && photo_gallery_renderer_->IsDeleteDialogOpen())) {
-        if (current_page_ == RawDrawPageId::APTransfer) {
-            StopApTransferMode();
-            return true;
-        } else if ((current_page_ == RawDrawPageId::Calendar || current_page_ == RawDrawPageId::Gallery) &&
-                   desktop_action_cb_) {
-            desktop_action_cb_(RawDrawPageId::APTransfer);
-            return true;
-        }
+    if (event.type == rawdraw::ButtonEvent::kBootLongPress && current_page_ == RawDrawPageId::APTransfer) {
+        StopApTransferMode();
+        return true;
     }
 
     auto* renderer = GetActiveRenderer();
@@ -1167,6 +1181,43 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
     }
     framebuffer_date_key_ = CurrentLocalDateKey();
     std::lock_guard<std::mutex> lock(ui_state_mutex_);
+    if (!reminder_lines_.empty()) {
+        const auto* font = &planner_pixel_16;
+        rawdraw::Clear(fb, width, height);
+        rawdraw::DrawRect(fb, width, {0, 0, width, 46}, rawdraw::RED);
+        rawdraw::DrawText(fb, width, 16, 15, "到期提醒", font, rawdraw::WHITE, height);
+        const auto count = std::to_string(reminder_index_ + 1) + " / " + std::to_string(reminder_lines_.size());
+        rawdraw::DrawText(fb, width, width - 72, 15, count.c_str(), font, rawdraw::WHITE, height);
+        const auto& notice = reminder_lines_[reminder_index_];
+        // The first five ASCII columns hold HH:MM. Keep the complete UTF-8
+        // title legible even when the speaker is playing the offline chime.
+        const auto time_label = notice.substr(0,5);
+        rawdraw::DrawRect(fb, width, {0, 46, width, 39}, rawdraw::YELLOW);
+        rawdraw::DrawText(fb, width, 16, 57, time_label.c_str(), font, rawdraw::BLACK, height);
+        int y = 111;
+        const char* begin = notice.c_str() + std::min<size_t>(7,notice.size());
+        const char* next = begin;
+        int line_width = 0;
+        while (*next) {
+            const char* ch = next;
+            const auto code = utf8_next(&next);
+            lv_font_glyph_dsc_t glyph{};
+            const int advance = lv_font_get_glyph_dsc(font, &glyph, code, 0) ? glyph.adv_w : 16;
+            if (line_width && line_width + advance > width - 40) {
+                rawdraw::DrawText(fb, width, 20, y, std::string(begin,ch).c_str(), font, rawdraw::BLACK, height);
+                y += 27;
+                begin = ch;
+                line_width = 0;
+            }
+            line_width += advance;
+        }
+        rawdraw::DrawText(fb, width, 20, y, begin, font, rawdraw::BLACK, height);
+        rawdraw::DrawRect(fb, width, {0, height-30, width, 30}, rawdraw::BLACK);
+        const char* footer = reminder_lines_.size() > 1 ? "上下切换提醒     BOOT 收起" : "BOOT 收起";
+        rawdraw::DrawText(fb, width, 14, height-22, footer, font, rawdraw::YELLOW, height);
+        framebuffer_holds_page_ = true;
+        return;
+    }
     if (quick_switch_open_) {
         rawdraw::DrawDesktopMenu(fb, width, height, desktop_cursor_, home_page_ == RawDrawPageId::Calendar,
                                  IsHttpServerRunning(), desktop_save_failed_);
@@ -1399,7 +1450,6 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
     static_assert(std::size(pages) == rawdraw::kDesktopMenuCount);
     if (!quick_switch_open_) {
         if (event.type != Key::kDownLongPress && event.type != Key::kUpDoubleClick) return false;
-        if (current_page_ == RawDrawPageId::VoiceMemos) memo_renderer_->Leave();
         const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
         desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
         quick_switch_open_ = true;
@@ -1679,6 +1729,16 @@ bool RawDrawUiManager::ReturnToHomeForSleep() {
     }
     RefreshActivePage(RefreshIntent::FullColor);
     return true;
+}
+
+void RawDrawUiManager::SetReminderNotice(const std::vector<std::string>& lines) {
+    {
+        std::lock_guard lock(ui_state_mutex_);
+        if (lines.empty() && reminder_lines_.empty()) return;
+        reminder_lines_ = lines;
+        reminder_index_ = 0;
+    }
+    RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
 }
 
 bool RawDrawUiManager::ShowLowBatteryNotice(int battery_level) {

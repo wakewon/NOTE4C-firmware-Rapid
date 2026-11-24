@@ -20,14 +20,14 @@ std::string With(std::string value, const std::string& from, const std::string& 
 }
 
 void TestTasks() {
-    const std::string valid = R"({"status":"ready","date":"2028-02-29","time":"15:00","title":"取快递"})";
-    planner::Task draft;
+    const std::string valid = R"({"status":"ready","items":[{"date":"2028-02-29","time":"15:00","title":"取快递","end_date":null,"end_time":null}]})";
+    std::vector<planner::Task> tasks;
     std::string error;
-    assert(voice::contract::ParseTaskResponse(Reply(valid), draft, error));
-    assert(error.empty() && draft.date == 20280229 && draft.minutes == 900 && draft.title == "取快递" &&
-           !draft.id);
-    assert(voice::contract::ParseTaskResponse(Reply(With(valid, "\"15:00\"", "null")), draft, error));
-    assert(draft.minutes == -1);
+    assert(voice::contract::ParseTasksResponse(Reply(valid), tasks, error));
+    assert(error.empty() && tasks.size() == 1 && tasks.front().date == 20280229 && tasks.front().minutes == 900 && tasks.front().title == "取快递" &&
+           !tasks.front().id);
+    assert(voice::contract::ParseTasksResponse(Reply(With(valid, "\"15:00\"", "null")), tasks, error));
+    assert(tasks.front().minutes == -1);
 
     for (const auto& inner : {With(valid, "2028-02-29", "2027-02-29"), With(valid, "2028-02-29", "明天"),
                               With(valid, "15:00", "24:00"), With(valid, "15:00", "3:00"),
@@ -36,11 +36,11 @@ void TestTasks() {
                               With(valid, "取快递", std::string(121, 'x')), With(valid, "取快递", "   "),
                               With(valid, "取快递", "取\\u0000快递"), With(valid, "取快递", "\\u00ZZ"),
                               With(valid, "取快递", "\\uD800"), With(valid, "取快递", "取\\n快递")}) {
-        assert(!voice::contract::ParseTaskResponse(Reply(inner), draft, error));
-        assert(!error.empty() && !draft.id && draft.title.empty());
+        assert(!voice::contract::ParseTasksResponse(Reply(inner), tasks, error));
+        assert(!error.empty() && tasks.empty());
     }
-    for (const auto& inner : {"{}", R"({"status":"clarify"})", R"([{"status":"ready"}])", " ", "null"}) {
-        assert(!voice::contract::ParseTaskResponse(Reply(inner), draft, error));
+    for (const auto& inner : {"{}", R"({"status":"clarify"})", R"([{"status":"ready"}])", R"({"status":"ready","date":"2028-02-29","time":"15:00","title":"旧格式"})", " ", "null"}) {
+        assert(!voice::contract::ParseTasksResponse(Reply(inner), tasks, error));
     }
     const auto outer = Reply(valid);
     for (const auto& bad :
@@ -49,10 +49,97 @@ void TestTasks() {
           With(outer, "\"index\":0", "\"index\":0,\"index\":0"), With(outer, "\"stop\"", "\"length\""),
           With(outer, "\"assistant\"", "\"user\""),
           With(outer, "\"content\":", "\"refusal\":\"no\",\"content\":"),
-          With(outer, "\"choices\":", "\"error\":{},\"choices\":"), Reply(valid + " extra"),
+          With(outer, "\"choices\":", "\"error\":{},\"choices\":"),
           Reply(With(valid, "\"title\":", "\"ti\\u0074le\":\"a\",\"title\":")),
           Reply(With(valid, "}", ",\"extra\":false}"))})
-        assert(!voice::contract::ParseTaskResponse(bad, draft, error));
+        assert(!voice::contract::ParseTasksResponse(bad, tasks, error));
+}
+
+void TestModelResponseFormatting() {
+    // The same punctuation is data inside a JSON string and syntax outside.
+    const std::string title = R"(核对 "{A}"、[B]、\、,}、,]、双逗号,,)";
+    const std::string item = R"({"title":)" + JsonString(title) +
+        R"(,"date":"2028-02-29","time":"15:00","end_date":null,"end_time":null})";
+    const std::string ready = R"({"status":"ready","items":[)" + item + "]}";
+    const std::string bom = "\xef\xbb\xbf";
+    auto fence = [](const std::string& tag, const std::string& content) {
+        return "```" + tag + "\r\n" + content + "\r\n```";
+    };
+    std::vector<planner::Task> tasks;
+    std::string error;
+    for (const auto& content : {
+            ready, bom + ready, "整理结果如下：\n" + ready, ready + " extra",
+            "结果如下：\r\n" + ready + "\r\n请查看。",
+            fence("", ready), fence("json", ready), fence("JSON", ready), fence("plain", ready),
+            "结果如下：\n" + fence("JSON", ready) + "\n请查收。",
+            With(ready, "}]}", ", \n}]}"),   // last member of an item
+            With(ready, "}]}", "}, \t]}"),   // last item in the array
+            With(ready, "}]}", "}],\r\n}"),  // last root member
+            fence("json", With(ready, "}]}", ", }, ], }"))}) {
+        assert(voice::contract::ParseTasksResponse(Reply(content), tasks, error));
+        assert(error.empty() && tasks.size() == 1);
+        const auto& task = tasks.front();
+        assert(task.title == title && task.date == 20280229 && task.minutes == 900);
+        assert(task.end_date == 0 && task.end_minutes == -1);
+    }
+
+    const std::string clarify = R"({"status":"clarify"})";
+    const std::string prefix = "结果：\n";
+    auto rejected = [&](const std::string& response) {
+        // A failed request must also discard the previous successful result.
+        tasks.assign(1, planner::Task{});
+        assert(!voice::contract::ParseTasksResponse(response, tasks, error));
+        assert(tasks.empty() && !error.empty());
+    };
+    for (const auto& content : {
+            ready + "\n" + ready, ready + "\n更正如下：\n" + clarify,
+            fence("json", clarify) + "\n" + fence("json", ready),
+            "[" + ready + "]", prefix + fence("json", "[" + ready + "]"),
+            ready.substr(0, ready.size() - 1), With(ready, "\"time\":", "\"time\" "),
+            With(ready, "2028-02-29", "2027-02-29"),
+            With(ready, "\"end_date\":null,", ""), With(ready, "\"end_time\":null", "\"end_time\":"),
+            With(ready, "\"time\":", R"("t\u0069me":null,"time":)"),
+            With(ready, "\"items\":[", "\"items\":[,"),
+            With(ready, "}]}", "},,]}"), With(ready, "}]}", ",,}]}"),
+            With(ready, "}]}", "}],,}"), With(ready, "\"status\":", ",\"status\":")}) {
+        rejected(Reply(content));
+    }
+
+    // Wrapper and trailing-comma tolerance applies only to message.content.
+    const auto outer = Reply(fence("json", ready));
+    rejected("结果：\n" + outer);
+    rejected(fence("json", outer));
+    rejected(outer.substr(0, outer.size() - 1));
+    rejected(outer.substr(0, outer.size() - 1) + ",}");
+    rejected(outer + "\n" + outer);
+}
+
+void TestIntervalWithNestedPoint() {
+    const std::string interval = R"({"title":"值班","date":"2028-02-29","time":"22:00","end_date":"2028-03-01","end_time":"06:00"})";
+    const std::string point = R"({"title":"巡检","date":"2028-03-01","time":"02:00","end_date":null,"end_time":null})";
+    auto batch = [](const std::string& items) {
+        return Reply(R"({"status":"ready","items":[)" + items + "]}");
+    };
+    std::vector<planner::Task> tasks;
+    std::string error;
+    assert(voice::contract::ParseTasksResponse(batch(interval + "," + point), tasks, error));
+    assert(tasks.size() == 2 && tasks[0].date == 20280229 && tasks[0].minutes == 1320 &&
+           tasks[0].end_date == 20280301 && tasks[0].end_minutes == 360);
+    assert(tasks[1].title == "巡检" && tasks[1].minutes == 120 && !tasks[1].end_date);
+    const auto all_day = With(point, "\"02:00\"", "null");
+    assert(voice::contract::ParseTasksResponse(batch(all_day), tasks, error));
+    assert(tasks.front().minutes == -1 && !tasks.front().end_date);
+    for (const auto& invalid : {With(interval, "2028-03-01", "2028-02-28"), With(interval, "22:00", "24:00"),
+                                With(interval, "\"06:00\"", "null"), With(interval, "\"22:00\"", "null"),
+                                With(point, "\"end_date\":null,", ""), With(point, "巡检", " "),
+                                With(point, "2028-03-01", "2028-02-30")}) {
+        assert(!voice::contract::ParseTasksResponse(batch(point + "," + invalid), tasks, error));
+        assert(tasks.empty());
+    }
+    for (const auto& invalid : {batch(""), batch(point + "," + point), batch("null"), batch("1,2,3,4,5"),
+                                Reply(R"({"status":"clarify","items":[]})")}) {
+        assert(!voice::contract::ParseTasksResponse(invalid, tasks, error) && tasks.empty());
+    }
 }
 
 void TestTranscriptAndWav() {
@@ -138,6 +225,8 @@ void TestSpeechChunks() {
 
 int main() {
     TestTasks();
+    TestModelResponseFormatting();
+    TestIntervalWithNestedPoint();
     TestTranscriptAndWav();
     TestSettings();
     TestSpeechChunks();

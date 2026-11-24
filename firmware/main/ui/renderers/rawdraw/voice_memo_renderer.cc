@@ -79,15 +79,25 @@ std::string Duration(const voice::Memo& memo) {
     return out;
 }
 
-std::string DraftWhen(const planner::Task& task) {
-    char out[48];
-    const int date = task.date;
-    if (!planner::ValidDate(date)) return "日期待核对";
-    std::snprintf(out, sizeof(out), "%04d/%02d/%02d", date / 10000, date / 100 % 100, date % 100);
-    if (task.minutes < 0) return std::string(out) + "  全天";
-    char hour[14];
-    std::snprintf(hour, sizeof(hour), "  %02d:%02d", task.minutes / 60, task.minutes % 60);
-    return std::string(out) + hour;
+std::string When(const planner::Task& item) {
+    char stamp[48];
+    std::snprintf(stamp, sizeof(stamp), "%04d/%02d/%02d", item.date / 10000,
+                  item.date / 100 % 100, item.date % 100);
+    std::string when(stamp);
+    if (item.minutes < 0) return when + "  全天";
+    std::snprintf(stamp, sizeof(stamp), "  %02d:%02d", item.minutes / 60, item.minutes % 60);
+    when += stamp;
+    if (item.end_date) {
+        when += " - ";
+        if (item.end_date != item.date) {
+            std::snprintf(stamp, sizeof(stamp), "%04d/%02d/%02d ", item.end_date / 10000,
+                          item.end_date / 100 % 100, item.end_date % 100);
+            when += stamp;
+        }
+        std::snprintf(stamp, sizeof(stamp), "%02d:%02d", item.end_minutes / 60, item.end_minutes % 60);
+        when += stamp;
+    }
+    return when;
 }
 
 void Row(const Canvas& c, int y, int h, const std::string& label, const std::string& detail, bool focus) {
@@ -114,16 +124,12 @@ void Band(const Canvas& c, const std::string& label, const std::string& meta = {
 const char* ActivityLabel(Activity activity) {
     switch (activity) {
         case Activity::Recording: return "正在录音";
-        case Activity::Playing: return "正在回听";
+        case Activity::Saving: return "正在暂存";
+        case Activity::Connecting: return "正在连接 Wi-Fi";
         case Activity::Transcribing: return "正在转写";
-        case Activity::Extracting: return "正在提取待办";
-        case Activity::Speaking: return "正在朗读";
+        case Activity::Extracting: return "正在整理事项";
         default: return "";
     }
-}
-
-bool CanStop(Activity activity) {
-    return activity == Activity::Recording || activity == Activity::Playing || activity == Activity::Speaking;
 }
 
 void Transport(const Canvas& c, Activity activity) {
@@ -131,10 +137,8 @@ void Transport(const Canvas& c, Activity activity) {
     constexpr int wave[] = {14,32,48,28,62,36,18};
     for (size_t i = 0; i < std::size(wave); ++i) c.Fill(19 + i * 9, 129 - wave[i] / 2, 5, wave[i], WHITE);
     c.Text(106, 96, ActivityLabel(activity));
-    const char* tip = activity == Activity::Recording ? "短按 BOOT 结束并保存" :
-                      CanStop(activity) ? "短按 BOOT 停止" : "完成后会更新此页";
-    c.Text(106, 126, tip);
-    if (activity == Activity::Recording) c.Text(106, 152, "单段上限 30 秒");
+    c.Text(106, 126, activity == Activity::Recording ? "松开 BOOT 即可提交" : "处理完成后自动添加到日程");
+    if (activity == Activity::Recording) c.Text(106, 152, "最长 30 秒");
 }
 
 void Choice(const Canvas& c, bool yes, const char* positive) {
@@ -168,55 +172,29 @@ void VoiceMemoRenderer::Reload() {
     // Read the counter first. A worker finishing during the copy will be noticed
     // on the next tick. All rendering and button handling stay on the UI task.
     revision_ = voice::MemoRevision();
-    const auto old_activity = state_.activity;
-    const bool had_text = Selected() && !Selected()->transcript.empty();
-    const auto old_draft = state_.draft_id;
+    const bool was_busy = state_.activity != Activity::Idle;
+    const auto old_saved = state_.last_saved_memo;
     state_ = voice::GetMemoState();
     loaded_ = true;
-    if (selected_id_ && !Selected()) {
+    if (state_.activity == Activity::Recording || was_busy || !Selected()) {
         screen_ = Screen::List;
-        selected_id_ = 0;
+        selected_id_ = state_.memos.empty() ? 0 : state_.memos.front().id;
     }
-    if (awaiting_record_ && state_.activity == Activity::Idle) {
-        if (!state_.memos.empty() && state_.memos.front().id != previous_newest_) selected_id_ = state_.memos.front().id;
-        awaiting_record_ = false;
-    }
-    if (state_.draft_id && (old_draft != state_.draft_id || old_activity == Activity::Extracting)) {
-        screen_ = Screen::Draft;
-        selected_id_ = state_.draft_id;
-        confirm_ = false;
-    } else if (screen_ == Screen::Draft && state_.draft_id != selected_id_) {
-        screen_ = Selected() ? Screen::Actions : Screen::List;
-    }
-    if (old_activity == Activity::Transcribing && state_.activity == Activity::Idle &&
-        !had_text && screen_ == Screen::Actions && Selected() && !Selected()->transcript.empty()) {
-        screen_ = Screen::Transcript;
-        text_page_ = 0;
-    }
+    if (state_.last_saved_memo && state_.last_saved_memo != old_saved && !state_.added.empty())
+        screen_ = Screen::Saved;
 }
 
 std::vector<VoiceMemoRenderer::Action> VoiceMemoRenderer::Actions() const {
-    std::vector<Action> actions{Action::Play};
-    if (const auto* memo = Selected(); memo && !memo->transcript.empty()) {
-        actions.push_back(Action::Read);
-        actions.push_back(Action::Extract);
-        if (state_.draft_id == selected_id_) actions.push_back(Action::Draft);
-        actions.push_back(Action::Speak);
-    } else {
-        actions.push_back(Action::Transcribe);
-    }
+    std::vector<Action> actions{Action::Retry};
+    if (Selected() && !Selected()->transcript.empty()) actions.push_back(Action::Read);
     actions.push_back(Action::Delete);
     return actions;
 }
 
 const char* VoiceMemoRenderer::ActionLabel(Action action) {
     switch (action) {
-        case Action::Play: return "回听原音";
-        case Action::Transcribe: return "转写录音";
+        case Action::Retry: return "重试并加入日程";
         case Action::Read: return "查看转写全文";
-        case Action::Extract: return "从文字提取待办";
-        case Action::Draft: return "核对待办建议";
-        case Action::Speak: return "朗读转写文字";
         case Action::Delete: return "删除这条备忘";
     }
     return "";
@@ -224,22 +202,9 @@ const char* VoiceMemoRenderer::ActionLabel(Action action) {
 
 void VoiceMemoRenderer::RunAction(Action action) {
     switch (action) {
-        case Action::Play: voice::PlayMemo(selected_id_); break;
-        case Action::Transcribe: voice::TranscribeMemo(selected_id_); break;
-        case Action::Speak: voice::SpeakMemo(selected_id_); break;
-        case Action::Extract: voice::ExtractMemo(selected_id_); break;
+        case Action::Retry: voice::RetryMemo(selected_id_); break;
         case Action::Read: screen_ = Screen::Transcript; text_page_ = 0; break;
-        case Action::Draft: screen_ = Screen::Draft; confirm_ = false; break;
         case Action::Delete: screen_ = Screen::Delete; confirm_ = false; break;
-    }
-}
-
-void VoiceMemoRenderer::Leave() {
-    // This may also be called on opening the desktop menu. Finalize the WAV
-    // before the microphone disappears from view. Network jobs continue.
-    if (voice::MemoBusy()) {
-        const auto activity = voice::GetMemoState().activity;
-        if (CanStop(activity)) voice::StopAudio();
     }
 }
 
@@ -250,30 +215,25 @@ bool VoiceMemoRenderer::HandleInput(const ButtonEvent& event) {
     const bool activate = key == ButtonEvent::kBootClick;
     const bool back = key == ButtonEvent::kUpLongPress || key == ButtonEvent::kBootLongPress;
     const int step = key == ButtonEvent::kUpClick ? -1 : key == ButtonEvent::kDownClick ? 1 : 0;
-    if (state_.activity != Activity::Idle) {
-        if (CanStop(state_.activity) && (activate || back)) voice::StopAudio();
+    if (state_.activity != Activity::Idle) return true;
+    if (changed) return true;
+    if (screen_ == Screen::Saved) {
+        if (activate || back) screen_ = Screen::List;
         return true;
     }
-    // A stop always applies to the live transport. Other actions must match
-    // the idle list or confirmation the user last saw on the panel.
-    if (changed) return true;
     if (back && screen_ != Screen::List) {
         screen_ = screen_ == Screen::Actions ? Screen::List : Screen::Actions;
         return true;
     }
     if (screen_ == Screen::List) {
-        const int count = static_cast<int>(state_.memos.size()) + 1;
-        if (step) {
+        const int count = static_cast<int>(state_.memos.size());
+        if (step && count) {
             const auto* selected = Selected();
-            const int current = selected ? static_cast<int>(selected - state_.memos.data()) + 1 : 0;
-            const int next = (current + step + count) % count;
-            selected_id_ = next ? state_.memos[next - 1].id : 0;
+            const int current = selected ? static_cast<int>(selected - state_.memos.data()) : 0;
+            selected_id_ = state_.memos[(current + step + count) % count].id;
         } else if (activate && selected_id_) {
             screen_ = Screen::Actions;
             action_index_ = 0;
-        } else if (activate) {
-            previous_newest_ = state_.memos.empty() ? 0 : state_.memos.front().id;
-            awaiting_record_ = voice::StartRecording();
         }
     } else if (screen_ == Screen::Actions) {
         const auto actions = Actions();
@@ -288,11 +248,7 @@ bool VoiceMemoRenderer::HandleInput(const ButtonEvent& event) {
     } else {
         if (step) confirm_ = !confirm_;
         if (activate) {
-            if (screen_ == Screen::Draft) {
-                if (!confirm_) voice::CancelDraft();
-                else if (!voice::ConfirmDraft(selected_id_)) return true;
-                screen_ = Screen::Actions;
-            } else if (!confirm_) {
+            if (!confirm_) {
                 screen_ = Screen::Actions;
             } else if (voice::DeleteMemo(selected_id_)) {
                 screen_ = Screen::List;
@@ -316,7 +272,7 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         c.Fill(15 + 5 * i, 21 - lengths[i] / 2, 3, lengths[i], WHITE);
     }
     c.Text(48, 14, "语音备忘", WHITE);
-    c.Right(390, 14, std::to_string(state_.memos.size()) + " / 12 条", YELLOW);
+    c.Right(390, 14, "待处理 " + std::to_string(state_.memos.size()) + " / 12", YELLOW);
     const auto* memo = Selected();
     const std::string stamp = memo ? Recorded(*memo) : "";
     const auto show_notice = [&](const char* fallback) {
@@ -332,42 +288,54 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         Band(c, "当前操作", state_.activity == Activity::Recording ? "本机录音" : "");
         Transport(c, state_.activity);
         show_notice("");
-        Footer(c, state_.activity == Activity::Recording ? "BOOT 停止并保存     长按下 菜单" :
-                  CanStop(state_.activity) ? "BOOT 停止     长按下 菜单" : "长按下 菜单");
+        Footer(c, state_.activity == Activity::Recording ? "按住说话    松手结束" : "长按下键  桌面菜单");
+        return;
+    }
+    if (screen_ == Screen::Saved && !state_.added.empty()) {
+        Band(c, "已加入日程", std::to_string(state_.added.size()) + " 项");
+        for (size_t i = 0; i < std::min<size_t>(4, state_.added.size()); ++i) {
+            const int y = 79 + 47 * i;
+            const auto& item = state_.added[i];
+            c.Fill(8, y, 384, 43, i % 2 ? WHITE : YELLOW);
+            c.Fill(8, y, 6, 43, RED);
+            c.Text(22, y + 4, FirstLine(item.title, 360));
+            c.Text(22, y + 24, When(item));
+        }
+        Footer(c, "BOOT 收起    长按 BOOT 再记一条");
         return;
     }
     if (screen_ == Screen::List || !memo) {
-        Band(c, "本机录音", "最新在前");
-        const bool focus = selected_id_ == 0;
-        c.Fill(8, 79, 384, 39, focus ? RED : BLACK);
-        c.Text(18, 91, focus ? ">  录一条" : "   录一条", focus ? WHITE : YELLOW);
-        c.Right(382, 91, "最长 30 秒", WHITE);
+        Band(c, "语音收件箱", "最长 30 秒");
+        c.Fill(8, 79, 384, 39, RED);
+        c.Text(20, 91, "按住 BOOT 说话", WHITE);
+        c.Right(381, 91, "松手提交", WHITE);
         if (state_.memos.empty()) {
-            c.Text(16, 141, "还没有录音");
-            c.Text(16, 172, "按 BOOT 开始，再按一次保存。");
-            show_notice("录音和回听可离线使用。");
+            c.Text(16, 143, "没有待处理的语音");
+            c.Text(16, 174, "可说一个提醒时间，或一段日程的起止时间。");
+            show_notice("");
         } else {
-            const int index = memo ? static_cast<int>(memo - state_.memos.data()) : -1;
+            const int index = memo ? static_cast<int>(memo - state_.memos.data()) : 0;
             const int start = std::max(0, index - 2);
             for (int i = start; i < std::min<int>(start + 3, state_.memos.size()); ++i) {
                 const auto& row = state_.memos[i];
-                const std::string label = row.transcript.empty() ? Recorded(row) : FirstLine(row.transcript, 244);
-                Row(c, 124 + 35 * (i - start), 34, label, Duration(row), i == index);
+                const bool text = !row.transcript.empty();
+                Row(c, 124 + 35 * (i - start), 34, text ? FirstLine(row.transcript, 232) : Recorded(row),
+                    text ? "已转写" : "待转写", i == index);
             }
-            show_notice("");
+            show_notice("选择暂存，可重试或删除。");
         }
-        Footer(c, "上下 选择    BOOT 打开    长按下 菜单");
+        Footer(c, state_.memos.empty() ? "长按下键  桌面菜单" : "上下 选择    BOOT 打开    长按下 菜单");
     } else if (screen_ == Screen::Actions) {
         const auto actions = Actions();
         action_index_ = std::clamp(action_index_, 0, int(actions.size()) - 1);
-        Band(c, stamp + "   " + Duration(*memo), std::to_string(action_index_ + 1) + " / " + std::to_string(actions.size()));
+        Band(c, stamp + (memo->duration_ms ? "   " + Duration(*memo) : ""), std::to_string(action_index_ + 1) + " / " + std::to_string(actions.size()));
         const int start = std::max(0, action_index_ - 3);
         for (int i = start; i < std::min<int>(start + 4, actions.size()); ++i) {
             const auto action = actions[i];
-            const bool online = action == Action::Extract || action == Action::Transcribe || action == Action::Speak;
+            const bool online = action == Action::Retry;
             Row(c, 78 + (i - start) * 37, 36, ActionLabel(action), online ? "联网" : "", i == action_index_);
         }
-        show_notice("云端需连接 Wi-Fi。密钥在设置的「语音配置热点」中填写。");
+        show_notice("时间不明确时可重新录制，或在网页手动添加。");
         Footer(c, "上下 选择    BOOT 执行    长按上 返回");
     } else if (screen_ == Screen::Transcript) {
         const auto lines = Lines(memo->transcript, 374);
@@ -377,22 +345,13 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         for (int i = text_page_ * kLinesPerPage; i < std::min<int>((text_page_ + 1) * kLinesPerPage, lines.size()); ++i)
             c.Text(12, 86 + (i % kLinesPerPage) * 25, lines[i]);
         Footer(c, "上下 翻页    BOOT 返回    长按下 菜单");
-    } else if (screen_ == Screen::Draft) {
-        Band(c, "核对待办建议", "确认后写入日程");
-        c.Fill(8, 80, 384, 28, RED);
-        c.Text(16, 86, DraftWhen(state_.draft), WHITE);
-        const auto lines = Lines(state_.draft.title, 366);
-        for (int i = 0; i < std::min<int>(3, lines.size()); ++i) c.Text(15, 119 + i * 22, lines[i]);
-        if (!state_.notice.empty()) c.Text(15, 195, FirstLine(state_.notice, 366));
-        Choice(c, confirm_, "加入日程");
-        Footer(c, "上下 选择    BOOT 确认    长按上 返回");
     } else {
         Band(c, "删除备忘", "不可撤销");
         c.Fill(9, 89, 5, 98, RED);
-        c.Text(28, 96, stamp + "    " + Duration(*memo));
-        c.Text(28, 130, "删除这条录音及其转写文字？");
+        c.Text(28, 96, stamp);
+        c.Text(28, 130, "删除这条待处理的语音或文字？");
         if (!state_.notice.empty()) c.Text(18, 192, FirstLine(state_.notice, 366));
-        Choice(c, confirm_, "删除录音");
+        Choice(c, confirm_, "删除暂存");
         Footer(c, "上下 选择    BOOT 确认    长按上 返回");
     }
 }

@@ -49,9 +49,8 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     const int date = browse_date_ ? browse_date_ : today;
     int cursor = -1;
     int row = 0;
-    for (const auto& task : tasks_) {
-        if (task.date != date) continue;
-        if (task.id == selected_id_) cursor = row;
+    for (const auto* task : planner::TasksOnDate(tasks_, date)) {
+        if (task->id == selected_id_) cursor = row;
         ++row;
     }
     if (cursor < 0) selected_id_ = 0;
@@ -82,26 +81,22 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
     if (selected_id_ || key == ButtonEvent::kUpLongPress) {
         LoadTasks();
         if (read_failed_) return true;
-        auto begin = std::lower_bound(tasks_.begin(), tasks_.end(), date,
-            [](const auto& task, int value) { return task.date < value; });
-        auto end = std::find_if(begin, tasks_.end(), [date](const auto& task) {
-            return task.date != date;
-        });
+        const auto day = planner::TasksOnDate(tasks_, date);
         if (key == ButtonEvent::kUpLongPress) {
-            if (begin == end) return ReturnToToday();
-            selected_id_ = begin->id;
+            if (day.empty()) return ReturnToToday();
+            selected_id_ = day.front()->id;
             return true;
         }
-        auto item = std::find_if(begin, end, [this](const auto& task) {
-            return task.id == selected_id_;
+        auto item = std::find_if(day.begin(), day.end(), [this](const auto* task) {
+            return task->id == selected_id_;
         });
-        if (item == end) { selected_id_ = 0; return true; }
+        if (item == day.end()) { selected_id_ = 0; return true; }
         if (key == ButtonEvent::kBootClick) {
-            save_failed_ = !planner::SetDone(item->id, !item->done);
+            save_failed_ = !planner::SetDone((*item)->id, !(*item)->done);
         } else if (key == ButtonEvent::kUpClick) {
-            selected_id_ = (item == begin ? end - 1 : item - 1)->id;
+            selected_id_ = (item == day.begin() ? day.back() : *(item - 1))->id;
         } else if (key == ButtonEvent::kDownClick) {
-            selected_id_ = (item + 1 == end ? begin : item + 1)->id;
+            selected_id_ = (item + 1 == day.end() ? day.front() : *(item + 1))->id;
         } else {
             return false;
         }

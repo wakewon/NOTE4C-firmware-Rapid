@@ -1,5 +1,6 @@
 #include "application.h"
 #include "common/voice_memos.h"
+#include "common/reminders.h"
 
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
@@ -847,6 +848,14 @@ void Application::Initialize(bool display_stall_recovery_boot,
         ESP_LOGW(kTag, "Photo storage init failed");
     }
 
+    // Start capture before initializing/rendering the first UI frame. Release
+    // is handled immediately by the button task even with normal input gated.
+    const bool waking_to_record = interactive_button_wake && held_wake && !down_wake;
+    if (waking_to_record && gpio_get_level(BOOT_BUTTON_GPIO) == 0) {
+        voice::StartRecording();
+        if (gpio_get_level(BOOT_BUTTON_GPIO) != 0) voice::FinishRecording();
+    }
+
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
     RuntimeGuardRegisterDisplay(lcd);
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
@@ -962,10 +971,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
         const rawdraw::ButtonEvent wake_event{
             down_wake ? rawdraw::ButtonEvent::kDownClick : rawdraw::ButtonEvent::kBootClick};
         if (held_wake) {
-            // Restore the photo index/view under the menu without displaying a
-            // second frame. BOOT management waits for network callbacks below.
+            // Preserve the gallery position beneath the temporary menu or capture page.
             if (!planner_home_) rawdraw_ui_manager_->RestoreHomeState(retained_photo_index, retained_fullscreen, false);
             if (down_wake) rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress});
+            else rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::VoiceMemos);
         } else if (planner_home_) {
             const bool changed = rawdraw_ui_manager_->HandleInput(wake_event);
             if (!changed) rawdraw_ui_manager_->PresentBootBaseline();
@@ -1123,10 +1132,12 @@ void Application::Initialize(bool display_stall_recovery_boot,
         Schedule([this, event, data]() { HandleNetworkEvent(event, data); });
     });
 
-    if (interactive_button_wake && held_wake && !down_wake) {
-        ActivateDesktopItem(ui::RawDrawPageId::APTransfer);
-    } else if (network_sync_pending_) {
-        StartScheduledNetworkSync();
+    const bool sync_clock_due = network_sync_pending_;
+    const bool warm_reminders = scheduler_timer_wake_ && !battery_critical_ && wifi_enabled_.load() &&
+                                reminder::WantsCacheConnection();
+    if (sync_clock_due || warm_reminders) {
+        network_sync_pending_ = true;
+        StartScheduledNetworkSync(sync_clock_due, warm_reminders);
         MarkBootRecord(kBootFlagNetworkSession);
     } else if (!scheduler_timer_wake_ && boot_kind_ != BootKind::Recovery &&
                !battery_critical_ && wifi_enabled_.load(std::memory_order_acquire)) {
@@ -1155,6 +1166,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
                    esp_timer_get_time() < release_deadline_us) {
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
+            if (waking_to_record && gpio_get_level(wake_gpio) != 0) voice::FinishRecording();
             if (gpio_get_level(wake_gpio) == 0) {
                 ESP_LOGW(kTag,
                          "Wake key GPIO%d still held after 5 s; enabling input anyway",
@@ -1182,26 +1194,33 @@ void Application::PostButtonAction(ButtonAction action) {
     // Initialize() is still waiting for that release. Checked later on the
     // app task, the queued event already saw input_ready_ == true and acted a
     // second time. The startup press is classified and delivered exactly once.
-    if (input_ready_.load(std::memory_order_acquire)) {
-        Schedule([this, action]() { DispatchButtonAction(action); });
+    if (action == ButtonAction::BootReleased) {
+        boot_release_count_.fetch_add(1);
+        voice::FinishRecording();
         return;
     }
-    if (scheduled_wake_accepts_input_.load(std::memory_order_acquire)) {
-        Schedule([this, action]() { HandleInputDuringScheduledWake(action); });
+    const bool ready = input_ready_.load(std::memory_order_acquire);
+    if (ready || scheduled_wake_accepts_input_.load(std::memory_order_acquire)) {
+        const auto releases = boot_release_count_.load();
+        Schedule([this, action, releases, ready]() {
+            if (ready) DispatchButtonAction(action, releases);
+            else HandleInputDuringScheduledWake(action, releases);
+        });
         return;
     }
     ESP_LOGI(kTag, "Button action %d ignored: input not ready",
              static_cast<int>(action));
 }
 
-void Application::DispatchButtonAction(ButtonAction action) {
+void Application::DispatchButtonAction(ButtonAction action, uint32_t releases) {
     switch (action) {
         case ButtonAction::UpClick: OnUpClick(); break;
         case ButtonAction::DownClick: OnDownClick(); break;
         case ButtonAction::BootClick: OnBootClick(); break;
+        case ButtonAction::BootReleased: break;  // consumed synchronously
         case ButtonAction::UpLongPress: OnUpLongPress(); break;
         case ButtonAction::DownLongPress: OnDownLongPress(); break;
-        case ButtonAction::BootLongPress: OnBootLongPress(); break;
+        case ButtonAction::BootLongPress: OnBootLongPress(releases); break;
         case ButtonAction::WifiConfigCombo: OnWifiConfigComboLongPress(); break;
     }
 }
@@ -1210,14 +1229,14 @@ void Application::DispatchButtonAction(ButtonAction action) {
 // whole scheduled session (about 25 s for a slideshow refresh), the device
 // then went back to sleep, and the frame simply did not respond. Turn the
 // session interactive instead and act on the press.
-void Application::HandleInputDuringScheduledWake(ButtonAction action) {
+void Application::HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases) {
     if (!scheduler_timer_wake_ || sleep_phase_ != SleepPhase::Awake) {
         ESP_LOGI(kTag, "Button action %d dropped: scheduled wake is already preparing sleep",
                  static_cast<int>(action));
         return;
     }
     PromoteScheduledWakeToInteractive("button press");
-    DispatchButtonAction(action);
+    DispatchButtonAction(action, releases);
 }
 
 void Application::PromoteScheduledWakeToInteractive(const char* reason) {
@@ -1316,7 +1335,7 @@ void Application::OnBootClick() {
     }
 }
 
-void Application::OnBootLongPress() {
+void Application::OnBootLongPress(uint32_t releases) {
     if (!IsInputReady()) return;
     InputScope scope(*this);
     ESP_LOGI(kTag, "BOOT long press");
@@ -1338,6 +1357,12 @@ void Application::OnBootLongPress() {
         if (wifi_enabled_.load(std::memory_order_acquire)) {
             StartInteractiveWifiAttempt();
         }
+        return;
+    }
+    if (rawdraw_ui_manager_->CanStartVoiceCapture()) {
+        if (boot_release_count_.load() != releases) return;
+        if (voice::StartRecording() && releases != boot_release_count_.load()) voice::FinishRecording();
+        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::VoiceMemos);
         return;
     }
     rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kBootLongPress});
@@ -1641,6 +1666,18 @@ void Application::EnsureNetworkInitialized() {
     network_initialized_ = true;
 }
 
+bool Application::RequestVoiceConnection() {
+    if (!wifi_enabled_.load(std::memory_order_acquire)) return false;
+    Schedule([this] {
+        if (battery_critical_ || !wifi_enabled_.load(std::memory_order_acquire) ||
+            WifiManager::GetInstance().IsConnected() || wifi_connect_deadline_us_ > 0 ||
+            (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsApTransferModeRunning()) ||
+            WifiManager::GetInstance().IsConfigMode()) return;
+        StartInteractiveWifiAttempt();
+    });
+    return true;
+}
+
 void Application::StartInteractiveWifiAttempt() {
     if (!wifi_enabled_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Wi-Fi attempt suppressed because switch is OFF");
@@ -1653,7 +1690,7 @@ void Application::StartInteractiveWifiAttempt() {
     WifiManager::GetInstance().StartStation();
 }
 
-void Application::StartScheduledNetworkSync() {
+void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminders) {
     if (!wifi_enabled_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Scheduled network session suppressed because Wi-Fi switch is OFF");
         network_sync_pending_ = false;
@@ -1661,10 +1698,12 @@ void Application::StartScheduledNetworkSync() {
         return;
     }
 
-    // The timer owns a short-lived online session, not SNTP itself. Today time
-    // synchronization is the only registered job; future weather/news/etc.
-    // jobs can join the same session and keep Wi-Fi alive until all are done.
-    scheduled_network_jobs_pending_ = kScheduledNetworkJobTimeSync;
+    cache_connection_extended_ = false;
+    scheduled_network_jobs_pending_ = sync_clock ? kScheduledNetworkJobTimeSync : 0;
+    if (cache_reminders) {
+        scheduled_network_jobs_pending_ |= kScheduledNetworkJobReminderCache;
+        reminder::NoteConnectionAttempt();
+    }
     ESP_LOGI(kTag,
              "Scheduled network session: starting Wi-Fi with %lld s timeout jobs=0x%lx",
              static_cast<long long>(kNetworkSyncTimeoutUs / 1000000),
@@ -1701,7 +1740,14 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             }
             wifi_connect_deadline_us_ = 0;
             wifi_connected_.store(true, std::memory_order_release);
-            StartSntpClockSyncOnce();
+            // Only extend after DHCP. An absent access point still receives
+            // the ordinary 35-second connection budget.
+            if ((scheduled_network_jobs_pending_ & kScheduledNetworkJobReminderCache) && !cache_connection_extended_) {
+                network_sync_deadline_us_ = esp_timer_get_time() + 110LL * 1000000;
+                cache_connection_extended_ = true;
+            }
+            if (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobTimeSync))
+                StartSntpClockSyncOnce();
             if (!update_interactive_ui) {
                 ESP_LOGI(kTag, "Scheduled/background connection kept off the persistent display");
                 break;
@@ -1845,7 +1891,7 @@ void Application::ShowLowBatteryNoticeBeforeSleep() {
 }
 
 void Application::EnterLowPowerSleep(const char* reason) {
-    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy()) return;
+    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy() || reminder::Busy()) return;
     pending_sleep_reason_ = reason ? reason : "unspecified";
     input_ready_.store(false, std::memory_order_release);
     scheduled_wake_accepts_input_.store(false, std::memory_order_release);
@@ -1989,7 +2035,7 @@ void Application::UpdateLowPowerWait(bool display_busy) {
     if (awake_lock_ == nullptr) {
         return;
     }
-    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() &&
+    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() && !reminder::Busy() &&
                         !quiet_recovery_ && !ZectrixIsExternalPowerPresent();
     if (!wanted) {
         EndLowPowerWait(display_busy ? "conditions changed" : "panel idle");
@@ -2123,6 +2169,7 @@ void Application::CommitLowPowerSleep() {
         consider_deadline(slideshow_remaining);
         consider_deadline(sync_remaining);
         consider_deadline(display_invalidation_seconds);
+        consider_deadline(reminder::NextWakeSeconds(wifi_enabled_.load(std::memory_order_acquire)));
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -2246,6 +2293,18 @@ void Application::HandleSntpSynchronized() {
     }
 }
 
+void Application::ShowReminderNotice(const std::vector<std::string>& lines) {
+    if (!rawdraw_ui_manager_) return;
+    // An alarm-only wake adopts metadata without initially decoding the photo.
+    // Rebuild its exact selection and fullscreen state before layering anything
+    // on the glass, so dismissing the alert returns to the same desktop.
+    if (!lines.empty() && scheduler_timer_wake_ && !rawdraw_ui_manager_->DisplayedStateReconstructed()) {
+        rawdraw_ui_manager_->RestoreHomeState(s_retained_schedule.selected_photo_index,
+                                             s_retained_schedule.gallery_fullscreen != 0, false);
+    }
+    rawdraw_ui_manager_->SetReminderNotice(lines);
+}
+
 void Application::Run() {
     bool memo_was_busy = false;
     main_task_.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
@@ -2255,6 +2314,14 @@ void Application::Run() {
                 ? RuntimeGuardPhase::Running
                 : RuntimeGuardPhase::PreparingSleep);
         DrainScheduledCallbacks();
+        if (sleep_phase_ == SleepPhase::Awake && !battery_critical_ && !quiet_recovery_) {
+            const bool online = wifi_connected_.load(std::memory_order_acquire);
+            reminder::Tick(online, IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()));
+            if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobReminderCache) &&
+                !reminder::CacheBusy()) {
+                CompleteScheduledNetworkJob(kScheduledNetworkJobReminderCache);
+            }
+        }
         const bool memo_busy = voice::MemoBusy();
         if (memo_was_busy && !memo_busy) {
             PowerDownUnusedAudio();
@@ -2548,7 +2615,7 @@ void Application::PowerDownUnusedAudio() {
     // The RTC shares its I2C pull-ups with the audio supply. Serialize with
     // lazy codec startup before releasing the rail after a clock transaction.
     std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
-    if (!audio_started_ && !voice::MemoBusy()) ZectrixPowerOffIdleAudioRail();
+    if (!audio_started_ && !voice::AudioInUse()) ZectrixPowerOffIdleAudioRail();
 }
 
 void Application::PlaySound(const std::string_view& sound) {
@@ -2572,7 +2639,7 @@ void Application::StopSound() {
 bool Application::CanEnterSleepMode() const {
     auto* display = Board::GetInstance().GetDisplay();
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
-    return !network_sync_pending_ && !voice::MemoBusy() &&
+    return !network_sync_pending_ && !voice::MemoBusy() && !reminder::Busy() &&
            !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
            (lcd == nullptr || !lcd->IsRefreshPending());
 }
