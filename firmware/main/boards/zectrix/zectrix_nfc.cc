@@ -175,29 +175,14 @@ bool ZectrixNfc::Init() {
     esp_err_t isr_ret = gpio_isr_handler_add(fd_gpio_, &ZectrixNfc::FieldIsrHandler, this);
     if (isr_ret != ESP_OK) {
         ESP_LOGE(kTag, "failed to install NFC FD ISR: %s", esp_err_to_name(isr_ret));
+        vTaskDelete(field_task_);
+        field_task_ = nullptr;
         initialized_.store(false, std::memory_order_release);
         return false;
     }
 
-    if (!PowerOn()) {
-        initialized_.store(false, std::memory_order_release);
-        return false;
-    }
-
-    std::array<uint8_t, 7> uid = {};
-    const esp_err_t uid_ret = ReadUid(&uid);
-    UpdateFieldState(IsFieldLevelActive(), false);
-
-    ESP_LOGI(kTag,
-             "NFC init: addr=0x%02X power_gpio=%d fd_gpio=%d fd_active=%d capacity=%u field=%d uid_ret=%s uid=%02X:%02X:%02X:%02X:%02X:%02X:%02X",
-             static_cast<unsigned>(device_address_),
-             power_gpio_,
-             fd_gpio_,
-             fd_active_level_,
-             static_cast<unsigned>(kUserDataCapacity),
-             HasField() ? 1 : 0,
-             esp_err_to_name(uid_ret),
-             uid[0], uid[1], uid[2], uid[3], uid[4], uid[5], uid[6]);
+    // The factory NFC flow powers up and probes the chip when requested.
+    // Gallery, planner and clock updates need neither the UID nor this rail.
     return true;
 }
 
@@ -216,7 +201,7 @@ bool ZectrixNfc::PowerOn() {
     const esp_err_t ret = Probe();
     if (ret != ESP_OK) {
         ESP_LOGW(kTag, "NFC probe failed after power on: %s", esp_err_to_name(ret));
-        powered_.store(false, std::memory_order_release);
+        PowerOff();
         return false;
     }
     powered_.store(true, std::memory_order_release);

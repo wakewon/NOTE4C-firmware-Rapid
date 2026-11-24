@@ -2,8 +2,8 @@
  * @file font_engine.h
  * @brief Minimal font engine extracted from LVGL (no LVGL runtime dependency)
  *
- * When LVGL is included first, this header uses LVGL's real types.
- * When LVGL is NOT included, it provides minimal standalone definitions.
+ * The firmware uses the same LVGL header as the compiled font assets.
+ * Host previews can use the standalone v9 font interface below.
  *
  * Reference: LVGL src/font/lv_font.h, src/font/lv_font_fmt_txt.c
  */
@@ -14,6 +14,11 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
+
+#ifdef ESP_PLATFORM
+#include <src/font/lv_font.h>
+#endif
 
 // ============================================================
 // Detect whether LVGL types are already available
@@ -63,6 +68,7 @@ typedef struct _lv_font_t {
     bool (*get_glyph_dsc)(const struct _lv_font_t * font, lv_font_glyph_dsc_t * dsc_out,
                           uint32_t letter, uint32_t letter_next);
     const void * (*get_glyph_bitmap)(lv_font_glyph_dsc_t * g_dsc, struct _lv_draw_buf_t * draw_buf);
+    void (*release_glyph)(const struct _lv_font_t * font, lv_font_glyph_dsc_t * g_dsc);
     int32_t line_height;
     int32_t base_line;
     uint8_t subpx : 2;
@@ -80,14 +86,22 @@ typedef struct _lv_font_t {
 
 static inline bool lv_font_get_glyph_dsc(const lv_font_t* font, lv_font_glyph_dsc_t* dsc_out,
                                          uint32_t letter, uint32_t letter_next) {
-    if (!font || !font->get_glyph_dsc) return false;
-    return font->get_glyph_dsc(font, dsc_out, letter, letter_next);
+    if (!dsc_out) return false;
+    memset(dsc_out, 0, sizeof(*dsc_out));
+    for (const lv_font_t* f = font; f != NULL; f = f->fallback) {
+        if (f->get_glyph_dsc && f->get_glyph_dsc(f, dsc_out, letter, f->kerning ? 0 : letter_next) &&
+            !dsc_out->is_placeholder) {
+            dsc_out->resolved_font = f;
+            return true;
+        }
+    }
+    dsc_out->resolved_font = NULL;
+    return false;
 }
 
-static inline const void* lv_font_get_glyph_bitmap(lv_font_glyph_dsc_t* g_dsc,
-                                                   struct _lv_draw_buf_t* draw_buf) {
-    if (!g_dsc || !g_dsc->resolved_font || !g_dsc->resolved_font->get_glyph_bitmap) return NULL;
-    return g_dsc->resolved_font->get_glyph_bitmap(g_dsc, draw_buf);
+static inline void lv_font_glyph_release_draw_data(lv_font_glyph_dsc_t* g) {
+    if (g->entry && g->resolved_font && g->resolved_font->release_glyph)
+        g->resolved_font->release_glyph(g->resolved_font, g);
 }
 
 #ifndef LV_FONT_DECLARE
@@ -95,6 +109,19 @@ static inline const void* lv_font_get_glyph_bitmap(lv_font_glyph_dsc_t* g_dsc,
 #endif
 
 #endif /* !RAWDRAW_HAS_LVGL */
+
+// The board's generated fonts contain plain A1 bitmaps. Older font assets
+// do not set LVGL v9's static_bitmap flag. Request the raw format from the
+// resolved font: lv_font_get_glyph_bitmap always converts into a draw buffer.
+static inline const uint8_t* rawdraw_get_glyph_bitmap(lv_font_glyph_dsc_t* g) {
+    const lv_font_t* font = g->resolved_font;
+    if (g->format != LV_FONT_GLYPH_FORMAT_A1 || !font || !font->get_glyph_bitmap) return NULL;
+    const uint8_t previous = g->req_raw_bitmap;
+    g->req_raw_bitmap = 1;
+    const void* bitmap = font->get_glyph_bitmap(g, NULL);
+    g->req_raw_bitmap = previous;
+    return (const uint8_t*)bitmap;
+}
 
 // ============================================================
 // FONT_DECLARE — always available (alias for LV_FONT_DECLARE)

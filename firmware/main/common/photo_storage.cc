@@ -115,6 +115,17 @@ static void apply_default_metadata(PhotoInfo* info) {
     }
 }
 
+// The writable index and .meta sidecars may contain stale or corrupt paths.
+// All firmware photo saves use this name; never let a persisted path point
+// a read/delete at the planner or another file on the shared partition.
+static bool make_photo_path(const char* id, char (&path)[PHOTO_MAX_PATH]) {
+    const size_t length = strnlen(id, sizeof(PhotoInfo::id));
+    if (length == 0 || length >= sizeof(PhotoInfo::id) ||
+        memchr(id, '/', length) || memchr(id, '\\', length)) return false;
+    snprintf(path, sizeof(path), "%s/%s.bin", kPhotoDir, id);
+    return true;
+}
+
 static bool photo_file_available(const PhotoInfo& info) {
     if (info.id[0] == '\0' || info.path[0] == '\0' || info.file_size == 0) {
         return false;
@@ -188,14 +199,9 @@ static bool load_meta_file(const char* meta_path, PhotoInfo* out_info) {
     if (cJSON_IsNumber(item)) out_info->file_size = static_cast<uint32_t>(item->valuedouble);
     item = cJSON_GetObjectItemCaseSensitive(root, "timestamp");
     if (cJSON_IsNumber(item)) out_info->timestamp = static_cast<uint32_t>(item->valuedouble);
-    item = cJSON_GetObjectItemCaseSensitive(root, "path");
-    if (cJSON_IsString(item) && item->valuestring) {
-        strlcpy(out_info->path, item->valuestring, sizeof(out_info->path));
-    }
-
     cJSON_Delete(root);
     apply_default_metadata(out_info);
-    return out_info->id[0] != '\0';
+    return make_photo_path(out_info->id, out_info->path);
 }
 
 static int rebuild_index_from_meta_files(void) {
@@ -222,9 +228,6 @@ static int rebuild_index_from_meta_files(void) {
             continue;
         }
 
-        if (info.path[0] == '\0') {
-            snprintf(info.path, sizeof(info.path), "%s/%s.bin", kPhotoDir, info.id);
-        }
         if (!photo_file_available(info)) {
             // Skip, but keep the file: this runs during boot, and a stat that
             // fails for any transient reason must not destroy the only other
@@ -395,7 +398,7 @@ static int load_index(void) {
         // already skips one whose file turns out missing or short. Never
         // delete or rewrite anything from here either: a transient failure
         // during a wake must not cost a photo for good.
-        if (info.id[0] == '\0' || info.path[0] == '\0' || info.file_size == 0) {
+        if (!make_photo_path(info.id, info.path) || info.file_size == 0) {
             ESP_LOGW(kTag, "Skipping invalid photo record in index: %s",
                      info.id[0] ? info.id : "<invalid>");
             continue;
@@ -556,6 +559,8 @@ int photo_save(const PhotoInfo *info, const uint8_t *data_1bpp) {
         return -1;
     }
 
+    char bin_path[PHOTO_MAX_PATH];
+    if (!make_photo_path(info->id, bin_path)) return -1;
     int existing_index = -1;
     for (int i = 0; i < s_photo_count; ++i) {
         if (strcmp(s_photos[i].id, info->id) == 0) {
@@ -570,9 +575,6 @@ int photo_save(const PhotoInfo *info, const uint8_t *data_1bpp) {
     }
 
     // Write .bin file
-    char bin_path[PHOTO_MAX_PATH];
-    snprintf(bin_path, sizeof(bin_path), "%s/%s.bin", kPhotoDir, info->id);
-
     FILE *f = fopen(bin_path, "wb");
     if (!f) {
         ESP_LOGE(kTag, "Failed to open %s for writing", bin_path);

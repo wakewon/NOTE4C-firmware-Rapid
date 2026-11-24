@@ -55,9 +55,6 @@ constexpr uint32_t kButtonConfirmClick = 1u << 0;
 constexpr uint32_t kButtonConfirmLong = 1u << 1;
 constexpr uint32_t kButtonUpClick = 1u << 2;
 constexpr uint32_t kButtonDownClick = 1u << 3;
-constexpr int kRtcStartHour = 8;
-constexpr int kRtcStartMinute = 0;
-constexpr int kRtcStartSecond = 0;
 constexpr int kRtcTestDurationSeconds = 5;
 constexpr int64_t kRtcTimeoutUs = 7000000LL;
 
@@ -118,15 +115,6 @@ void FillLine(char* target, size_t size, const char* fmt, ...) {
     vsnprintf(target, size, fmt, args);
     va_end(args);
     target[size - 1] = '\0';
-}
-
-void FillClock(char* target, size_t size, const tm& local_tm) {
-    FillLine(target, size, "%02d:%02d:%02d",
-             local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec);
-}
-
-int SecondsOfDay(const tm& local_tm) {
-    return local_tm.tm_hour * 3600 + local_tm.tm_min * 60 + local_tm.tm_sec;
 }
 
 void ResetSnapshot(FactoryTestSnapshot* snapshot) {
@@ -578,22 +566,15 @@ void FactoryTestService::FlowTask() {
             continue;
         }
 
-        tm start_tm = {};
-        start_tm.tm_year = 124;
-        start_tm.tm_mon = 0;
-        start_tm.tm_mday = 1;
-        start_tm.tm_wday = 1;
-        start_tm.tm_hour = kRtcStartHour;
-        start_tm.tm_min = kRtcStartMinute;
-        start_tm.tm_sec = kRtcStartSecond;
-
         rtc->ConsumeInterrupt();
         rtc->StopCountdownTimer();
         rtc->DisableAlarm();
         rtc->ClearAlarmFlag();
         rtc->ClearTimerFlag();
 
-        bool ok = rtc->SetTime(start_tm) && rtc->StartCountdownTimer(kRtcTestDurationSeconds);
+        int start_second = 0;
+        bool ok = rtc->ReadOscillatorSecond(start_second) &&
+                  rtc->StartCountdownTimer(kRtcTestDurationSeconds);
         if (ok) {
             const int64_t deadline_us = esp_timer_get_time() + kRtcTimeoutUs;
             bool fired = false;
@@ -601,36 +582,32 @@ void FactoryTestService::FlowTask() {
             bool flag_hit = false;
             bool time_reached = false;
             bool read_ok = true;
-            tm current_tm = start_tm;
-            const int start_seconds = SecondsOfDay(start_tm);
+            int current_second = start_second;
             while (esp_timer_get_time() < deadline_us) {
-                read_ok = rtc->GetTime(current_tm);
+                read_ok = rtc->ReadOscillatorSecond(current_second);
                 const bool pending = rtc->ConsumeInterrupt();
                 gpio_hit = gpio_get_level(RTC_INT_GPIO) == 0;
                 flag_hit = rtc->IsTimerFired();
                 fired = fired || pending || gpio_hit || flag_hit;
                 if (read_ok) {
-                    const int elapsed_seconds = SecondsOfDay(current_tm) - start_seconds;
-                    time_reached = elapsed_seconds >= kRtcTestDurationSeconds;
+                    const int elapsed_seconds = (60 + current_second - start_second) % 60;
+                    time_reached = elapsed_seconds >= kRtcTestDurationSeconds &&
+                                   elapsed_seconds <= kRtcTimeoutUs / 1000000 + 1;
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
-                        char now_line[96];
-                        FillClock(now_line, sizeof(now_line), current_tm);
                         FillLine(snapshot_.detail1, sizeof(snapshot_.detail1),
-                                 "SET=%02d:%02d:%02d",
-                                 kRtcStartHour, kRtcStartMinute, kRtcStartSecond);
-                        FillLine(snapshot_.detail2, sizeof(snapshot_.detail2), "NOW=%s", now_line);
+                                 "起始秒=%02d", start_second);
+                        FillLine(snapshot_.detail2, sizeof(snapshot_.detail2), "当前秒=%02d", current_second);
                         FillLine(snapshot_.detail3, sizeof(snapshot_.detail3), "INT=%s TF=%d",
                                  gpio_hit || pending ? "HIT" : "WAIT", flag_hit ? 1 : 0);
                         FillLine(snapshot_.detail4, sizeof(snapshot_.detail4), "elapsed=%d/%ds",
-                                 elapsed_seconds < 0 ? 0 : elapsed_seconds, kRtcTestDurationSeconds);
+                                 elapsed_seconds, kRtcTestDurationSeconds);
                     }
                 } else {
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         FillLine(snapshot_.detail1, sizeof(snapshot_.detail1),
-                                 "SET=%02d:%02d:%02d",
-                                 kRtcStartHour, kRtcStartMinute, kRtcStartSecond);
+                                 "起始秒=%02d", start_second);
                         FillLine(snapshot_.detail2, sizeof(snapshot_.detail2), "NOW=READ_FAIL");
                         FillLine(snapshot_.detail3, sizeof(snapshot_.detail3), "INT=%s TF=%d",
                                  gpio_hit || pending ? "HIT" : "WAIT", flag_hit ? 1 : 0);
@@ -684,7 +661,7 @@ void FactoryTestService::FlowTask() {
             if (!time_reached) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    FillLine(snapshot_.hint, sizeof(snapshot_.hint), "RTC 时间未走到 08:00:05");
+                    FillLine(snapshot_.hint, sizeof(snapshot_.hint), "RTC 走时未达到 5 秒");
                 }
                 PublishSnapshotLocked();
                 mark_failure_and_wait_poweroff(FactoryTestStep::kRtc, "RTC 时间未正常递增");
@@ -701,7 +678,7 @@ void FactoryTestService::FlowTask() {
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            FillLine(snapshot_.detail1, sizeof(snapshot_.detail1), "SET=08:00:00");
+            FillLine(snapshot_.detail1, sizeof(snapshot_.detail1), "起始秒=--");
             FillLine(snapshot_.detail2, sizeof(snapshot_.detail2), "NOW=--:--:--");
             FillLine(snapshot_.detail3, sizeof(snapshot_.detail3), "INT=WAIT TF=0");
             FillLine(snapshot_.detail4, sizeof(snapshot_.detail4), "elapsed=0/%ds 重试中", kRtcTestDurationSeconds);

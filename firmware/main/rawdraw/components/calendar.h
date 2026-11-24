@@ -56,6 +56,9 @@ public:
         bool is_leap_month; // true if this is a leap month (闰月)
     };
 
+    static int DaysInMonth(int year, int month);
+    static int WeekdayOfDate(int year, int month, int day);  // 0=Sun
+
     /**
      * @brief Convert Gregorian date to lunar date
      * @return LunarDate, or {0,0,0,false} if year out of range
@@ -70,7 +73,7 @@ public:
 
     static const char* GetLunarMonthName(int month);    // 正月..腊月
     static const char* GetLunarDayName(int day);         // 初一..三十
-    static const char* GetSolarTerm(int month, int day); // 节气名称
+    static const char* GetSolarTerm(int year, int month, int day); // 节气名称
 
     // ============================================================
     // Configuration
@@ -195,8 +198,6 @@ public:
 private:
     // Calendar math
     static bool IsLeap(int year);
-    static int DaysInMonth(int year, int month);
-    static int WeekdayOfDate(int year, int month, int day);  // 0=Sun
     int FirstDayOfMonth() const;  // 0=Sun
 
     // Rendering sub-methods

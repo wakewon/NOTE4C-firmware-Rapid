@@ -1,0 +1,134 @@
+R"PLANNER(<!doctype html>
+<html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>日程手册 · 待办管理</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f2ea;color:#241f1b;font:16px/1.5 "Work Sans",system-ui,sans-serif}
+main{max-width:650px;margin:0 auto;padding:20px}
+header,nav,.actions,.summary,.dates,.task{display:flex;align-items:center;gap:12px}
+header,.summary{justify-content:space-between}
+header{border-bottom:3px solid;padding:7px 0 12px}
+h1,h2{margin:0;font-family:"Songti SC","Noto Serif CJK SC",serif;line-height:1.3}
+h1{font-size:clamp(27px,6vw,40px)}h2{font-size:20px}p{margin:8px 0}
+a{color:inherit;text-underline-offset:4px}
+form{margin:22px 0 18px;padding:18px;background:#fffdf8;border:1px solid #d2cabd;border-top:4px solid #ab3027}
+label{display:block;margin:10px 0 0;font-size:14px;font-weight:600}
+.dates{align-items:end;flex-wrap:wrap}.dates label{flex:1;min-width:140px}
+input,button{font:inherit;color:inherit}
+input:not([type=checkbox]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
+button{background:#fffdf8;border:1px solid #a99f90;border-radius:3px;padding:6px 12px;cursor:pointer}
+button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color:#9d2923}
+.actions{margin-top:14px}.summary span,small,time{color:#60584e;font-size:14px}
+.task{padding:10px 0;border-bottom:1px solid #d4cdc0;align-items:start}.task input{width:20px;height:20px;margin:4px 2px;accent-color:#9d2923}
+.item{flex:1;min-width:0}.item strong{display:block;overflow-wrap:anywhere}
+.done strong{color:#6f685f;text-decoration:line-through}.task button{padding:4px 8px;font-size:14px}
+#status{min-height:1.5em;color:#852820;font-size:14px}footer{margin-top:25px;border-top:1px solid #d2cabd;padding-top:12px}
+</style></head><body><main>
+<header><h1>日程手册</h1><nav aria-label="设备管理"><a href="/">设备首页</a><a href="/gallery">相册传图</a></nav></header>
+<form id="editor"><h2 id="form-title">添加待办</h2>
+<label>事项<input id="title" type="text" required maxlength="120" autocomplete="off" placeholder="待办内容"></label>
+<div class="dates"><label>日期<input id="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
+<label>时间（留空为全天）<input id="time" type="time"></label></div>
+<div class="actions"><button id="save" class="primary" type="submit" disabled>保存待办</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
+<div class="summary"><h2>全部待办</h2><button id="reload">刷新</button></div>
+<p id="status" role="status" aria-live="polite"></p><div id="tasks"></div>
+<footer><button id="clock">用手机校时</button> <small>设备使用 UTC+8</small></footer>
+</main><script>
+'use strict';
+const el=id=>document.getElementById(id);
+let revision=null, editId=0, editRevision=0, editDone=false, busy=false, draftChanged=false;
+function dateText(date){
+  const s=String(date).padStart(8,'0');
+  return s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6);
+}
+function timeText(minutes){
+  return minutes<0?'':String(Math.floor(minutes/60)).padStart(2,'0')+':'+String(minutes%60).padStart(2,'0');
+}
+function resetEditor(){
+  draftChanged=false;editId=0;el('form-title').textContent='添加待办';el('title').value='';el('time').value='';
+  el('date').value=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  el('cancel').hidden=true;
+}
+function edit(item){
+  if(busy || (draftChanged && !confirm('放弃当前草稿并编辑选中的待办？')))return;
+  draftChanged=false;editId=item.id;editDone=item.done;editRevision=revision;
+  el('form-title').textContent='编辑待办';el('title').value=item.title;
+  el('date').value=dateText(item.date);el('time').value=timeText(item.minutes);
+  el('cancel').hidden=false;el('title').focus();
+}
+function render(tasks){
+  const list=el('tasks');list.replaceChildren();
+  if(!tasks.length){list.textContent='还没有待办。';return}
+  for(const item of tasks){
+    const row=document.createElement('div');row.className=item.done?'task done':'task';
+    const check=document.createElement('input');check.type='checkbox';check.checked=item.done;
+    check.setAttribute('aria-label',item.title+' 完成状态');
+    check.onchange=()=>{check.checked=item.done;mutate({op:'check',id:item.id,done:!item.done,revision})};
+    const body=document.createElement('div');body.className='item';
+    const title=document.createElement('strong');title.textContent=item.title;
+    const when=document.createElement('time');when.textContent=dateText(item.date)+' · '+(timeText(item.minutes)||'全天');
+    body.append(title,when);
+    const change=document.createElement('button');change.textContent='编辑';change.onclick=()=>edit(item);
+    const remove=document.createElement('button');remove.textContent='删除';
+    remove.onclick=()=>{if(!busy && confirm('删除「'+item.title+'」？'))mutate({op:'remove',id:item.id,revision})};
+    row.append(check,body,change,remove);list.append(row);
+  }
+}
+async function load(){
+  const res=await fetch('/api/tasks',{cache:'no-store'});
+  if(!res.ok)throw Error('读取失败，请检查设备连接后刷新。');
+  const data=await res.json();revision=data.revision;
+  render(data.tasks);el('save').disabled=false;
+  return data.tasks;
+}
+async function mutate(command){
+  if(busy || (command.op!=='clock' && revision===null))return;
+  busy=true;el('status').textContent='正在提交…';
+  const writingDraft=command.op==='add'||command.op==='edit';
+  const fields=['title','date','time','save','cancel'];
+  if(writingDraft)fields.forEach(id=>el(id).disabled=true);
+  try{
+    const res=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command)});
+    if(res.status===409){
+      const latest=await load();
+      if(command.op==='edit'){
+        const item=latest.find(task=>task.id===editId);
+        if(!item){
+          editId=0;el('form-title').textContent='另存为新待办';
+          throw Error('原待办已删除，草稿已保留，可另存为新待办。');
+        }
+        editRevision=revision;editDone=item.done;
+      }
+      throw Error('列表已有更改，请核对最新内容后再提交。');
+    }
+    if(!res.ok){const e=await res.json();throw Error(e.error||'保存失败')}
+    if(command.op==='clock'){el('status').textContent='校时已提交';return}
+    if(command.op==='add'||command.op==='edit'||(command.op==='remove' && command.id===editId))resetEditor();
+    await load();el('status').textContent='已保存';
+  }catch(err){el('status').textContent=err.message}
+  finally{
+    if(writingDraft)fields.forEach(id=>el(id).disabled=false);
+    busy=false;
+  }
+}
+el('editor').onsubmit=event=>{
+  event.preventDefault();const title=el('title').value.trim();
+  if(!title || new TextEncoder().encode(title).length>120){
+    el('status').textContent='事项须为 1–120 个 UTF-8 字节，约 40 个汉字。';return;
+  }
+  const t=el('time').value;
+  mutate({op:editId?'edit':'add',id:editId,title,date:Number(el('date').value.replaceAll('-','')),
+          minutes:t?Number(t.slice(0,2))*60+Number(t.slice(3,5)):-1,done:editId?editDone:false,
+          revision:editId?editRevision:revision});
+};
+el('editor').oninput=()=>{draftChanged=true};
+el('cancel').onclick=resetEditor;
+async function reload(){
+  if(busy)return;busy=true;
+  try{await load();el('status').textContent=''}catch(err){el('status').textContent=err.message}
+  finally{busy=false}
+}
+el('reload').onclick=reload;
+el('clock').onclick=()=>mutate({op:'clock',epoch:Math.floor(Date.now()/1000)});
+resetEditor();reload();
+</script></body></html>)PLANNER"

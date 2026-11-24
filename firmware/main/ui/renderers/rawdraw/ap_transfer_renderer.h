@@ -59,7 +59,8 @@ public:
                                const std::string& password,
                                const std::string& url,
                                const std::string& hint,
-                               const std::string& exit_hint);
+                               const std::string& exit_hint,
+                               bool local_network = false);
 
     // Exit callback
     void SetExitCallback(std::function<void()> callback);
@@ -75,11 +76,12 @@ private:
     // Photos saved since this transfer session opened; shown on the
     // instructions page, which every upload returns to at once.
     int received_count_ = 0;
-    std::string title_text_ = "WiFi 传图";
+    std::string title_text_ = "网页管理";
     std::string ssid_text_ = "InkScreen-AP";
     std::string password_text_ = "12345678";
     std::string url_text_ = "http://192.168.4.1";
     std::string hint_text_;
+    bool local_network_ = false;
     std::string exit_hint_text_ = "长按 BOOT 退出";
     std::function<void()> exit_callback_;
 

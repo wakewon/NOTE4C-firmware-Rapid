@@ -38,7 +38,9 @@ void ChargeStatus::StartSampler() {
         ESP_LOGE(kTag, "StartSampler() before Init(); pins not configured");
         return;
     }
-    sampler_stop_requested_.store(false, std::memory_order_release);
+    if (!sampler_stopped_) {
+        sampler_stopped_ = xSemaphoreCreateBinaryStatic(&sampler_stopped_storage_);
+    }
     const BaseType_t created = xTaskCreatePinnedToCore(
         SamplerTask, "charge_status", 2048, this, 2, &sampler_task_, 0);
     if (created != pdPASS) {
@@ -51,29 +53,20 @@ void ChargeStatus::StartSampler() {
 
 void ChargeStatus::StopSampler() {
     if (sampler_task_ == nullptr) return;
-    sampler_stop_requested_.store(true, std::memory_order_release);
-    // One sample period plus slack is enough for a cooperative exit. Falling
-    // back to vTaskDelete() is safe -- the sampler owns no lock and no
-    // allocation -- but it should not be the normal path.
-    for (int waited_ms = 0; waited_ms < 300 && sampler_task_ != nullptr; waited_ms += 10) {
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (sampler_task_ != nullptr) {
-        TaskHandle_t task = sampler_task_;
-        sampler_task_ = nullptr;
-        vTaskDelete(task);
-    }
+    xTaskNotifyGive(sampler_task_);
+    xSemaphoreTake(sampler_stopped_, portMAX_DELAY);
+    sampler_task_ = nullptr;
 }
 
 void ChargeStatus::SamplerTask(void* arg) {
     auto* self = static_cast<ChargeStatus*>(arg);
-    while (!self->sampler_stop_requested_.load(std::memory_order_acquire)) {
+    for (;;) {
         self->Sample(NowMs());
-        vTaskDelay(pdMS_TO_TICKS(self->low_power_cadence_.load(std::memory_order_acquire)
-                                     ? kLowPowerSamplePeriodMs
-                                     : kSamplePeriodMs));
+        const int period_ms = self->low_power_cadence_.load(std::memory_order_acquire)
+                                  ? kLowPowerSamplePeriodMs : kSamplePeriodMs;
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(period_ms))) break;
     }
-    self->sampler_task_ = nullptr;
+    xSemaphoreGive(self->sampler_stopped_);
     vTaskDelete(nullptr);
 }
 

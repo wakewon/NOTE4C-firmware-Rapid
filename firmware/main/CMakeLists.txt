@@ -32,6 +32,7 @@ set(SOURCES
     "boards/zectrix-s3-epaper-4.2/FT/acoustic_selftest.cc"
     "boards/zectrix-s3-epaper-4.2/FT/factory_test_service.cc"
     "rawdraw/rawdraw.cc"
+    "rawdraw/planner_font.cc"
     "rawdraw/theme.cc"
     "rawdraw/layout_utils.cc"
     "rawdraw/framebuffer.cc"
@@ -54,6 +55,8 @@ set(SOURCES
     "rawdraw/components/weather_card.cc"
     "rawdraw/components/calendar.cc"
     "common/weather_api.cc"
+    "common/planner.cc"
+    "common/planner_store.cc"
     "common/photo_storage.cc"
     "common/photo_downloader.cc"
     "common/storage_manager.cc"
@@ -74,6 +77,7 @@ set(SOURCES
     "ui/renderers/rawdraw/log_renderer.cc"
     "ui/renderers/rawdraw/yearprogress_renderer.cc"
     "ui/renderers/rawdraw/calendar_renderer.cc"
+    "ui/renderers/rawdraw/planner_view.cc"
     "ui/renderers/rawdraw/photo_gallery.cc"
     "ui/renderers/rawdraw/photo_detail_renderer.cc"
     "ui/renderers/rawdraw/news_renderer.cc"
@@ -111,6 +115,7 @@ set(INCLUDE_DIRS
 
 idf_component_register(
     SRCS ${SOURCES}
+    EMBED_FILES "assets/planner-font/planner_pixel_16.dat"
     INCLUDE_DIRS ${INCLUDE_DIRS}
     REQUIRES
         spiffs

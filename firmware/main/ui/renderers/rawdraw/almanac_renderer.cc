@@ -13,6 +13,7 @@
 #include "rawdraw/layout_utils.h"  // FIX: 使用 InkCenteredTextTopYInBox 替代 line_height 居中
 #include "rawdraw/components/calendar.h"
 #include "rawdraw/theme.h"
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <cstdio>
@@ -24,51 +25,6 @@ extern const lv_font_t weather_icons_48;
 
 // Weekday characters (matches calendar.cc)
 static const char* kWeekdayFull[] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
-
-// Lunar month/day names (same as calendar.cc)
-static const char* kLunarMonths[] = {
-    "正月", "二月", "三月", "四月", "五月", "六月",
-    "七月", "八月", "九月", "十月", "十一月", "腊月"
-};
-static const char* kLunarDays[] = {
-    "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
-    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
-    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十"
-};
-
-// Tian Gan / Di Zhi (used via Calendar::GetLunarYearName)
-// static const char* kTianGan[] = ...;  // Not used directly, Calendar handles it
-// static const char* kDiZhi[] = ...;
-
-// Solar terms (same as calendar.cc)
-struct SolarTermEntry {
-    int month;
-    int day;
-    const char* name;
-};
-static const SolarTermEntry kSolarTerms[] = {
-    { 1,  5, "小寒" }, { 1, 20, "大寒" },
-    { 2,  4, "立春" }, { 2, 19, "雨水" },
-    { 3,  5, "惊蛰" }, { 3, 20, "春分" },
-    { 4,  4, "清明" }, { 4, 20, "谷雨" },
-    { 5,  5, "立夏" }, { 5, 21, "小满" },
-    { 6,  5, "芒种" }, { 6, 21, "夏至" },
-    { 7,  7, "小暑" }, { 7, 23, "大暑" },
-    { 8,  7, "立秋" }, { 8, 23, "处暑" },
-    { 9,  7, "白露" }, { 9, 23, "秋分" },
-    {10,  8, "寒露" }, {10, 23, "霜降" },
-    {11,  7, "立冬" }, {11, 22, "小雪" },
-    {12,  7, "大雪" }, {12, 22, "冬至" },
-};
-
-static const char* GetSolarTerm(int month, int day) {
-    for (size_t i = 0; i < sizeof(kSolarTerms) / sizeof(kSolarTerms[0]); i++) {
-        if (kSolarTerms[i].month == month && kSolarTerms[i].day == day) {
-            return kSolarTerms[i].name;
-        }
-    }
-    return nullptr;
-}
 
 // Simplified yiji (宜忌) based on lunar day patterns
 // This is a traditional approximation, not a full almanac calculation
@@ -121,21 +77,17 @@ void AlmanacRenderer::RefreshData() {
     year_ = tm_.tm_year + 1900;
     month_ = tm_.tm_mon + 1;
     day_ = tm_.tm_mday;
-    weekday_ = tm_.tm_wday;  // 0=Sun
-
-    // Lunar date via Calendar algorithm
-    lunar_ = Calendar::ToLunarDate(year_, month_, day_);
-    lunar_year_name_ = Calendar::GetLunarYearName(year_);
-
-    // Solar term
-    solar_term_ = GetSolarTerm(month_, day_);
-
-    // Yiji (宜忌) - simplified based on lunar day
-    int yi_idx = (lunar_.lunar_day - 1) % 10;
-    int ji_idx = (lunar_.lunar_day) % 10;
-    yi_ = kYiTable[yi_idx];
-    ji_ = kJiTable[ji_idx];
+    UpdateDateFields();
     showing_today_ = true;
+}
+
+void AlmanacRenderer::UpdateDateFields() {
+    day_ = std::min(day_, Calendar::DaysInMonth(year_, month_));
+    weekday_ = Calendar::WeekdayOfDate(year_, month_, day_);
+    lunar_ = Calendar::ToLunarDate(year_, month_, day_);
+    solar_term_ = Calendar::GetSolarTerm(year_, month_, day_);
+    yi_ = lunar_.lunar_day ? kYiTable[(lunar_.lunar_day - 1) % 10] : nullptr;
+    ji_ = lunar_.lunar_day ? kJiTable[lunar_.lunar_day % 10] : nullptr;
 }
 
 PersistentDisplayDependencies
@@ -172,11 +124,11 @@ void AlmanacRenderer::Render(uint8_t* fb, int width, int height) {
     // e.g. "丙午年 三月初八"
     char lunar_full[32];
     if (lunar_.lunar_month > 0 && lunar_.lunar_day > 0) {
-        snprintf(lunar_full, sizeof(lunar_full), "%s年 %s%s",
-                 lunar_year_name_, GetLunarMonthName(lunar_.lunar_month),
-                 GetLunarDayName(lunar_.lunar_day));
+        snprintf(lunar_full, sizeof(lunar_full), "%s年 %s%s%s",
+                 Calendar::GetLunarYearName(lunar_.lunar_year), lunar_.is_leap_month ? "闰" : "",
+                 Calendar::GetLunarMonthName(lunar_.lunar_month), Calendar::GetLunarDayName(lunar_.lunar_day));
     } else {
-        snprintf(lunar_full, sizeof(lunar_full), "%s年", lunar_year_name_);
+        snprintf(lunar_full, sizeof(lunar_full), "暂无农历数据");
     }
 
     // Draw centered
@@ -207,6 +159,11 @@ void AlmanacRenderer::Render(uint8_t* fb, int width, int height) {
     // === Divider ===
     DrawHLine(fb, width, y, Style::kSpacingLG, width - Style::kSpacingLG, border);
     y += Style::kSpacingSM;
+
+    if (!yi_ || !ji_) {
+        needs_full_refresh_ = false;
+        return;
+    }
 
     // === 宜 (auspicious) section ===
     DrawText(fb, width, Style::kSpacingLG, y, "宜", title_font_, accent);
@@ -260,16 +217,6 @@ void AlmanacRenderer::DrawTitleBar(uint8_t* fb, int width) {
     DrawText(fb, width, Style::kSpacingLG, title_text_y, "老黄历", font_, text);
 }
 
-const char* AlmanacRenderer::GetLunarMonthName(int month) {
-    if (month < 1 || month > 12) return "";
-    return kLunarMonths[month - 1];
-}
-
-const char* AlmanacRenderer::GetLunarDayName(int day) {
-    if (day < 1 || day > 30) return "";
-    return kLunarDays[day - 1];
-}
-
 bool AlmanacRenderer::HandleInput(const ButtonEvent& event) {
     switch (event.type) {
         case ButtonEvent::kUpClick:
@@ -282,8 +229,7 @@ bool AlmanacRenderer::HandleInput(const ButtonEvent& event) {
                 month_++;
                 if (month_ > 12) { month_ = 1; year_++; }
             }
-            lunar_ = Calendar::ToLunarDate(year_, month_, day_);
-            solar_term_ = GetSolarTerm(month_, day_);
+            UpdateDateFields();
             showing_today_ = false;
             needs_full_refresh_ = true;
             return true;

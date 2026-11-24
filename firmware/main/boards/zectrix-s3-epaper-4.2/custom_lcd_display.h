@@ -256,7 +256,7 @@ private:
     void render_text_to_buffer(const char* text, int x, int y, const lv_font_t* font);
 
     // Rawdraw-backed drawing helpers (P0: direct framebuffer operations)
-    // Acquire mutex, draw on buffer, mark dirty — NO refresh trigger (caller decides)
+    // Draw under the framebuffer mutex and queue a coalesced background refresh.
 public:
     void RawDrawRoundRect(int x, int y, int w, int h, int radius,
                           bool filled, bool has_border);

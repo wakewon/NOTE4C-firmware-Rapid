@@ -1,0 +1,76 @@
+#include "planner.h"
+
+#include <algorithm>
+#include <chrono>
+
+namespace planner {
+namespace {
+using namespace std::chrono;
+
+year_month_day Unpack(int date) {
+    return year{date / 10000} / unsigned(date / 100 % 100) / unsigned(date % 100);
+}
+
+int Pack(year_month_day date) {
+    return int(date.year()) * 10000 + int(unsigned(date.month())) * 100 + int(unsigned(date.day()));
+}
+}  // namespace
+
+bool ValidDate(int date) {
+    return date >= 10101 && date <= 99991231 && Unpack(date).ok();
+}
+
+int DaysInMonth(int year_value, int month_value) {
+    if (year_value < 1 || year_value > 9999 || month_value < 1 || month_value > 12) return 0;
+    return unsigned((year{year_value} / unsigned(month_value) / last).day());
+}
+
+int Weekday(int date) {
+    if (!ValidDate(date)) return -1;
+    return int(weekday{sys_days{Unpack(date)}}.iso_encoding()) - 1;
+}
+
+int AddDays(int date, int offset) {
+    if (!ValidDate(date)) return 0;
+    const int64_t count = sys_days{Unpack(date)}.time_since_epoch().count() + int64_t(offset);
+    if (count < sys_days{year{1}/1/1}.time_since_epoch().count() ||
+        count > sys_days{year{9999}/12/31}.time_since_epoch().count()) return 0;
+    return Pack(year_month_day{sys_days{days{count}}});
+}
+
+int MondayOfWeek(int date) {
+    return AddDays(date, -Weekday(date));
+}
+
+int AddMonths(int date, int offset) {
+    if (!ValidDate(date)) return 0;
+    const int64_t month_index = (date / 10000 - 1) * 12 + date / 100 % 100 - 1 + int64_t(offset);
+    if (month_index < 0 || month_index >= 9999 * 12) return 0;
+    const int year_value = int(month_index / 12) + 1;
+    const int month_value = int(month_index % 12) + 1;
+    return year_value * 10000 + month_value * 100 + std::min(date % 100, DaysInMonth(year_value, month_value));
+}
+
+bool ValidTask(const Task& task) {
+    if (!ValidDate(task.date) || task.minutes < -1 || task.minutes >= 1440 ||
+        task.title.empty() || task.title.size() > kMaxTitleBytes ||
+        task.title.find_first_not_of(' ') == std::string::npos) return false;
+
+    // Keep the display's UTF-8 decoder on complete, printable scalar values.
+    for (size_t i = 0; i < task.title.size();) {
+        const unsigned char lead = task.title[i++];
+        if (lead < 0x20 || lead == 0x7f) return false;
+        if (lead < 0x80) continue;
+        if (lead < 0xc2 || lead > 0xf4) return false;
+        const size_t tail = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (i + tail > task.title.size()) return false;
+        const unsigned char first = task.title[i];
+        if ((lead == 0xe0 && first < 0xa0) || (lead == 0xed && first >= 0xa0) ||
+            (lead == 0xf0 && first < 0x90) || (lead == 0xf4 && first >= 0x90)) return false;
+        for (size_t end = i + tail; i < end; ++i) {
+            if ((static_cast<unsigned char>(task.title[i]) & 0xc0) != 0x80) return false;
+        }
+    }
+    return true;
+}
+}  // namespace planner

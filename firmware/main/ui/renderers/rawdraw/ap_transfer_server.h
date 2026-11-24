@@ -41,16 +41,17 @@ public:
     
     // Stop AP + HTTP server
     void Stop();
+    uint32_t SessionId() const { return session_id_.load(std::memory_order_acquire); }
 
     // Check if server is running
-    bool IsRunning() const { return server_ != nullptr; }
+    bool IsRunning() const { return ready_mode_.load(std::memory_order_acquire) != TransferMode::kNone; }
     // esp_timer time of the last HTTP connection (or of the start), 0 if
     // never started. Read by the app task for the local-service idle timeout.
     int64_t LastActivityUs() const {
         return last_activity_us_.load(std::memory_order_acquire);
     }
-    bool IsApMode() const { return mode_ == TransferMode::kAp; }
-    bool IsLanMode() const { return mode_ == TransferMode::kLan; }
+    bool IsApMode() const { return ready_mode_.load(std::memory_order_acquire) == TransferMode::kAp; }
+    bool IsLanMode() const { return ready_mode_.load(std::memory_order_acquire) == TransferMode::kLan; }
 
     // State callback
     enum ServerState {
@@ -79,18 +80,20 @@ private:
         kLan,
     };
 
-    // Start/Stop run on the app task, the ap_web_control task and the AP
+    // Start/Stop run on the app task and the AP
     // start task; this serializes them. Recursive because Stop() may run from
     // a path that already holds it (a failed start).
     std::recursive_mutex lifecycle_mutex_;
     std::atomic<int64_t> last_activity_us_{0};
+    std::atomic<uint32_t> session_id_{0};
+    std::atomic<TransferMode> ready_mode_{TransferMode::kNone};
     httpd_handle_t server_ = nullptr;
     esp_netif_t* ap_netif_ = nullptr;
     // The AP has taken over the Wi-Fi driver and must hand it back (or stop
     // it) on release.
     bool ap_owns_radio_ = false;
-    volatile bool running_ = false;
-    volatile bool starting_ = false;
+    bool running_ = false;
+    bool starting_ = false;
     TaskHandle_t start_task_ = nullptr;
     std::string ap_ip_ = "192.168.4.1";
     TransferMode mode_ = TransferMode::kNone;
@@ -105,7 +108,6 @@ private:
     void ReleaseAccessPoint();
     const std::string& GetApIp() const { return ap_ip_; }
     bool StartHttpServer();
-    bool RegisterHandlers(httpd_handle_t server);
     void MarkActivity() {
         last_activity_us_.store(esp_timer_get_time(), std::memory_order_release);
     }
@@ -113,8 +115,11 @@ private:
     void RunStartSequence();
 
     // HTTP handlers
+    static esp_err_t GalleryPageHandler(httpd_req_t* req);
     static esp_err_t IndexHandler(httpd_req_t* req);
     static esp_err_t UploadHandler(httpd_req_t* req);
+    static esp_err_t PlannerPageHandler(httpd_req_t* req);
+    static esp_err_t PlannerTasksHandler(httpd_req_t* req);
     static esp_err_t StatusHandler(httpd_req_t* req);
     static esp_err_t SettingsHandler(httpd_req_t* req);
     static esp_err_t PhotosHandler(httpd_req_t* req);

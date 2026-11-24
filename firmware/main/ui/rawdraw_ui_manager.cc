@@ -17,6 +17,7 @@
 #include "components/78__xiaozhi-fonts/include/fa_settings.h"  // for icon macros
 #include "lvgl.h"
 #include "settings.h"
+#include "wifi_manager.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -37,8 +38,6 @@ static constexpr bool kEnableMinuteClockRefresh = false;
 // The render task holds the framebuffer mutex only for a dirty-rect merge or a
 // 30 KB snapshot, never across a waveform. Anything longer is a wedged task.
 static constexpr uint32_t kFramebufferLockTimeoutMs = 500;
-// Rows the quick-switch overlay shows at once; its scrolling uses the same.
-static constexpr int kQuickSwitchVisibleRows = 3;
 
 namespace ui {
 
@@ -226,7 +225,8 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
         case RawDrawPageId::Calendar:   return "日历";
         case RawDrawPageId::FontDebug:  return "对齐测试";
         case RawDrawPageId::FontMetrics: return "字体指标";
-        case RawDrawPageId::APTransfer: return "传图模式";
+        case RawDrawPageId::APTransfer:
+            return WifiManager::GetInstance().IsConfigMode() ? "网络配网" : "网页管理";
         default:               return "未知";
     }
 }
@@ -235,11 +235,12 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
 // Construction / Destruction
 // ============================================================
 
-RawDrawUiManager::RawDrawUiManager()
+RawDrawUiManager::RawDrawUiManager(bool planner_home)
     : lcd_(nullptr)
     , width_(Style::kScreenWidth)
     , height_(Style::kScreenHeight)
-    , current_page_(RawDrawPageId::Gallery)
+    , home_page_(planner_home ? RawDrawPageId::Calendar : RawDrawPageId::Gallery)
+    , current_page_(home_page_)
     , refresh_cb_(nullptr)
     , full_refresh_pending_(false)
     , clock_(rawdraw::kClockX, rawdraw::kClockY, &font_zectrix_16_1)
@@ -333,7 +334,7 @@ RawDrawUiManager::RawDrawUiManager()
     });
 
     // Initialize status bar defaults
-    status_bar_data_.page_title = GetPageTitle(RawDrawPageId::Gallery);
+    status_bar_data_.page_title = GetPageTitle(home_page_);
     status_bar_data_.wifi_connected = false;
     status_bar_data_.server_connected = false;
     status_bar_data_.battery_level = -1;
@@ -442,8 +443,10 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb,
         // later. Take the unknown glass over with the fast pair (~6 s rather
         // than 23 s), let the Wi-Fi update follow as one fast waveform, and
         // leave full colour to the idle recovery.
-        ESP_LOGI(kTag, "[FAST_BY] request source=boot_baseline");
-        TriggerRefresh(RefreshIntent::FastBwDeferredInteraction);
+        // A desktop planner stays on glass. Paint its native four colours
+        // once at boot instead of a takeover pair plus an idle recovery.
+        TriggerRefresh(current_page_ == RawDrawPageId::Calendar ? RefreshIntent::FullColor
+                                                               : RefreshIntent::FastBwDeferredInteraction);
     }
 
     ESP_LOGI(kTag, "RawDraw UI Manager initialized: %dx%d, page=%s",
@@ -452,7 +455,7 @@ void RawDrawUiManager::Init(CustomLcdDisplay* lcd, RefreshCallback refresh_cb,
 
 void RawDrawUiManager::PresentBootBaseline() {
     if (!lcd_) return;
-    RenderActivePageToFramebuffer();
+    if (!RenderActivePageToFramebuffer()) return;
     RecordCurrentFrameAsDisplayed();
     ESP_LOGI(kTag, "[FULL_COLOR] request source=boot_baseline page=%s",
              GetPageTitle(current_page_));
@@ -486,6 +489,10 @@ rawdraw::ThemeId RawDrawUiManager::GetRawDrawTheme() const {
 // Page switching
 // ============================================================
 
+void RawDrawUiManager::SetPlannerHome(bool enabled) {
+    home_page_ = enabled ? RawDrawPageId::Calendar : RawDrawPageId::Gallery;
+}
+
 void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
     if (page == current_page_) {
         return;  // No change
@@ -496,7 +503,6 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
 
     // The overlay belongs to the page it was opened over.
     quick_switch_open_ = false;
-    quick_switch_backing_.clear();
 
     // Initialize the new page renderer
     InitRenderer(page);
@@ -544,8 +550,10 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
         if (mutex) xSemaphoreGive(mutex);
 
         if (!TryDisplayCurrentPhotoRaw4Color()) {
-            TriggerRefresh(entering_menu ? RefreshIntent::FullColor
-                                         : RefreshIntent::FastBwDeferredInteraction);
+            const RefreshIntent intent = entering_menu ? RefreshIntent::FullColor :
+                page == RawDrawPageId::Calendar ? RefreshIntent::FastBwQuality :
+                                                 RefreshIntent::FastBwDeferredInteraction;
+            TriggerRefresh(intent);
         }
     }
 
@@ -566,7 +574,6 @@ void RawDrawUiManager::SetCurrentPageWithoutRender(RawDrawPageId page) {
         return;
     }
     quick_switch_open_ = false;
-    quick_switch_backing_.clear();
     // Initialize the new page renderer
     InitRenderer(page);
     // Switch current page
@@ -628,11 +635,12 @@ bool RawDrawUiManager::HasGlobalChrome() const {
     const bool ebook_portrait_reader =
         current_page_ == RawDrawPageId::Ebook &&
         ebook_renderer_ && ebook_renderer_->IsPortraitReader();
-    return !gallery_fullscreen && !ebook_portrait_reader;
+    return current_page_ != RawDrawPageId::Calendar && !gallery_fullscreen && !ebook_portrait_reader;
 }
 
 PersistentDisplayContract RawDrawUiManager::GetCurrentPersistentDisplayContract() const {
     PersistentDisplayContract contract;
+    if (quick_switch_open_) return contract;
     if (HasGlobalChrome()) {
         contract.visible_dependencies =
             rawdraw::PersistentDisplayDependency::Wifi |
@@ -653,9 +661,11 @@ PersistentDisplayContract RawDrawUiManager::GetCurrentPersistentDisplayContract(
         current_page_ == RawDrawPageId::Gallery && photo_gallery_renderer_ &&
         !photo_gallery_renderer_->IsDeleteDialogOpen() && !quick_switch_open_ &&
         !rawdraw::VoiceWakeupIsVisible(&voice_wakeup_state_);
-    if (gallery_restorable) {
+    const bool planner_restorable = current_page_ == RawDrawPageId::Calendar &&
+        !quick_switch_open_ && !rawdraw::VoiceWakeupIsVisible(&voice_wakeup_state_);
+    if (gallery_restorable || planner_restorable) {
         contract.restorable = true;
-        contract.restore_kind = PersistentRestoreKind::Gallery;
+        contract.restore_kind = planner_restorable ? PersistentRestoreKind::Planner : PersistentRestoreKind::Gallery;
         contract.wake_dependencies = contract.visible_dependencies &
             (rawdraw::PersistentDependencyMask(
                  rawdraw::PersistentDisplayDependency::Date) |
@@ -680,6 +690,9 @@ PersistentDisplaySnapshot RawDrawUiManager::CapturePersistentSnapshot() const {
 void RawDrawUiManager::RecordCurrentFrameAsDisplayed() {
     displayed_metadata_.contract = GetCurrentPersistentDisplayContract();
     displayed_metadata_.snapshot = CapturePersistentSnapshot();
+    // A render may straddle midnight. Timestamp its pixels with the date
+    // sampled before drawing, so rollover gets a chance to reconcile them.
+    displayed_metadata_.snapshot.date_key = framebuffer_date_key_;
     current_state_matches_display_ = true;
 }
 
@@ -811,8 +824,9 @@ PersistentFramePreparation RawDrawUiManager::PreparePersistentFrame() {
 
 bool RawDrawUiManager::PrepareRetainedDisplayInvalidation(
     int retained_index, bool retained_fullscreen) {
-    const bool prepared =
-        PrepareRetainedGalleryFrame(retained_index, retained_fullscreen);
+    const bool prepared = displayed_metadata_.contract.restore_kind == PersistentRestoreKind::Planner
+        ? RestoreHomeState(retained_index, retained_fullscreen, true)
+        : PrepareRetainedGalleryFrame(retained_index, retained_fullscreen);
     if (prepared) {
         ESP_LOGI(kTag,
                  "Retained persistent frame rebuilt for scheduled invalidation");
@@ -830,6 +844,18 @@ bool RawDrawUiManager::PrepareRetainedGalleryFrame(
         return false;
     }
     return RestoreRetainedGalleryState(retained_index, retained_fullscreen, true);
+}
+
+bool RawDrawUiManager::RestoreHomeState(int photo_index, bool fullscreen, bool refresh) {
+    if (home_page_ == RawDrawPageId::Gallery) {
+        return RestoreRetainedGalleryState(photo_index, fullscreen, refresh);
+    }
+    SetCurrentPageWithoutRender(home_page_);
+    calendar_renderer_->ReturnToToday();
+    if (!RenderActivePageToFramebuffer()) return false;
+    current_state_matches_display_ = true;
+    if (refresh) TriggerRefresh(RefreshIntent::FullColor);
+    return true;
 }
 
 // The caller decides whether the retained selection describes what should be
@@ -946,43 +972,55 @@ bool RawDrawUiManager::TryDisplayCurrentPhotoRaw4Color() {
     return shown;
 }
 
-const std::array<RawDrawUiManager::QuickSwitchItem, 2>& RawDrawUiManager::GetQuickSwitchItems() {
-    static const std::array<QuickSwitchItem, 2> kItems = {{
-        {RawDrawPageId::Gallery, "相册", FA_SETTINGS_IMAGE},
-        {RawDrawPageId::Settings, "设置", FA_SETTINGS_GEAR},
-#if 0
-        // Hardware-only alignment pages are intentionally hidden from the
-        // user-facing quick switch. Keep the renderer code for calibration,
-        // but do not expose them in normal navigation.
-        {RawDrawPageId::FontDebug, "对齐测试", nullptr},
-        {RawDrawPageId::FontMetrics, "字体指标", nullptr},
-#endif
-    }};
-    return kItems;
-}
-
 void RawDrawUiManager::StartApTransferMode() {
-    if (ap_transfer_renderer_) {
+    if (!ap_transfer_server_ || !ap_transfer_renderer_) return;
+    auto& wifi = WifiManager::GetInstance();
+    const std::string station_ip = wifi.IsConnected() ? wifi.GetIpAddress() : "";
+    const bool use_lan = !station_ip.empty() && station_ip != "0.0.0.0";
+    if (!use_lan && IsLanHttpServerRunning()) StopLanHttpServer();
+
+    if (use_lan) {
+        const bool was_running = IsLanHttpServerRunning();
+        ap_transfer_renderer_->SetInstructionContent("网页管理", wifi.GetSsid(), "",
+            "http://" + station_ip + "/", "相册传图  /  日程待办", "长按 BOOT 返回", true);
+        SwitchPage(RawDrawPageId::APTransfer);
+        if (!ap_transfer_server_->StartLan(station_ip)) {
+            ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kError, "局域网服务启动失败");
+            RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
+            return;
+        }
+        management_started_lan_ = management_started_lan_ || !was_running;
+    } else {
         ap_transfer_renderer_->UseDefaultTransferInstructions();
-    }
-    if (ap_transfer_server_) {
+        SwitchPage(RawDrawPageId::APTransfer);
         ap_transfer_server_->Start();
     }
-    SwitchPage(RawDrawPageId::APTransfer);
 }
 
-void RawDrawUiManager::StopApTransferMode() {
-    if (ap_transfer_server_) {
+void RawDrawUiManager::StopApTransferMode(bool return_home) {
+    if (ap_transfer_server_ && (management_started_lan_ || !IsLanHttpServerRunning())) {
         ap_transfer_server_->Stop();
     }
-    SwitchPage(RawDrawPageId::Gallery);
+    management_started_lan_ = false;
+    if (return_home) SwitchPage(home_page_);
+}
+
+bool RawDrawUiManager::StopWebServiceSession(uint32_t session) {
+    if (!ap_transfer_server_ || ap_transfer_server_->SessionId() != session) return false;
+    if (IsHttpServerRunning()) {
+        ap_transfer_server_->Stop();
+    } else if (!persistent_sleep_preparing_) {
+        return false;
+    }
+    management_started_lan_ = false;
+    return true;
 }
 
 void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
                                           const std::string& password,
                                           const std::string& url) {
     if (ap_transfer_renderer_) {
-        ap_transfer_renderer_->SetInstructionContent("WiFi 配网",
+        ap_transfer_renderer_->SetInstructionContent("网络配网",
                                                      ssid.empty() ? "ZecTrix" : ssid,
                                                      password,
                                                      url.empty() ? "http://192.168.4.1" : url,
@@ -1000,8 +1038,10 @@ bool RawDrawUiManager::StartLanHttpServer(const std::string& ip_address) {
 }
 
 void RawDrawUiManager::StopLanHttpServer() {
+    management_started_lan_ = false;
     if (ap_transfer_server_ && ap_transfer_server_->IsLanMode()) {
         ap_transfer_server_->Stop();
+        if (current_page_ == RawDrawPageId::APTransfer) SwitchPage(home_page_);
     }
 }
 
@@ -1033,112 +1073,19 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         return true;
     }
 
-    if (event.type == rawdraw::ButtonEvent::kBootLongPress) {
-        // AP transfer owns BOOT-long globally while the server is running, even
-        // if a background display update temporarily moved the visible page.
-        if ((ap_transfer_server_ && ap_transfer_server_->IsRunning() && ap_transfer_server_->IsApMode()) ||
-            current_page_ == RawDrawPageId::APTransfer) {
-            ESP_LOGI(kTag, "BOOT long press - exiting AP transfer mode");
+    if (HandleDesktopMenuInput(event)) return true;
+
+    // The gallery's delete confirmation owns its BOOT-long cancel.
+    if (event.type == rawdraw::ButtonEvent::kBootLongPress &&
+        !(current_page_ == RawDrawPageId::Gallery && photo_gallery_renderer_->IsDeleteDialogOpen())) {
+        if (current_page_ == RawDrawPageId::APTransfer) {
             StopApTransferMode();
             return true;
-        }
-
-        if (current_page_ == RawDrawPageId::Gallery) {
-            ESP_LOGI(kTag, "Gallery long press BOOT - entering AP transfer mode");
-            StartApTransferMode();
+        } else if ((current_page_ == RawDrawPageId::Calendar || current_page_ == RawDrawPageId::Gallery) &&
+                   desktop_action_cb_) {
+            desktop_action_cb_(RawDrawPageId::APTransfer);
             return true;
         }
-    }
-    
-    if (event.type == rawdraw::ButtonEvent::kBootDoubleClick) {
-#if 0
-        // Disabled during hardware screenshot verification. BOOT double-click
-        // is globally reserved for debug screenshot capture.
-        if (current_page_ == RawDrawPageId::Weather) {
-            SwitchPage(RawDrawPageId::WeatherDetail);
-            return true;
-        }
-        if (current_page_ == RawDrawPageId::WeatherDetail) {
-            SwitchPage(RawDrawPageId::Weather);
-            return true;
-        }
-#endif
-#if 0
-        // Disabled for now: BOOT double-click must remain global screenshot on
-        // gallery so real hardware captures can report the memory-card layout.
-        if (current_page_ == RawDrawPageId::Gallery) {
-            if (photo_detail_renderer_ && photo_gallery_renderer_) {
-                photo_detail_renderer_->SetSelection(photo_gallery_renderer_->GetSelectedIndex());
-            }
-            SwitchPage(RawDrawPageId::PhotoDetail);
-            return true;
-        }
-        if (current_page_ == RawDrawPageId::PhotoDetail) {
-            SwitchPage(RawDrawPageId::Gallery);
-            return true;
-        }
-#endif
-    }
-
-    if (event.type == rawdraw::ButtonEvent::kUpDoubleClick) {
-        quick_switch_open_ = !quick_switch_open_;
-        auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
-        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
-        if (fb && mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-        if (quick_switch_open_) {
-            SnapshotQuickSwitchBacking(fb);
-            const auto& items = GetQuickSwitchItems();
-            quick_switch_index_ = 0;
-            quick_switch_first_visible_ = 0;
-            for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].page == current_page_) {
-                    quick_switch_index_ = static_cast<int>(i);
-                    break;
-                }
-            }
-            // Clamp first_visible so selected is in view
-            const int kVisibleCount = kQuickSwitchVisibleRows;
-            const int total = static_cast<int>(items.size());
-            if (quick_switch_index_ >= kVisibleCount) {
-                quick_switch_first_visible_ = quick_switch_index_ - kVisibleCount + 1;
-            }
-            if (quick_switch_first_visible_ + kVisibleCount > total) {
-                quick_switch_first_visible_ = std::max(0, total - kVisibleCount);
-            }
-            RedrawQuickSwitchOnly(fb);
-        } else {
-            RestoreQuickSwitchBacking(fb);
-        }
-        if (fb) {
-            if (mutex) xSemaphoreGive(mutex);
-            RefreshRect(GetQuickSwitchBounds(),
-                        RefreshIntent::FastBwDeferredInteraction);
-        } else if (mutex) {
-            xSemaphoreGive(mutex);
-        }
-        return true;
-    }
-
-    if (quick_switch_open_ && HandleQuickSwitchInput(event)) {
-        auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
-        auto* mutex = lcd_ ? lcd_->GetMutex() : nullptr;
-        if (fb && mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-        const bool had_quick_switch_backing = !quick_switch_backing_.empty();
-        if (fb) {
-            if (quick_switch_open_) {
-                RedrawQuickSwitchOnly(fb);
-            } else if (had_quick_switch_backing) {
-                RestoreQuickSwitchBacking(fb);
-            }
-            if (mutex) xSemaphoreGive(mutex);
-            if (quick_switch_open_ || had_quick_switch_backing) {
-                RefreshRect(GetQuickSwitchBounds(),
-                            RefreshIntent::FastBwDeferredInteraction);
-            }
-        } else if (mutex) {
-            xSemaphoreGive(mutex);
-        }
-        return true;
     }
 
     auto* renderer = GetActiveRenderer();
@@ -1153,7 +1100,10 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
         gallery_fullscreen_before && photo_gallery_renderer_->IsDeleteDialogOpen();
 
     // Route event to active page renderer
+    const auto previous_page = current_page_;
     bool handled = renderer->HandleInput(event);
+    // A Settings action may have already rendered a new page or the menu.
+    if (current_page_ != previous_page || quick_switch_open_) return true;
 
     if (handled) {
         if (current_page_ == RawDrawPageId::Gallery && navigation_click) {
@@ -1186,7 +1136,7 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
                 const bool photo_quality_operation =
                     (gallery_fullscreen_before || gallery_fullscreen_after) &&
                     !gallery_dialog_before && !gallery_dialog_after;
-                TriggerRefresh(photo_quality_operation
+                TriggerRefresh((photo_quality_operation || current_page_ == RawDrawPageId::Calendar)
                     ? RefreshIntent::FastBwQuality
                     : RefreshIntent::FastBwDeferredInteraction);
             }
@@ -1205,7 +1155,14 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
         ESP_LOGW(kTag, "RenderAll called with null framebuffer");
         return;
     }
+    framebuffer_date_key_ = CurrentLocalDateKey();
     std::lock_guard<std::mutex> lock(ui_state_mutex_);
+    if (quick_switch_open_) {
+        rawdraw::DrawDesktopMenu(fb, width, height, desktop_cursor_, home_page_ == RawDrawPageId::Calendar,
+                                 IsHttpServerRunning(), desktop_save_failed_);
+        framebuffer_holds_page_ = true;
+        return;
+    }
     const bool ebook_portrait_reader =
         current_page_ == RawDrawPageId::Ebook &&
         ebook_renderer_ &&
@@ -1220,13 +1177,6 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
                 + "/" + std::to_string(ebook_renderer_->GetTotalPages());
         }
     }
-    if (current_page_ == RawDrawPageId::Calendar && calendar_renderer_) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d年%d月 ← →",
-                 calendar_renderer_->GetYear(), calendar_renderer_->GetMonth());
-        status_bar_data_.central_text = buf;
-    }
-
     // Draw the active page content in the content area
     auto* renderer = GetActiveRenderer();
     if (renderer) {
@@ -1253,9 +1203,6 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
         rawdraw::VoiceWakeupDraw(fb, width, height, &voice_wakeup_state_);
     }
 
-    if (quick_switch_open_) {
-        DrawQuickSwitchOverlay(fb, width, height);
-    }
     framebuffer_holds_page_ = true;
 }
 
@@ -1395,13 +1342,8 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
         ? status_bar_data_.central_text.c_str()
         : status_bar_data_.page_title.c_str();
     const int right_safe = std::max(left_safe + 40, right_x - 2);
-    const char* title_icon = nullptr;
-    for (const auto& item : GetQuickSwitchItems()) {
-        if (item.page == current_page_) {
-            title_icon = item.icon;
-            break;
-        }
-    }
+    const char* title_icon = current_page_ == RawDrawPageId::Gallery ? FA_SETTINGS_IMAGE :
+                             current_page_ == RawDrawPageId::Settings ? FA_SETTINGS_GEAR : nullptr;
     const int title_icon_gap = (title_icon && title_icon[0] != '\0') ? 5 : 0;
     const int title_icon_w = (title_icon && title_icon[0] != '\0')
         ? MeasureTextWidth(title_icon, &fa_settings_16) : 0;
@@ -1439,160 +1381,38 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
     DrawStyledText(fb, width, title_text_x, title_y, display_title.c_str(), title_font, text_style);
 }
 
-bool RawDrawUiManager::HandleQuickSwitchInput(const rawdraw::ButtonEvent& event) {
-    if (!quick_switch_open_) return false;
-    const auto& items = GetQuickSwitchItems();
-    const int kVisibleCount = kQuickSwitchVisibleRows;
-    const int total = static_cast<int>(items.size());
-    switch (event.type) {
-        case rawdraw::ButtonEvent::kUpClick:
-            quick_switch_index_ = (quick_switch_index_ + total - 1) % total;
-            if (quick_switch_index_ < quick_switch_first_visible_) {
-                quick_switch_first_visible_ = quick_switch_index_;
-            }
-            // Wrap-around: if we go past the start back to last, set scroll to show last
-            if (quick_switch_index_ == total - 1) {
-                quick_switch_first_visible_ = std::max(0, total - kVisibleCount);
-            }
-            return true;
-        case rawdraw::ButtonEvent::kDownClick:
-            quick_switch_index_ = (quick_switch_index_ + 1) % total;
-            if (quick_switch_index_ >= quick_switch_first_visible_ + kVisibleCount) {
-                quick_switch_first_visible_ = quick_switch_index_ - kVisibleCount + 1;
-            }
-            // Wrap-around: if we go past the end back to 0, reset scroll
-            if (quick_switch_index_ == 0) {
-                quick_switch_first_visible_ = 0;
-            }
-            return true;
-        case rawdraw::ButtonEvent::kBootClick: {
-            quick_switch_open_ = false;
-            quick_switch_backing_.clear();
-            SwitchPage(items[quick_switch_index_].page);
-            return true;
-        }
-        case rawdraw::ButtonEvent::kUpDoubleClick:
-        case rawdraw::ButtonEvent::kDownDoubleClick:
-        case rawdraw::ButtonEvent::kUpLongPress:
-        case rawdraw::ButtonEvent::kDownLongPress:
-            quick_switch_open_ = false;
-            return true;
-        default:
-            return true;
+bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event) {
+    using Item = rawdraw::DesktopMenuItem;
+    using Key = rawdraw::ButtonEvent;
+    constexpr RawDrawPageId pages[] = {RawDrawPageId::Calendar, RawDrawPageId::Gallery,
+                                       RawDrawPageId::APTransfer, RawDrawPageId::Settings};
+    static_assert(std::size(pages) == rawdraw::kDesktopMenuCount);
+    if (!quick_switch_open_) {
+        if (event.type != Key::kDownLongPress && event.type != Key::kUpDoubleClick) return false;
+        const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
+        desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
+        quick_switch_open_ = true;
+        desktop_save_failed_ = false;
+    } else if (event.type == Key::kBootClick) {
+        const auto target = pages[static_cast<int>(desktop_cursor_)];
+        const auto previous = current_page_;
+        quick_switch_open_ = false;
+        desktop_save_failed_ = desktop_action_cb_ && !desktop_action_cb_(target);
+        if (desktop_save_failed_) quick_switch_open_ = true;
+        // Choosing the visible page also dismisses the menu. SwitchPage only
+        // repaints a page transition, so do it here for a same-page selection.
+        if (current_page_ != previous) return true;
+    } else if (event.type == Key::kUpClick || event.type == Key::kDownClick) {
+        desktop_save_failed_ = false;
+        desktop_cursor_ = rawdraw::MoveDesktopCursor(desktop_cursor_, event.type == Key::kUpClick ? -1 : 1);
+    } else if (event.type == Key::kDownLongPress || event.type == Key::kUpLongPress ||
+               event.type == Key::kBootLongPress || event.type == Key::kUpDoubleClick) {
+        quick_switch_open_ = false;
+    } else {
+        return true;
     }
-}
-
-void RawDrawUiManager::DrawQuickSwitchOverlay(uint8_t* fb, int width, int height) {
-    // The overlay is a menu even when it opens over a photo, so it always uses
-    // the interactive palette: it reads the same in the fast preview.
-    rawdraw::ScopedThemeSurface surface(rawdraw::ThemeSurface::Interactive);
-    const auto& items = GetQuickSwitchItems();
-    const rawdraw::Rect overlay = GetQuickSwitchBounds();
-    const int titlebar_h = 40;
-    const int item_h = 36;
-    const int item_gap = 4;
-    const int footer_h = 28;
-    const lv_font_t* font = &SourceHanSansSC_Regular_slim;
-    const lv_font_t* title_font = &SourceHanSansSC_Medium_slim;
-    const auto& theme = rawdraw::ThemeManager::Get();
-    const rawdraw::Color paper = theme.Style(rawdraw::ThemeToken::BackgroundPrimary).bg;
-    const rawdraw::Color ink = theme.Style(rawdraw::ThemeToken::TextPrimary).fg;
-    const rawdraw::PaintStyle selected_style = theme.Component(rawdraw::ComponentRole::QuickSwitchRow);
-
-    // A paper margin keeps photo pixels off the card edge, then one 2 px edge.
-    rawdraw::DrawRoundRect(fb, width, height,
-                           {overlay.x - 4, overlay.y - 4, overlay.w + 8, overlay.h + 8}, 16,
-                           paper, paper, 1);
-    rawdraw::DrawRoundRect(fb, width, height, overlay, 12, paper, ink, 2);
-
-    const char* title = "快速切换";
-    rawdraw::DrawText(fb, width, overlay.x + 16,
-                      rawdraw::InkCenteredTextTopYInBox(title_font, title, overlay.y + 4,
-                                                        titlebar_h - 4, 0),
-                      title, title_font, ink, height);
-
-    int y = overlay.y + titlebar_h + 4;
-    const int kVisibleCount = kQuickSwitchVisibleRows;
-    const int total = static_cast<int>(items.size());
-    for (int vi = 0; vi < kVisibleCount; ++vi) {
-        const int i = quick_switch_first_visible_ + vi;
-        if (i >= total) break;
-        const bool selected = i == quick_switch_index_;
-        const rawdraw::Rect row{overlay.x + 10, y, overlay.w - 20, item_h};
-        // Same cursor as Settings: an outline plus accent stripe, so moving
-        // it toggles only a few pixels in the fast refresh.
-        const rawdraw::Color fg = ink;
-        if (selected) {
-            rawdraw::DrawRoundRectBorder(fb, width, height, row, 10, 2, ink);
-            rawdraw::DrawRect(fb, width, {row.x + 6, row.y + item_h / 2 - 7, 3, 14},
-                              selected_style.border);
-        }
-        const int center_y = row.y + item_h / 2;
-        int label_x = row.x + 18;
-        if (items[i].icon && items[i].icon[0] != '\0') {
-            rawdraw::DrawText(fb, width, label_x,
-                              rawdraw::InkCenteredTextTopY(&fa_settings_16, items[i].icon,
-                                                           center_y, 0),
-                              items[i].icon, &fa_settings_16, fg, height);
-            label_x += 26;
-        }
-        rawdraw::DrawText(fb, width, label_x,
-                          rawdraw::InkCenteredTextTopY(font, items[i].label, center_y, 0),
-                          items[i].label, font, fg, height);
-        y += item_h + item_gap;
-    }
-
-    if (total > kVisibleCount) {
-        const int sb_top = overlay.y + titlebar_h + 4;
-        const int sb_h = kVisibleCount * (item_h + item_gap) - item_gap;
-        const int thumb_h = std::max(8, sb_h * kVisibleCount / total);
-        const int max_scroll = std::max(1, total - kVisibleCount);
-        const int thumb_y = sb_top + (sb_h - thumb_h) * quick_switch_first_visible_ / max_scroll;
-        rawdraw::DrawRect(fb, width, {overlay.x + overlay.w - 6, thumb_y, 2, thumb_h}, ink);
-    }
-
-    const int footer_top = overlay.y + overlay.h - footer_h;
-    for (int x = overlay.x + 12; x <= overlay.x + overlay.w - 12; x += 2) {
-        rawdraw::set_pixel(fb, width, x, footer_top, ink);
-    }
-    const char* hint = "UP/DN 选择  BOOT 进入";
-    rawdraw::DrawText(fb, width, overlay.x + 16,
-                      rawdraw::InkCenteredTextTopYInBox(font, hint, footer_top + 1, footer_h - 3, 0),
-                      hint, font, ink, height);
-}
-
-rawdraw::Rect RawDrawUiManager::GetQuickSwitchBounds() const {
-    // Sized to its rows (title 44 + rows of 40 + footer 32), so two entries
-    // do not leave half the card empty. DrawQuickSwitchOverlay() uses the
-    // same metrics.
-    const int rows = std::min<int>(kQuickSwitchVisibleRows,
-                                   static_cast<int>(GetQuickSwitchItems().size()));
-    const int overlay_w = 224;
-    const int overlay_h = 44 + rows * 40 + 32;
-    return {(width_ - overlay_w) / 2, Style::kStatusBarHeight + 26, overlay_w, overlay_h};
-}
-
-void RawDrawUiManager::SnapshotQuickSwitchBacking(uint8_t* fb) {
-    if (!fb || width_ <= 0 || height_ <= 0) return;
-    const size_t bytes_per_row = static_cast<size_t>((width_ * 2 + 7) / 8);
-    const size_t frame_bytes = bytes_per_row * static_cast<size_t>(height_);
-    quick_switch_backing_.assign(fb, fb + frame_bytes);
-}
-
-void RawDrawUiManager::RestoreQuickSwitchBacking(uint8_t* fb) {
-    if (!fb || quick_switch_backing_.empty()) return;
-    const size_t bytes_per_row = static_cast<size_t>((width_ * 2 + 7) / 8);
-    const size_t frame_bytes = bytes_per_row * static_cast<size_t>(height_);
-    if (quick_switch_backing_.size() != frame_bytes) return;
-    memcpy(fb, quick_switch_backing_.data(), frame_bytes);
-    quick_switch_backing_.clear();
-}
-
-void RawDrawUiManager::RedrawQuickSwitchOnly(uint8_t* fb) {
-    if (!fb) return;
-    RestoreQuickSwitchBacking(fb);
-    SnapshotQuickSwitchBacking(fb);
-    DrawQuickSwitchOverlay(fb, width_, height_);
+    RefreshActivePage(RefreshIntent::FastBwQuality);
+    return true;
 }
 
 void RawDrawUiManager::RefreshRect(const rawdraw::Rect& rect, RefreshIntent intent) {
@@ -1767,7 +1587,8 @@ bool RawDrawUiManager::PrepareGalleryInteractiveWakeFrame(
 }
 
 int RawDrawUiManager::GetGallerySelectedIndex() const {
-    return photo_gallery_renderer_ ? photo_gallery_renderer_->GetSelectedIndex() : 0;
+    return photo_gallery_renderer_ && photo_gallery_renderer_->GetPhotoCount() > 0
+        ? photo_gallery_renderer_->GetSelectedIndex() : -1;
 }
 
 bool RawDrawUiManager::IsGalleryFullscreen() const {
@@ -1787,7 +1608,7 @@ void RawDrawUiManager::QueueGalleryStorageSync(const char* preferred_photo_id) {
 }
 
 bool RawDrawUiManager::AdvanceGallerySlideshow(bool return_to_slideshow) {
-    if (!photo_gallery_renderer_ || photo_gallery_renderer_->GetPhotoCount() <= 0) {
+    if (quick_switch_open_ || !photo_gallery_renderer_ || photo_gallery_renderer_->GetPhotoCount() <= 0) {
         return false;
     }
     const bool on_fullscreen_gallery =
@@ -1805,7 +1626,7 @@ bool RawDrawUiManager::AdvanceGallerySlideshow(bool return_to_slideshow) {
         // and the Wi-Fi config page describe a live service, and a dialog or
         // overlay is waiting for an answer.
         if (!return_to_slideshow || current_page_ == RawDrawPageId::APTransfer ||
-            quick_switch_open_ || photo_gallery_renderer_->IsDeleteDialogOpen() ||
+            photo_gallery_renderer_->IsDeleteDialogOpen() ||
             rawdraw::VoiceWakeupIsVisible(&voice_wakeup_state_)) {
             return false;
         }
@@ -1832,16 +1653,17 @@ bool RawDrawUiManager::AdvanceGallerySlideshow(bool return_to_slideshow) {
     return true;
 }
 
-bool RawDrawUiManager::ReturnToGalleryForSleep() {
-    if (!photo_gallery_renderer_ || current_page_ == RawDrawPageId::Gallery) {
-        return false;
-    }
-    if (current_page_ == RawDrawPageId::APTransfer && IsHttpServerRunning()) {
-        return false;
-    }
-    SetCurrentPageWithoutRender(RawDrawPageId::Gallery);
-    if (page_switch_cb_) {
-        page_switch_cb_(RawDrawPageId::Gallery);
+bool RawDrawUiManager::ReturnToHomeForSleep() {
+    if (current_page_ == RawDrawPageId::APTransfer && IsHttpServerRunning()) return false;
+    const bool dismiss_menu = quick_switch_open_;
+    quick_switch_open_ = false;
+    if (current_page_ == home_page_) {
+        const bool reset = home_page_ == RawDrawPageId::Calendar &&
+            (calendar_renderer_->ReturnToToday() || calendar_renderer_->TasksChanged());
+        if (!dismiss_menu && !reset) return false;
+    } else {
+        SetCurrentPageWithoutRender(home_page_);
+        if (page_switch_cb_) page_switch_cb_(home_page_);
     }
     RefreshActivePage(RefreshIntent::FullColor);
     return true;
@@ -1878,7 +1700,7 @@ bool RawDrawUiManager::ShowLowBatteryNotice(int battery_level) {
         snprintf(title, sizeof(title), "电量不足");
     }
     const char* line1 = "请连接充电器";
-    const char* line2 = "充电后自动恢复相册轮播";
+    const char* line2 = home_page_ == RawDrawPageId::Calendar ? "充电后恢复日程" : "充电后恢复相册轮播";
     const int title_w = rawdraw::MeasureTextWidth(title, title_font);
     rawdraw::DrawText(fb, width_, (width_ - title_w) / 2,
                       rawdraw::InkCenteredTextTopYInBox(title_font, title, 146, 28, 0),
@@ -2039,6 +1861,8 @@ void RawDrawUiManager::PumpClockRefresh() {
             NotifySlideshowDwellReset();
         }
     }
+    const bool planner_changed = current_page_ == RawDrawPageId::Calendar &&
+        current_state_matches_display_ && calendar_renderer_->TasksChanged();
     const bool page_pending =
         active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
     RefreshIntent page_intent = RefreshIntent::FastBwDeferredInteraction;
@@ -2064,6 +1888,11 @@ void RawDrawUiManager::PumpClockRefresh() {
             ? RefreshIntent::FullColor
             : (page_pending ? page_intent : gallery_refresh_intent);
         RefreshActivePage(intent);
+    } else if (planner_changed && RenderActivePageToFramebuffer()) {
+        // A phone may have edited a different week or month. Only power the
+        // panel when the visible pixels actually changed.
+        if (lcd_->FramebufferDiffersFromLastRefresh()) TriggerRefresh(RefreshIntent::FastBwQuality);
+        else RecordCurrentFrameAsDisplayed();
     }
 
     if (!kEnableMinuteClockRefresh) {

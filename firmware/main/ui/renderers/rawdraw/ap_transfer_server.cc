@@ -6,6 +6,7 @@
 #include "ap_transfer_server.h"
 #include "application.h"
 #include "common/photo_storage.h"
+#include "common/planner.h"
 #include "settings.h"
 #include "wifi_manager.h"
 
@@ -19,12 +20,13 @@
 #include <lwip/ip_addr.h>
 #include <cJSON.h>
 
+#include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <cstdlib>
 #include <ctime>
-#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,12 +53,12 @@ constexpr size_t kImage2bppSize = kScreenWidth * kScreenHeight * 2 / 8;
 // Embedded HTML. Kept self-contained because the ESP-IDF HTTP server serves
 // this page from flash while the device is in AP mode.
 const char kUploadHtml[] = R"HTML(
-<!DOCTYPE html><html><head><meta charset="UTF-8"><title>墨水屏传图</title>
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<!DOCTYPE html><html lang="zh-Hans"><head><meta charset="UTF-8"><link rel="icon" href="data:,"><title>NOTE4C 相册传图</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 *{box-sizing:border-box}body{margin:0;background:#ece8dc;color:#171717;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px}.app{max-width:520px;margin:0 auto;padding:10px}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.brand{font-weight:800;font-size:16px}.pill{border:1px solid #111;background:#ffd900;border-radius:3px;padding:3px 6px;font-size:11px}.panel{background:#fff;border:2px solid #111;border-radius:6px;box-shadow:3px 3px 0 #111;margin-bottom:10px;padding:9px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.muted{color:#555}.btn{border:2px solid #111;background:#ff3b30;color:#fff;border-radius:5px;padding:8px 10px;font-weight:800;font-size:12px;box-shadow:2px 2px 0 #111}.btn.secondary{background:#fff;color:#111}.btn.yellow{background:#ffd900;color:#111}.btn.danger{background:#111;color:#fff}.btn.icon{width:32px;height:32px;border-radius:50%;padding:0;font-size:18px;line-height:1}.btn:disabled{opacity:.45}.file{position:absolute;left:-9999px}.radio{display:inline-flex;gap:5px;align-items:center;border:1px solid #111;border-radius:4px;padding:5px 7px;background:#fafafa}.radio input{margin:0}.preview{width:100%;aspect-ratio:4/3;border:2px solid #111;background:#fff;image-rendering:pixelated;margin-top:8px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{border:2px solid #111;border-radius:5px;background:#fff;overflow:hidden;position:relative}.thumb{width:100%;aspect-ratio:4/3;background:#f8f8f8;display:block;image-rendering:pixelated}.meta{padding:6px}.title{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.body{font-size:11px;color:#444;line-height:1.35;height:30px;overflow:hidden}.check{position:absolute;top:5px;left:5px;width:20px;height:20px}.tag{position:absolute;top:5px;right:5px;background:#ffd900;border:1px solid #111;border-radius:3px;padding:2px 4px;font-size:10px}.bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:8px 0}.status{min-height:18px;color:#333}.note{border:2px solid #111;background:#fffbe6;border-radius:6px;padding:9px;margin-bottom:10px;box-shadow:3px 3px 0 #111}.note ul{margin:6px 0 0 18px;padding:0;line-height:1.55}.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:12px}.modal.open{display:flex}.dialog{max-width:520px;width:100%;background:#fff;border:2px solid #111;border-radius:7px;box-shadow:4px 4px 0 #111;position:relative;padding:10px}.close{position:absolute;right:8px;top:8px;border:2px solid #111;background:#fff;border-radius:50%;width:28px;height:28px;font-weight:900}.big{width:100%;aspect-ratio:4/3;border:2px solid #111;image-rendering:pixelated}.empty{padding:18px;text-align:center;border:1px dashed #999;background:#fafafa}.split{display:grid;grid-template-columns:1fr;gap:8px}@media(min-width:460px){.split{grid-template-columns:190px 1fr}.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 </style></head><body><main class="app">
-<div class="top"><div><div class="brand">墨水屏传图</div><div class="muted" id="endpoint">读取服务地址...</div></div><div class="row"><button class="btn secondary" id="settingsBtn">设置</button><button class="btn secondary icon" id="helpBtn">!</button><div class="pill">400x300</div></div></div>
+<div class="top"><div><div class="brand">相册传图</div><div class="muted" id="endpoint">读取服务地址...</div></div><div class="row"><a class="btn secondary" href="/">设备首页</a><a class="btn secondary" href="/planner">日程待办</a><button class="btn secondary" id="settingsBtn">设置</button><button class="btn secondary icon" id="helpBtn">!</button><div class="pill">400x300</div></div></div>
 <section class="note" id="helpPanel" style="display:none"><b>功能说明</b><ul><li>支持 1 BP 黑白和 2 BP 四色图片上传，保存后可在设备相册查看。</li><li>轮播关闭后，大图会固定停在当前图片；开启后，设备在相册大图模式按周期自动切换。</li><li>局域网服务开启时，页面顶部会显示设备本地 IP，可用手机或 NAS/本地 server 管理图片。</li><li>关闭服务只停止本地传图网页；关闭并省电会停止服务和 WiFi，进入 deep sleep，可按 BOOT/下键或插入 USB 唤醒。</li><li>极致省电建议：选好大图，关闭轮播，再执行关闭并省电，墨水屏会保留最后画面。</li></ul></section>
 <section class="panel split"><div><div class="title">发送图片</div><p class="muted">默认使用实测面板选定的 09k 四色转换。</p><div class="row"><label class="radio"><input name="fmt" type="radio" value="bwry2bpp" checked>2 BP 四色 · 09k</label><label class="radio"><input name="fmt" type="radio" value="1bpp">1 BP 黑白</label></div><div class="row" style="margin-top:8px"><button class="btn yellow" id="pick">选择图片</button><button class="btn" id="send" disabled>发送</button></div><input class="file" id="file" type="file" accept="image/*"><div class="status" id="status">等待选择</div></div><div><canvas class="preview" id="preview" width="400" height="300"></canvas></div></section>
 <section class="panel" id="settingsPanel" style="display:none"><div class="bar"><b>相册轮播周期</b><span class="muted" id="settingsState"></span></div><div class="row"><label class="radio"><input name="slide" type="radio" value="0">关闭</label><label class="radio"><input name="slide" type="radio" value="5">5min</label><label class="radio"><input name="slide" type="radio" value="10">10min</label><label class="radio"><input name="slide" type="radio" value="30">30min</label><button class="btn yellow" id="saveSettings">保存设置</button><button class="btn secondary" id="stopService">关闭服务</button><button class="btn danger" id="sleepNow">关闭并省电</button></div></section>
@@ -69,19 +71,54 @@ const char kUploadHtml[] = R"HTML(
 R"HTML(
 </script><script>
 const W=400,H=300,photosEl=document.getElementById('photos'),statusEl=document.getElementById('status'),pv=document.getElementById('preview'),fileEl=document.getElementById('file'),sendBtn=document.getElementById('send'),batchBtn=document.getElementById('batch'),countEl=document.getElementById('count'),settingsPanel=document.getElementById('settingsPanel'),settingsState=document.getElementById('settingsState'),endpointEl=document.getElementById('endpoint');let pending=null,pendingFmt='bwry2bpp',items=[],selected=new Set(),active=null;
-async function loadStatus(){try{const j=await (await fetch('/status')).json();endpointEl.textContent=`${j.mode==='lan'?'LAN':'InkScreen-AP'} / ${j.ip}`;document.title=`墨水屏传图 ${j.ip}`}catch(e){endpointEl.textContent='服务地址读取失败'}}
+async function loadStatus(){try{const j=await (await fetch('/status')).json();endpointEl.textContent=`${j.mode==='lan'?'LAN':'InkScreen-AP'} / ${j.ip}`;document.title=`相册传图 ${j.ip}`}catch(e){endpointEl.textContent='服务地址读取失败'}}
 function fmt(){return document.querySelector('input[name=fmt]:checked').value}
 function rgba(c){return c===0?[70,64,69]:c===1?[255,255,255]:c===2?[255,233,30]:[199,75,75]}
 function draw1(buf,canvas){const ctx=canvas.getContext('2d'),img=ctx.createImageData(W,H),d=img.data;for(let p=0,i=0;p<W*H;p++,i+=4){const v=(buf[p>>3]&(1<<(7-(p&7))))?255:0;d[i]=d[i+1]=d[i+2]=v;d[i+3]=255}ctx.putImageData(img,0,0)}
 function draw2(buf,canvas){const ctx=canvas.getContext('2d'),img=ctx.createImageData(W,H),d=img.data;for(let p=0,i=0;p<W*H;p++,i+=4){const b=buf[p>>2],c=(b>>(6-((p&3)*2)))&3,r=rgba(c);d[i]=r[0];d[i+1]=r[1];d[i+2]=r[2];d[i+3]=255}ctx.putImageData(img,0,0)}
 function fitImage(file,cover){return new Promise((res,rej)=>{const img=new Image();img.onload=()=>{const c=document.createElement('canvas');c.width=W;c.height=H;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='#fff';x.fillRect(0,0,W,H);const s=(cover?Math.max:Math.min)(W/img.width,H/img.height),w=Math.round(img.width*s),h=Math.round(img.height*s);x.drawImage(img,(W-w)/2,(H-h)/2,w,h);URL.revokeObjectURL(img.src);res(x.getImageData(0,0,W,H).data)};img.onerror=rej;img.src=URL.createObjectURL(file)})}
-function convert09k(data){if(typeof Worker==='undefined')return Promise.resolve(Bwry09k.rgbaToBwry2bpp(data,W,H,{onProgress:(stage)=>statusEl.textContent=`09k 转换中 · ${stage}`}));return new Promise((resolve,reject)=>{const core=document.getElementById('bwryCore').textContent,workerCode=core+`\nonmessage=e=>{try{const out=Bwry09k.rgbaToBwry2bpp(new Uint8Array(e.data),400,300,{onProgress:stage=>postMessage({stage})});postMessage({out:out.buffer},[out.buffer])}catch(error){postMessage({error:String(error&&error.message||error)})}}`;const url=URL.createObjectURL(new Blob([workerCode],{type:'text/javascript'})),worker=new Worker(url);worker.onmessage=e=>{if(e.data.stage){statusEl.textContent=`09k 转换中 · ${e.data.stage}`;return}worker.terminate();URL.revokeObjectURL(url);if(e.data.error)reject(new Error(e.data.error));else resolve(new Uint8Array(e.data.out))};worker.onerror=e=>{worker.terminate();URL.revokeObjectURL(url);reject(e.error||new Error(e.message))};worker.postMessage(data.buffer,[data.buffer])})}
-async function convert(file){const mode=fmt(),data=await fitImage(file,mode==='bwry2bpp');pendingFmt=mode;if(mode==='bwry2bpp'){const out=await convert09k(data);draw2(out,pv);return out}const gray=new Int16Array(W*H);for(let p=0,i=0;p<gray.length;p++,i+=4)gray[p]=(data[i]*30+data[i+1]*59+data[i+2]*11)/100|0;const out=new Uint8Array(15000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const p=y*W+x,old=Math.max(0,Math.min(255,gray[p])),nw=old>128?255:0,err=old-nw;if(nw>128)out[p>>3]|=1<<(7-(p&7));if(x+1<W)gray[p+1]+=err*7/16;if(y+1<H){if(x>0)gray[p+W-1]+=err*3/16;gray[p+W]+=err*5/16;if(x+1<W)gray[p+W+1]+=err/16}}draw1(out,pv);return out}
-document.getElementById('pick').onclick=()=>fileEl.click();fileEl.onchange=async()=>{const f=fileEl.files[0];if(!f)return;statusEl.textContent='转换中...';try{pending=await convert(f);sendBtn.disabled=false;statusEl.textContent=`已预览 ${pendingFmt==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'}，确认后点击发送`}catch(e){statusEl.textContent='图片处理失败';sendBtn.disabled=true}};document.querySelectorAll('input[name=fmt]').forEach(r=>r.onchange=()=>{if(fileEl.files[0])fileEl.onchange()});
+async function convert09k(data,onProgress){
+  if(typeof Worker!=='undefined'){
+    let worker,url;
+    try{
+      const core=document.getElementById('bwryCore').textContent;
+      const source=core+"\nonmessage=e=>{try{const out=Bwry09k.rgbaToBwry2bpp(e.data,400,300,{onProgress:stage=>postMessage({stage})});postMessage({out:out.buffer},[out.buffer])}catch(error){postMessage({error:String(error)})}}";
+      url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+      worker=new Worker(url);
+      return await new Promise((resolve,reject)=>{
+        worker.onmessage=e=>{
+          if(e.data.stage){onProgress(e.data.stage);return}
+          if(e.data.error)reject(Error(e.data.error));else resolve(new Uint8Array(e.data.out));
+        };
+        worker.onerror=e=>reject(e.error||Error(e.message));
+        worker.postMessage(data); // retain the original for restricted browsers
+      });
+    }catch(error){onProgress('兼容模式')}
+    finally{if(worker)worker.terminate();if(url)URL.revokeObjectURL(url)}
+  }
+  return Bwry09k.rgbaToBwry2bpp(data,W,H,{onProgress});
+}
+async function convert(file,mode,onProgress){const data=await fitImage(file,mode==='bwry2bpp');if(mode==='bwry2bpp'){return convert09k(data,onProgress)}const gray=new Int16Array(W*H);for(let p=0,i=0;p<gray.length;p++,i+=4)gray[p]=(data[i]*30+data[i+1]*59+data[i+2]*11)/100|0;const out=new Uint8Array(15000);for(let y=0;y<H;y++)for(let x=0;x<W;x++){const p=y*W+x,old=Math.max(0,Math.min(255,gray[p])),nw=old>128?255:0,err=old-nw;if(nw>128)out[p>>3]|=1<<(7-(p&7));if(x+1<W)gray[p+1]+=err*7/16;if(y+1<H){if(x>0)gray[p+W-1]+=err*3/16;gray[p+W]+=err*5/16;if(x+1<W)gray[p+W+1]+=err/16}}return out}
+let previewVersion=0;
+document.getElementById('pick').onclick=()=>fileEl.click();
+fileEl.onchange=async()=>{
+  const file=fileEl.files[0],version=++previewVersion,format=fmt();
+  pending=null;sendBtn.disabled=true;
+  if(!file)return;
+  statusEl.textContent='转换中…';
+  try{
+    const bytes=await convert(file,format,stage=>{if(version===previewVersion)statusEl.textContent='09k 转换中 · '+stage});
+    if(version!==previewVersion)return;
+    (format==='bwry2bpp'?draw2:draw1)(bytes,pv);
+    pending=bytes;pendingFmt=format;sendBtn.disabled=false;
+    statusEl.textContent='预览已就绪，可发送到相册';
+  }catch(error){if(version===previewVersion)statusEl.textContent='无法读取图片，请选择 JPG、PNG 或 WebP 后再试'}
+};
+document.querySelectorAll('input[name=fmt]').forEach(r=>r.onchange=()=>{if(fileEl.files[0])fileEl.onchange()});
 sendBtn.onclick=async()=>{if(!pending)return;sendBtn.disabled=true;statusEl.textContent='上传中...';try{const r=await fetch('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:pending});const j=await r.json();statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}sendBtn.disabled=false};
 async function loadBin(p,c){const b=new Uint8Array(await (await fetch('/photo?id='+encodeURIComponent(p.id),{cache:'no-store'})).arrayBuffer());(p.format==='bwry2bpp'||p.size>15000?draw2:draw1)(b,c)}
 function updateBatch(){batchBtn.disabled=selected.size===0}
-async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await fetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title">${p.title||p.id}</div><div class="body">${p.body||''}</div><div class="muted">${p.date||''} ${p.location||''}</div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
+async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await fetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title"></div><div class="body"></div><div class="muted"></div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;card.querySelector('.title').textContent=p.title||p.id;card.querySelector('.body').textContent=p.body||'';card.querySelector('.muted').textContent=[p.date,p.location].filter(Boolean).join(' ');const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
 function openModal(p){active=p;document.getElementById('modal').classList.add('open');document.getElementById('mTitle').value=p.title||'';document.getElementById('mDate').value=p.date||'';document.getElementById('mLocation').value=p.location||'';document.getElementById('mMeta').textContent=`${p.format==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'} · ${p.width}x${p.height}`;document.getElementById('mBody').value=p.body||'';loadBin(p,document.getElementById('big')).catch(()=>{})}
 document.getElementById('close').onclick=()=>document.getElementById('modal').classList.remove('open');document.getElementById('modal').onclick=e=>{if(e.target.id==='modal')document.getElementById('modal').classList.remove('open')};
 async function delOne(id){return fetch('/photo?id='+encodeURIComponent(id),{method:'DELETE'}).then(r=>r.json())}
@@ -95,9 +132,9 @@ document.getElementById('settingsBtn').onclick=()=>{settingsPanel.style.display=
 document.getElementById('helpBtn').onclick=()=>{const p=document.getElementById('helpPanel');p.style.display=p.style.display==='none'?'block':'none'};
 async function loadSettings(){try{const j=await (await fetch('/settings')).json();document.querySelectorAll('input[name=slide]').forEach(r=>r.checked=Number(r.value)===j.slideshow_interval);const slide=j.slideshow_interval?`轮播 ${j.slideshow_interval}min`:'轮播关闭';const svc=j.service_running?`服务开启 ${j.url||''}`:'服务将关闭';settingsState.textContent=`${slide} · ${svc}`}catch(e){settingsState.textContent='读取失败'}}
 document.getElementById('saveSettings').onclick=async()=>{const v=Number(document.querySelector('input[name=slide]:checked')?.value||0);const j=await (await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slideshow_interval:v})})).json();settingsState.textContent=j.success?(v?`已保存 ${v}min`:'已关闭'):'保存失败'};
-document.getElementById('stopService').onclick=async()=>{if(!confirm('关闭本地传图服务？'))return;await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false})});settingsState.textContent='服务正在关闭'};
+document.getElementById('stopService').onclick=async()=>{if(!confirm('关闭网页管理服务？'))return;await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false})});settingsState.textContent='服务正在关闭'};
 document.getElementById('sleepNow').onclick=async()=>{if(!confirm('关闭服务、WiFi 并进入省电模式？'))return;await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false,wifi_enabled:false,sleep:true})});settingsState.textContent='设备正在进入省电模式'};
-batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!confirm(`确认删除 ${ids.length} 张图片？`))return;for(const id of ids)await delOne(id);loadPhotos()};document.getElementById('reload').onclick=loadPhotos;loadStatus();loadSettings();loadPhotos();
+batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!confirm(`确认删除 ${ids.length} 张图片？`))return;for(const id of ids)await delOne(id);loadPhotos()};document.getElementById('reload').onclick=loadPhotos;loadStatus();loadPhotos();
 </script></body></html>
 )HTML";
 
@@ -106,7 +143,8 @@ cJSON* ReadJsonBody(httpd_req_t* req) {
     char* buf = static_cast<char*>(calloc(1, req->content_len + 1));
     if (!buf) return nullptr;
     size_t received = 0;
-    while (received < req->content_len) {
+    const int64_t deadline = esp_timer_get_time() + 15LL * 1000 * 1000;
+    while (received < req->content_len && esp_timer_get_time() < deadline) {
         int ret = httpd_req_recv(req, buf + received, req->content_len - received);
         if (ret <= 0) {
             free(buf);
@@ -114,7 +152,10 @@ cJSON* ReadJsonBody(httpd_req_t* req) {
         }
         received += static_cast<size_t>(ret);
     }
-    cJSON* root = cJSON_Parse(buf);
+    cJSON* root = nullptr;
+    if (received == req->content_len && !memchr(buf, 0, received)) {
+        root = cJSON_ParseWithLengthOpts(buf, received + 1, nullptr, true);
+    }
     free(buf);
     return root;
 }
@@ -130,11 +171,21 @@ void CloseCurrentSession(httpd_req_t* req) {
     }
 }
 
-void SendJson(httpd_req_t* req, const char* json) {
+esp_err_t SendPage(httpd_req_t* req, const char* html, size_t length) {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    const esp_err_t result = httpd_resp_send(req, req->method == HTTP_HEAD ? nullptr : html, length);
+    CloseCurrentSession(req);
+    return result;
+}
+
+esp_err_t SendJson(httpd_req_t* req, const char* json) {
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    const esp_err_t result = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
     CloseCurrentSession(req);
+    return result;
 }
 
 void CopyJsonString(cJSON* root, const char* key, char* out, size_t out_size) {
@@ -142,62 +193,6 @@ void CopyJsonString(cJSON* root, const char* key, char* out, size_t out_size) {
     cJSON* item = cJSON_GetObjectItemCaseSensitive(root, key);
     if (cJSON_IsString(item) && item->valuestring) {
         strlcpy(out, item->valuestring, out_size);
-    }
-}
-
-struct DeferredControlRequest {
-    ApTransferServer* server = nullptr;
-    bool stop_wifi = false;
-    bool enter_sleep = false;
-};
-
-void DeferredControlTask(void* arg) {
-    auto* request = static_cast<DeferredControlRequest*>(arg);
-    if (!request) {
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(300));
-    if (request->server) {
-        request->server->Stop();
-    }
-    if (request->stop_wifi && !request->enter_sleep) {
-        // Never call esp_wifi_disconnect()/esp_wifi_stop() here. Those go
-        // behind WifiManager's back: it keeps station_active_ set, emits no
-        // Disconnected event, and the status bar and settings page go on
-        // showing a connection that no longer exists until something else
-        // happens to correct them. Hand the request to the application, which
-        // owns the radio, and let it tear the station down properly.
-        ESP_LOGI(kTag, "Requesting Wi-Fi off after web control request");
-        Application::GetInstance().RequestWifiDisabled("web control request");
-    }
-    if (request->enter_sleep) {
-        ESP_LOGI(kTag, "Queuing unified low-power sleep after web control request");
-        Application::GetInstance().RequestManualSleep(request->stop_wifi);
-    }
-    delete request;
-    vTaskDelete(nullptr);
-}
-
-void ScheduleDeferredControl(ApTransferServer* server, bool stop_wifi, bool enter_sleep) {
-    auto* request = new (std::nothrow) DeferredControlRequest{};
-    if (!request) {
-        ESP_LOGE(kTag, "Failed to allocate deferred control request");
-        return;
-    }
-    request->server = server;
-    request->stop_wifi = stop_wifi;
-    request->enter_sleep = enter_sleep;
-    BaseType_t ok = xTaskCreate(&DeferredControlTask,
-                                "ap_web_control",
-                                4096,
-                                request,
-                                4,
-                                nullptr);
-    if (ok != pdPASS) {
-        ESP_LOGE(kTag, "Failed to create deferred control task");
-        delete request;
     }
 }
 
@@ -240,16 +235,19 @@ void ApTransferServer::Start() {
 
 bool ApTransferServer::StartLan(const std::string& ip_address) {
     std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
-    if (running_ || starting_) {
-        ESP_LOGW(kTag, "Server already running");
-        return true;
-    }
-    MarkActivity();
-    if (ip_address.empty()) {
+    if (ip_address.empty() || ip_address == "0.0.0.0") {
         ESP_LOGW(kTag, "LAN HTTP server start skipped: empty IP address");
         NotifyState(kError, "No WiFi IP");
         return false;
     }
+    if (starting_ || (running_ && !IsLanMode())) return false;
+    if (running_) {
+        if (ap_ip_ == ip_address) return true;
+        // DHCP assigned a different address. Drain handlers using the old
+        // address before publishing the replacement.
+        Stop();
+    }
+    MarkActivity();
 
     mode_ = TransferMode::kLan;
     ap_ip_ = ip_address;
@@ -257,10 +255,11 @@ bool ApTransferServer::StartLan(const std::string& ip_address) {
     if (!StartHttpServer()) {
         running_ = false;
         mode_ = TransferMode::kNone;
-        NotifyState(kError, "HTTP start failed");
+        NotifyState(kError, "网页服务启动失败");
         return false;
     }
     running_ = true;
+    ready_mode_.store(TransferMode::kLan, std::memory_order_release);
     NotifyState(kApStarted, ap_ip_);
     return true;
 }
@@ -297,7 +296,7 @@ void ApTransferServer::RunStartSequence() {
         running_ = false;
         starting_ = false;
         mode_ = TransferMode::kNone;
-        NotifyState(kError, "AP start failed");
+        NotifyState(kError, "热点启动失败");
         return;
     }
 
@@ -306,16 +305,17 @@ void ApTransferServer::RunStartSequence() {
         running_ = false;
         starting_ = false;
         mode_ = TransferMode::kNone;
-        NotifyState(kError, "HTTP start failed");
+        NotifyState(kError, "网页服务启动失败");
         return;
     }
 
     running_ = true;
     starting_ = false;
+    ready_mode_.store(TransferMode::kAp, std::memory_order_release);
     NotifyState(kApStarted, GetApIp());
 }
 
-// Called from the app task, the ap_web_control task and the destructor.
+// Called from the app task and the destructor.
 // Serialized: two overlapping calls used to both pass the server_ check and
 // both call httpd_stop() on the same handle.
 void ApTransferServer::Stop() {
@@ -330,6 +330,7 @@ void ApTransferServer::Stop() {
     starting_ = false;
     start_task_ = nullptr;
 
+    ready_mode_.store(TransferMode::kNone, std::memory_order_release);
     if (httpd_handle_t server = std::exchange(server_, nullptr)) {
         httpd_stop(server);
     }
@@ -390,6 +391,10 @@ bool ApTransferServer::StartAccessPoint() {
     // and reconnect timers for the duration, so the driver has exactly one
     // owner at a time. Anything that touches esp_wifi_* outside such a pair
     // desynchronizes WifiManager's view of the radio.
+    if (esp_netif_get_handle_from_ifkey("WIFI_AP_DEF") != nullptr) {
+        ESP_LOGE(kTag, "Another service owns the default Wi-Fi AP interface");
+        return false;
+    }
     WifiManager::GetInstance().SuspendStationForExternalAp();
     ap_owns_radio_ = true;
 
@@ -476,18 +481,56 @@ bool ApTransferServer::StartAccessPoint() {
         return false;
     }
 
-    // Keep the AP IP fixed and log the same address that the screen renders.
-    // This avoids confusing users with any transient netif readback while Wi-Fi
-    // mode is switching.
-    ap_ip_ = kApIp;
-
-    ESP_LOGI(kTag, "AP started: SSID=%s, IP=%s", kApSsid, ap_ip_.c_str());
-    return true;
+    // esp_wifi_start posts the AP-start event asynchronously. Binding a TCP
+    // socket can succeed on loopback before the radio interface has its IP
+    // and DHCP is serving leases. Advertise the URL only after all are ready.
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        esp_netif_ip_info_t actual{};
+        esp_netif_dhcp_status_t dhcp;
+        if (esp_netif_is_netif_up(ap_netif_) &&
+            esp_netif_get_ip_info(ap_netif_, &actual) == ESP_OK && actual.ip.addr == ip_info.ip.addr &&
+            esp_netif_dhcps_get_status(ap_netif_, &dhcp) == ESP_OK && dhcp == ESP_NETIF_DHCP_STARTED) {
+            ap_ip_ = kApIp;
+            ESP_LOGI(kTag, "AP and DHCP ready: SSID=%s, IP=%s", kApSsid, ap_ip_.c_str());
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    ESP_LOGE(kTag, "AP did not acquire its configured IP and DHCP server");
+    return false;
 }
 
 bool ApTransferServer::StartHttpServer() {
+    session_id_.fetch_add(1, std::memory_order_release);
+    const httpd_uri_t routes[] = {
+        {.uri="/",           .method=HTTP_GET,    .handler=IndexHandler,       .user_ctx=this},
+        {.uri="/",           .method=HTTP_HEAD,   .handler=IndexHandler,       .user_ctx=this},
+        {.uri="/gallery",    .method=HTTP_GET,    .handler=GalleryPageHandler, .user_ctx=this},
+        {.uri="/gallery",    .method=HTTP_HEAD,   .handler=GalleryPageHandler, .user_ctx=this},
+        {.uri="/gallery/",   .method=HTTP_GET,    .handler=GalleryPageHandler, .user_ctx=this},
+        {.uri="/gallery/",   .method=HTTP_HEAD,   .handler=GalleryPageHandler, .user_ctx=this},
+        {.uri="/planner",    .method=HTTP_GET,    .handler=PlannerPageHandler, .user_ctx=this},
+        {.uri="/planner",    .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
+        {.uri="/planner/",   .method=HTTP_GET,    .handler=PlannerPageHandler, .user_ctx=this},
+        {.uri="/planner/",   .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
+        {.uri="/api/tasks",  .method=HTTP_GET,    .handler=PlannerTasksHandler,.user_ctx=this},
+        {.uri="/api/tasks",  .method=HTTP_POST,   .handler=PlannerTasksHandler,.user_ctx=this},
+        {.uri="/upload",     .method=HTTP_POST,   .handler=UploadHandler,      .user_ctx=this},
+        {.uri="/status",     .method=HTTP_GET,    .handler=StatusHandler,      .user_ctx=this},
+        {.uri="/settings",   .method=HTTP_GET,    .handler=SettingsHandler,    .user_ctx=this},
+        {.uri="/settings",   .method=HTTP_POST,   .handler=SettingsHandler,    .user_ctx=this},
+        {.uri="/photos",     .method=HTTP_GET,    .handler=PhotosHandler,      .user_ctx=this},
+        {.uri="/photo",      .method=HTTP_GET,    .handler=PhotoHandler,       .user_ctx=this},
+        {.uri="/photo",      .method=HTTP_DELETE, .handler=PhotoHandler,       .user_ctx=this},
+        {.uri="/photo/meta", .method=HTTP_POST,   .handler=PhotoMetaHandler,   .user_ctx=this},
+        {.uri="/photos/move",.method=HTTP_POST,   .handler=PhotoMoveHandler,   .user_ctx=this},
+        {.uri="/photo/show", .method=HTTP_POST,   .handler=PhotoShowHandler,   .user_ctx=this},
+    };
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = sizeof(routes) / sizeof(routes[0]);
+    // Modern browsers send language lists, client hints and sometimes cookies
+    // for a reused private IP. IDF allocates its header scratch buffer on demand.
+    config.max_req_hdr_len = 8192;
     config.max_open_sockets = 4;
     // Per-recv wait. httpd_stop() on the app task waits for the handler in
     // progress, so this (together with the upload's overall deadline) bounds
@@ -513,120 +556,140 @@ bool ApTransferServer::StartHttpServer() {
         ESP_LOGE(kTag, "Failed to start HTTP server: %s", esp_err_to_name(err));
         return false;
     }
-    if (!RegisterHandlers(server)) {
-        // A half-registered server used to stay in server_ with mode_ reset:
-        // IsRunning() then blocked idle sleep for good while nothing could
-        // stop it, because neither the AP nor the LAN stop path matched.
-        ESP_LOGE(kTag, "HTTP handler registration failed; server stopped");
-        httpd_stop(server);
-        return false;
+    for (const auto& route : routes) {
+        const esp_err_t registration = httpd_register_uri_handler(server, &route);
+        if (registration != ESP_OK) {
+            ESP_LOGE(kTag, "Cannot register %s (%s)", route.uri, esp_err_to_name(registration));
+            httpd_stop(server);
+            return false;
+        }
     }
     server_ = server;
     ESP_LOGI(kTag, "HTTP server started at http://%s/", ap_ip_.c_str());
     return true;
 }
 
-bool ApTransferServer::RegisterHandlers(httpd_handle_t server) {
-
-    // Register handlers
-    httpd_uri_t index_uri = {
-        .uri = "/",
-        .method = HTTP_GET,
-        .handler = IndexHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &index_uri) != ESP_OK) return false;
-
-    httpd_uri_t upload_uri = {
-        .uri = "/upload",
-        .method = HTTP_POST,
-        .handler = UploadHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &upload_uri) != ESP_OK) return false;
-
-    httpd_uri_t status_uri = {
-        .uri = "/status",
-        .method = HTTP_GET,
-        .handler = StatusHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &status_uri) != ESP_OK) return false;
-
-    httpd_uri_t settings_get_uri = {
-        .uri = "/settings",
-        .method = HTTP_GET,
-        .handler = SettingsHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &settings_get_uri) != ESP_OK) return false;
-
-    httpd_uri_t settings_post_uri = {
-        .uri = "/settings",
-        .method = HTTP_POST,
-        .handler = SettingsHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &settings_post_uri) != ESP_OK) return false;
-
-    httpd_uri_t photos_uri = {
-        .uri = "/photos",
-        .method = HTTP_GET,
-        .handler = PhotosHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photos_uri) != ESP_OK) return false;
-
-    httpd_uri_t photo_get_uri = {
-        .uri = "/photo",
-        .method = HTTP_GET,
-        .handler = PhotoHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photo_get_uri) != ESP_OK) return false;
-
-    httpd_uri_t photo_delete_uri = {
-        .uri = "/photo",
-        .method = HTTP_DELETE,
-        .handler = PhotoHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photo_delete_uri) != ESP_OK) return false;
-
-    httpd_uri_t photo_meta_uri = {
-        .uri = "/photo/meta",
-        .method = HTTP_POST,
-        .handler = PhotoMetaHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photo_meta_uri) != ESP_OK) return false;
-
-    httpd_uri_t photo_move_uri = {
-        .uri = "/photos/move",
-        .method = HTTP_POST,
-        .handler = PhotoMoveHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photo_move_uri) != ESP_OK) return false;
-
-    httpd_uri_t photo_show_uri = {
-        .uri = "/photo/show",
-        .method = HTTP_POST,
-        .handler = PhotoShowHandler,
-        .user_ctx = this
-    };
-    if (httpd_register_uri_handler(server, &photo_show_uri) != ESP_OK) return false;
-
-    return true;
+esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
+    static constexpr char page[] =
+#include "management_web.inc"
+    ;
+    return SendPage(req, page, sizeof(page) - 1);
 }
 
-esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
-    httpd_resp_set_type(req, "text/html");
+esp_err_t ApTransferServer::GalleryPageHandler(httpd_req_t* req) {
+    return SendPage(req, kUploadHtml, sizeof(kUploadHtml) - 1);
+}
+
+esp_err_t ApTransferServer::PlannerPageHandler(httpd_req_t* req) {
+    static constexpr char page[] =
+#include "planner_web.inc"
+    ;
+    return SendPage(req, page, sizeof(page) - 1);
+}
+
+esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
+    auto reply = [req](const char* status, const char* json) {
+        httpd_resp_set_status(req, status);
+        SendJson(req, json);
+        return ESP_OK;
+    };
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "Connection", "close");
-    esp_err_t ret = httpd_resp_send(req, kUploadHtml, strlen(kUploadHtml));
-    CloseCurrentSession(req);
-    return ret;
+    if (req->method == HTTP_GET) {
+        std::vector<planner::Task> tasks;
+        uint32_t revision = 0;
+        if (!planner::ReadTasks(tasks, &revision)) {
+            return reply("503 Service Unavailable", R"({"error":"无法读取设备存储"})");
+        }
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"tasks\":[", static_cast<unsigned long>(revision));
+        std::string response(prefix);
+        char fields[150];
+        char escaped[2 * planner::kMaxTitleBytes + 8];
+        bool first = true;
+        for (const auto& task : tasks) {
+            cJSON* title = cJSON_CreateStringReference(task.title.c_str());
+            const bool encoded = title && cJSON_PrintPreallocated(title, escaped, sizeof(escaped), false);
+            cJSON_Delete(title);
+            if (!encoded) return reply("500 Internal Server Error", R"({"error":"内存不足"})");
+            snprintf(fields, sizeof(fields),
+                     "%s{\"id\":%lu,\"date\":%d,\"minutes\":%d,\"done\":%s,\"title\":",
+                     first ? "" : ",", static_cast<unsigned long>(task.id), task.date, task.minutes,
+                     task.done ? "true" : "false");
+            response += fields;
+            response += escaped;
+            response += '}';
+            first = false;
+        }
+        response += "]}";
+        return reply("200 OK", response.c_str());
+    }
+
+    char type[64]{};
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", type, sizeof(type)) != ESP_OK ||
+        (strcmp(type, "application/json") != 0 && strncmp(type, "application/json;", 17) != 0)) {
+        return reply("415 Unsupported Media Type", R"({"error":"需要 JSON 请求"})");
+    }
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req), cJSON_Delete);
+    const cJSON* op = cJSON_GetObjectItemCaseSensitive(body.get(), "op");
+    if (!cJSON_IsString(op)) return reply("400 Bad Request", R"({"error":"操作无效"})");
+    auto integer = [&body](const char* name, int64_t min, int64_t max, int64_t& out) {
+        const cJSON* value = cJSON_GetObjectItemCaseSensitive(body.get(), name);
+        if (!cJSON_IsNumber(value) || !std::isfinite(value->valuedouble) || value->valuedouble < min ||
+            value->valuedouble > max || std::floor(value->valuedouble) != value->valuedouble) return false;
+        out = static_cast<int64_t>(value->valuedouble);
+        return true;
+    };
+
+    if (strcmp(op->valuestring, "clock") == 0) {
+        int64_t epoch;
+        // Match the application clock validity window (UTC+8, 2020–2099).
+        if (!integer("epoch", 1577808000, 4102415999, epoch)) {
+            return reply("400 Bad Request", R"({"error":"日期超出设备时钟范围"})");
+        }
+        if (!Application::GetInstance().RequestPlannerClock(epoch)) {
+            return reply("503 Service Unavailable", R"({"error":"暂时无法校时"})");
+        }
+        return reply("202 Accepted", R"({"success":true})");
+    }
+
+    planner::Operation operation;
+    if (strcmp(op->valuestring, "add") == 0) operation = planner::Operation::Add;
+    else if (strcmp(op->valuestring, "edit") == 0) operation = planner::Operation::Edit;
+    else if (strcmp(op->valuestring, "check") == 0) operation = planner::Operation::Check;
+    else if (strcmp(op->valuestring, "remove") == 0) operation = planner::Operation::Remove;
+    else return reply("400 Bad Request", R"({"error":"操作无效"})");
+
+    int64_t revision, id = 0;
+    if (!integer("revision", 0, UINT32_MAX, revision) ||
+        (operation != planner::Operation::Add && !integer("id", 1, UINT32_MAX, id))) {
+        return reply("400 Bad Request", R"({"error":"任务编号或版本无效"})");
+    }
+    planner::Task task;
+    task.id = static_cast<uint32_t>(id);
+    if (operation != planner::Operation::Remove) {
+        const cJSON* done = cJSON_GetObjectItemCaseSensitive(body.get(), "done");
+        if (!cJSON_IsBool(done)) return reply("400 Bad Request", R"({"error":"完成状态无效"})");
+        task.done = cJSON_IsTrue(done);
+    }
+    if (operation == planner::Operation::Add || operation == planner::Operation::Edit) {
+        int64_t date, minutes;
+        const cJSON* title = cJSON_GetObjectItemCaseSensitive(body.get(), "title");
+        if (!cJSON_IsString(title) || !integer("date", 10101, 99991231, date) ||
+            !integer("minutes", -1, 1439, minutes)) {
+            return reply("400 Bad Request", R"({"error":"请检查事项、日期及时间"})");
+        }
+        task.date = static_cast<int>(date);
+        task.minutes = static_cast<int>(minutes);
+        task.title = title->valuestring;
+    }
+    switch (planner::ChangeTask(operation, task, static_cast<uint32_t>(revision))) {
+        case planner::Result::Saved: return reply("200 OK", R"({"success":true})");
+        case planner::Result::Conflict: return reply("409 Conflict", R"({"error":"任务已更改"})");
+        case planner::Result::Invalid: return reply("400 Bad Request", R"({"error":"事项或日期无效"})");
+        case planner::Result::Full: return reply("422 Unprocessable Content", R"({"error":"已达 96 项上限"})");
+        case planner::Result::Missing: return reply("404 Not Found", R"({"error":"待办已删除"})");
+        default: return reply("503 Service Unavailable", R"({"error":"无法写入设备存储"})");
+    }
 }
 
 esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
@@ -806,6 +869,7 @@ esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
         cJSON* wifi_item = cJSON_GetObjectItemCaseSensitive(root, "wifi_enabled");
         if (cJSON_IsBool(wifi_item) && !cJSON_IsTrue(wifi_item)) {
             stop_wifi = true;
+            close_service = true;
         }
         cJSON* sleep_item = cJSON_GetObjectItemCaseSensitive(root, "sleep");
         if (cJSON_IsBool(sleep_item) && cJSON_IsTrue(sleep_item)) {
@@ -834,15 +898,15 @@ esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
              ip,
              close_service ? "true" : "false",
              enter_sleep ? "true" : "false");
-    SendJson(req, response);
-    if (close_service || stop_wifi || enter_sleep) {
+    const esp_err_t sent = SendJson(req, response);
+    if (sent == ESP_OK && self && (close_service || stop_wifi || enter_sleep)) {
         ESP_LOGI(kTag, "Web control requested: close_service=%d stop_wifi=%d sleep=%d",
                  close_service ? 1 : 0,
                  stop_wifi ? 1 : 0,
                  enter_sleep ? 1 : 0);
-        ScheduleDeferredControl(self, stop_wifi, enter_sleep);
+        Application::GetInstance().RequestWebServiceClose(self->SessionId(), stop_wifi, enter_sleep);
     }
-    return ESP_OK;
+    return sent;
 }
 
 esp_err_t ApTransferServer::PhotosHandler(httpd_req_t* req) {

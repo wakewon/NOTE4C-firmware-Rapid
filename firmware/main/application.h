@@ -15,6 +15,7 @@
 
 namespace ui {
 class RawDrawUiManager;
+enum class RawDrawPageId;
 }
 
 enum class NetworkEvent;
@@ -49,7 +50,7 @@ public:
     void StopSound();
     bool CanEnterSleepMode() const;
 
-    AudioService& GetAudioService() { return audio_service_; }
+    AudioService& GetAudioService();
     ui::RawDrawUiManager* GetRawDrawUiManager() { return rawdraw_ui_manager_.get(); }
     bool IsInputReady() const {
         return input_ready_.load(std::memory_order_acquire);
@@ -60,12 +61,14 @@ public:
     // something visible changed -- refreshes the page with the fast path.
     void UpdateStatusBarForUi(bool request_refresh = true);
     void OnSntpSynchronized();
+    bool RequestPlannerClock(int64_t epoch_seconds);
 
     // Cross-task request surface. Every one of these may be called from an
     // HTTP handler, a network event task or the button task; each only
     // publishes intent, and the app-task supervisor loop applies it. Nothing
     // outside the app task may drive the radio or the schedule directly.
     void RequestSlideshowIntervalChange(int minutes);
+    void RequestWebServiceClose(uint32_t session, bool disable_wifi, bool sleep);
     void RequestWifiDisabled(const char* reason);
     void RequestManualSleep(bool disable_wifi = false);
 
@@ -106,6 +109,7 @@ private:
     // a press during it promotes the session instead of being dropped.
     std::atomic<bool> scheduled_wake_accepts_input_{false};
     AudioService audio_service_;
+    std::mutex audio_lifecycle_mutex_;
     std::unique_ptr<ui::RawDrawUiManager> rawdraw_ui_manager_;
     BootKind boot_kind_ = BootKind::ColdBoot;
     bool audio_started_ = false;
@@ -121,9 +125,17 @@ private:
     std::atomic<bool> manual_sleep_requested_{false};
     std::atomic<bool> sntp_sync_pending_{false};
     std::atomic<bool> wifi_disable_requested_{false};
+    // Merged on the app task after the HTTP handler has replied.
+    struct {
+        uint32_t session = 0;
+        int64_t deadline_us = 0;
+        bool disable_wifi = false;
+        bool sleep = false;
+    } pending_web_close_;
     // -1 means "no request". Written by cross-task requesters, consumed once
     // by the app task.
     std::atomic<int> requested_slideshow_interval_{-1};
+    bool planner_home_ = true;
     int slideshow_interval_minutes_ = 0;
     int network_sync_interval_minutes_ = 0;
     int64_t network_sync_deadline_us_ = 0;
@@ -153,6 +165,7 @@ private:
     bool low_power_wait_active_ = false;
     int64_t low_power_wait_started_us_ = 0;
     void InitializePowerManagement();
+    void PowerDownUnusedAudio();
     void UpdateLowPowerWait(bool display_busy);
     void EndLowPowerWait(const char* reason);
 
@@ -194,7 +207,9 @@ private:
     void EnterScheduledSleep();
     void EnterManualSleep();
     void NoteButtonActivity();
+    int64_t InteractiveWindowUs() const;
     void EnterWifiConfigMode();
+    bool ActivateDesktopItem(ui::RawDrawPageId page);
     void OnUpClick();
     void OnDownClick();
     void OnUpLongPress();
@@ -206,9 +221,9 @@ private:
     void HandleInputDuringScheduledWake(ButtonAction action);
     void PromoteScheduledWakeToInteractive(const char* reason);
     void StopIdleLocalServices(int64_t idle_us);
+    void ApplyPendingWebServiceClose();
     void StopConfigApIfRunning();
     void OnRestartItemActivated();
-    void ReturnToSlideshowBeforeSleep();
     void UpdateBatteryProtection(int level, bool external_power);
     void ShowLowBatteryNoticeBeforeSleep();
     void DrainScheduledCallbacks();

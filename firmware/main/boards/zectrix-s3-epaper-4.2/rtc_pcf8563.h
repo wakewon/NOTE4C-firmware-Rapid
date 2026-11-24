@@ -17,6 +17,7 @@ public:
     bool Init(gpio_num_t int_gpio);
     bool SetTime(const tm& local_tm);
     bool GetTime(tm& out_local_tm);
+    bool ReadOscillatorSecond(int& second);
 
     bool SetAlarm(const tm& target_local_tm);
     bool DisableAlarm();

@@ -363,25 +363,17 @@ void DrawText(uint8_t* fb, int width, int x, int y, const char* text,
             continue;
         }
 
-        // Get glyph descriptor (LVGL v9 API)
-        // NOTE: lv_font_get_glyph_dsc_fmt_txt does NOT set resolved_font,
-        // so we must set it ourselves before calling.
         lv_font_glyph_dsc_t g = {};
-        g.resolved_font = font;
         if (!lv_font_get_glyph_dsc(font, &g, ch, 0)) {
             // Glyph not found, skip
             cursor_x += font->line_height / 2;
             continue;
         }
 
-        // Get raw bitmap: v9 get_glyph_bitmap takes (g_dsc, draw_buf)
-        // For A1 fonts, pass NULL draw_buf and set req_raw_bitmap=1 to get raw data
-        g.req_raw_bitmap = 1;
-        const uint8_t* bitmap = (const uint8_t*)lv_font_get_glyph_bitmap(&g, NULL);
-        g.req_raw_bitmap = 0;
-
+        const uint8_t* bitmap = rawdraw_get_glyph_bitmap(&g);
         if (!bitmap) {
             cursor_x += g.adv_w;
+            lv_font_glyph_release_draw_data(&g);
             continue;
         }
 
@@ -409,6 +401,7 @@ void DrawText(uint8_t* fb, int width, int x, int y, const char* text,
         }
 
         cursor_x += g.adv_w;
+        lv_font_glyph_release_draw_data(&g);
     }
 }
 

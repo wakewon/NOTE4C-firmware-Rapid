@@ -692,10 +692,6 @@ void CustomLcdDisplay::refresh_task_loop() {
     };
 
     while (true) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
-
-        TickType_t now = xTaskGetTickCount();
-
         bool urgent = false;
         bool force_full = false;
         bool fast_bw = false;
@@ -703,13 +699,16 @@ void CustomLcdDisplay::refresh_task_loop() {
         Rect r = {0, 0, 0, 0};
 
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        const TickType_t now = xTaskGetTickCount();
+        TickType_t next_work_wait = portMAX_DELAY;
 #if CONFIG_ZECTRIX_EPD_FAST_BW
-        if (IsFourColorPanel() && idle_full_refresh_armed_ &&
-            TickDeadlineReached(now, idle_full_refresh_deadline_)) {
-            idle_full_refresh_armed_ = false;
-            idle_full_refresh_pending_ = fast_bw_since_full_;
-            ESP_LOGD(TAG, "[FULL_COLOR] idle deadline: fast_bw_debt=%d request=%d",
-                     fast_bw_since_full_, idle_full_refresh_pending_);
+        if (IsFourColorPanel() && idle_full_refresh_armed_) {
+            if (TickDeadlineReached(now, idle_full_refresh_deadline_)) {
+                idle_full_refresh_armed_ = false;
+                idle_full_refresh_pending_ = fast_bw_since_full_;
+            } else {
+                next_work_wait = idle_full_refresh_deadline_ - now;
+            }
         }
 #endif
         if (urgent_refresh) {
@@ -762,6 +761,10 @@ void CustomLcdDisplay::refresh_task_loop() {
         // request arriving during that debounce waited out the 3 s and then
         // ran as a second full refresh.
         if (!has_work) {
+            // All dirty producers notify after publishing work. A notification
+            // between unlocking and blocking remains pending. The only event
+            // with no producer is the fast-waveform colour recovery deadline.
+            ulTaskNotifyTake(pdTRUE, next_work_wait);
             continue;
         }
 
@@ -799,7 +802,7 @@ void CustomLcdDisplay::refresh_task_loop() {
                 xSemaphoreGive(dirty_mutex);
                 // Avoid spinning when notifications arrive too frequently.
                 TickType_t wait_ticks = min_ticks - elapsed;
-                vTaskDelay(wait_ticks > 0 ? wait_ticks : 1);
+                ulTaskNotifyTake(pdTRUE, wait_ticks);
                 continue;
             }
         }
@@ -807,22 +810,15 @@ void CustomLcdDisplay::refresh_task_loop() {
         // debounce merge
         TickType_t debounce_ticks = (urgent || force_full || idle_full)
             ? kUrgentDebounceTicks : kDebounceTicks;
-        TickType_t t0 = xTaskGetTickCount();
-        while (debounce_ticks > 0 && (xTaskGetTickCount() - t0) < debounce_ticks) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
-            xSemaphoreTake(dirty_mutex, portMAX_DELAY);
-            if (pending && rect_area(dirty) > 0) {
-                r = rect_union(r, dirty);
-                dirty = {0, 0, 0, 0};
-                pending = false;
-                ESP_LOGI(TAG, "[REFRESH] Debounce merged dirty: x=%d, y=%d, w=%d, h=%d, area=%d",
-                         r.x, r.y, r.w, r.h, rect_area(r));
-            }
-            xSemaphoreGive(dirty_mutex);
-        }
-
-        // Take full-frame snapshot into tx_buf under mutex (avoid tearing)
+        // One blocking delay coalesces the entire burst. A 5 ms wait at the
+        // board's 100 Hz tick rate is zero ticks and busy-spins for up to 3 s.
+        vTaskDelay(debounce_ticks);
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        if (pending && rect_area(dirty) > 0) {
+            r = rect_union(r, dirty);
+            dirty = {0, 0, 0, 0};
+            pending = false;
+        }
 #if CONFIG_ZECTRIX_EPD_FAST_BW
         // A user operation that lands just as the idle timer expires cancels
         // the not-yet-snapshotted recovery refresh and restarts FAST_BW. Once
@@ -1108,7 +1104,8 @@ void CustomLcdDisplay::spi_gpio_init() {
     gpio_conf.pin_bit_mask = (0x1ULL << busy);
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
-    set_rst_1();
+    // The supply remains off until a waveform is requested.
+    set_rst_0();
     KeepPinDrivenInLightSleep(rst);
     KeepPinDrivenInLightSleep(cs);
     KeepPinDrivenInLightSleep(dc);
@@ -1385,6 +1382,7 @@ void CustomLcdDisplay::EPD_PowerOn() {
 }
 
 void CustomLcdDisplay::EPD_PowerOff(){
+    set_rst_0();
     gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
     gpio_set_level((gpio_num_t)lcd_spi_data.power, 0);
     gpio_hold_en((gpio_num_t)lcd_spi_data.power);
@@ -2263,60 +2261,7 @@ void CustomLcdDisplay::InvertRegion(int x, int y, int w, int h) {
 // 文本渲染：用 LVGL 字体 API 逐字符写入 1bpp 帧缓冲
 // =======================================================
 void CustomLcdDisplay::render_text_to_buffer(const char* text, int start_x, int start_y, const lv_font_t* font) {
-    int cursor_x = start_x;
-    int cursor_y = start_y;
-    const char* p = text;
-
-    while (*p) {
-        uint32_t ch = utf8_next(&p);
-        if (ch == 0) break;
-
-        // 换行
-        if (ch == '\n') {
-            cursor_x = start_x;
-            cursor_y += font->line_height;
-            continue;
-        }
-
-        // 获取字形描述
-        lv_font_glyph_dsc_t g = {};
-        if (!lv_font_get_glyph_dsc(font, &g, ch, 0)) {
-            cursor_x += font->line_height / 2;  // 未知字符跳过半宽
-            continue;
-        }
-
-        // 获取字形位图（绕过 static_bitmap 检查，直接取 raw bitmap）
-        g.req_raw_bitmap = 1;
-        const uint8_t* bitmap = (const uint8_t*)font->get_glyph_bitmap(&g, nullptr);
-        g.req_raw_bitmap = 0;
-        if (!bitmap) {
-            cursor_x += g.adv_w;
-            continue;
-        }
-
-        // 字形在帧缓冲中的位置
-        int gx = cursor_x + g.ofs_x;
-        int gy = cursor_y + font->line_height - font->base_line - g.ofs_y - g.box_h;
-
-        // 1bpp 字体位图：连续位流 / 或按 stride 对齐
-        int row_bits = (g.stride > 0) ? (int)(g.stride * 8) : (int)g.box_w;
-
-        for (int row = 0; row < g.box_h; row++) {
-            for (int col = 0; col < g.box_w; col++) {
-                int bit_idx = row * row_bits + col;
-                bool pixel = (bitmap[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
-                if (pixel) {
-                    int px = gx + col;
-                    int py = gy + row;
-                    if (px >= 0 && px < Width && py >= 0 && py < Height) {
-                        rawdraw::set_pixel(buffer, Width, px, py, rawdraw::BLACK);
-                    }
-                }
-            }
-        }
-
-        cursor_x += g.adv_w;
-    }
+    rawdraw::DrawText(buffer, Width, start_x, start_y, text, font, rawdraw::BLACK, Height);
 }
 
 void CustomLcdDisplay::DrawTexts(const std::vector<TextItem>& texts, bool clear) {
@@ -2375,7 +2320,7 @@ void CustomLcdDisplay::DrawTexts(const std::vector<TextItem>& texts, bool clear)
 // ============================================================
 // P0: Rawdraw-backed drawing helpers
 // These draw directly on the 1bpp framebuffer using rawdraw APIs,
-// with proper mutex and dirty-rect tracking, WITHOUT triggering refresh.
+// with proper mutex and coalesced, non-urgent dirty-rect refresh.
 // ============================================================
 
 void CustomLcdDisplay::RawDrawRoundRect(int x, int y, int w, int h, int radius,
@@ -2395,6 +2340,7 @@ void CustomLcdDisplay::RawDrawRoundRect(int x, int y, int w, int h, int radius,
         pending = true;
         refresh_in_progress = true;
         UpdateDisplayBusyLocked();
+        if (refresh_task) xTaskNotifyGive(refresh_task);
     }
     xSemaphoreGive(dirty_mutex);
 }
@@ -2416,6 +2362,7 @@ void CustomLcdDisplay::RawDrawHLine(int y, int thickness) {
         pending = true;
         refresh_in_progress = true;
         UpdateDisplayBusyLocked();
+        if (refresh_task) xTaskNotifyGive(refresh_task);
     }
     xSemaphoreGive(dirty_mutex);
 }
@@ -2431,6 +2378,7 @@ void CustomLcdDisplay::RawInvertRegion(int x, int y, int w, int h) {
         pending = true;
         refresh_in_progress = true;
         UpdateDisplayBusyLocked();
+        if (refresh_task) xTaskNotifyGive(refresh_task);
     }
     xSemaphoreGive(dirty_mutex);
 }

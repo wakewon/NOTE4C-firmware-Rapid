@@ -2,6 +2,7 @@
 
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
+#include "boards/zectrix-s3-epaper-4.2/charge_status.h"
 #include "board.h"
 #include "common/photo_storage.h"
 #include "common/display_stall_guard.h"
@@ -45,6 +46,7 @@ constexpr int kSettingsHttpServerIndex = 7;
 constexpr int kSettingsLanIpIndex = 8;
 constexpr int kSettingsRestartIndex = 1;
 constexpr uint32_t kRetainedMagic = 0x4E344354;  // "N4CT" (layout v5, RTC_NOINIT)
+constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
 constexpr int64_t kInteractiveAwakeUs = 120LL * 1000 * 1000;
 constexpr int64_t kNetworkSyncTimeoutUs = 35LL * 1000 * 1000;
 // On battery, a local service (AP transfer, LAN server, Wi-Fi config hotspot)
@@ -65,6 +67,22 @@ constexpr int64_t kRestartDisplayWaitUs = 30LL * 1000 * 1000;
 constexpr int kCriticalBatteryPercent = 3;
 constexpr int kBatteryResumePercent = 10;
 constexpr uint8_t kCriticalBatteryStrikes = 2;
+
+constexpr uint8_t BatteryStrikesAfterSample(uint8_t previous, int level, bool external_power) {
+    if (external_power || level >= kBatteryResumePercent) return 0;
+    if (level < 0) return previous;
+    if (level <= kCriticalBatteryPercent) {
+        return previous < kCriticalBatteryStrikes ? previous + 1 : previous;
+    }
+    return previous >= kCriticalBatteryStrikes ? previous : 0;
+}
+
+static_assert(BatteryStrikesAfterSample(1, 4, false) == 0);
+static_assert(BatteryStrikesAfterSample(1, -1, false) == 1);
+static_assert(BatteryStrikesAfterSample(1, 3, false) == 2);
+static_assert(BatteryStrikesAfterSample(2, 9, false) == 2);
+static_assert(BatteryStrikesAfterSample(2, 10, false) == 0);
+static_assert(BatteryStrikesAfterSample(2, -1, true) == 0);
 
 constexpr int SchedulePeriodSeconds(int interval_minutes) {
     return interval_minutes > 0 ? interval_minutes * 60 : 0;
@@ -182,7 +200,8 @@ struct RetainedSchedule {
     // and whether the "please charge" notice is the frame on glass.
     uint8_t low_battery_strikes;
     uint8_t low_battery_notice_shown;
-    uint8_t reserved[2];
+    uint8_t charger_release_armed;
+    uint8_t reserved;
     uint32_t checksum;
 };
 static_assert(std::is_trivially_default_constructible_v<RetainedSchedule>,
@@ -237,6 +256,12 @@ static_assert(std::is_trivially_default_constructible_v<PowerLifecycleDiagnostic
 
 RTC_NOINIT_ATTR RetainedSchedule s_retained_schedule;
 RTC_NOINIT_ATTR PowerLifecycleDiagnostics s_power_diagnostics;
+// The ESP's RTC_HRT wall clock survives warm resets and deep sleep. While
+// an authoritative update still needs writing, the external RTC is stale.
+constexpr uint32_t kRtcWritePending = 0x52544350;
+constexpr uint32_t kRtcWriteInProgress = 0x52544357;
+RTC_NOINIT_ATTR uint32_t s_rtc_write_state;
+portMUX_TYPE s_rtc_write_lock = portMUX_INITIALIZER_UNLOCKED;
 bool s_sntp_started = false;
 
 // Auto light sleep this boot. Written only by the exit callback, which runs
@@ -378,8 +403,9 @@ constexpr uint32_t kQuietRecoveryThreshold = 3;
 
 extern "C" RtcPcf8563* ZectrixGetRtc();
 extern "C" void ZectrixPrepareForDeepSleep();
-extern "C" void ZectrixPrepareForScheduledWake();
+extern "C" void ZectrixPowerOffIdleAudioRail();
 extern "C" bool ZectrixIsExternalPowerPresent();
+extern "C" ChargeStatus::Snapshot ZectrixGetChargeSnapshot();
 extern "C" bool ZectrixEnterLowPowerWait();
 extern "C" void ZectrixLeaveLowPowerWait();
 
@@ -406,17 +432,49 @@ int SecondsUntilNextLocalMidnight() {
     return static_cast<int>(next_midnight - now);
 }
 
+constexpr auto kDateDependencies =
+    rawdraw::PersistentDependencyMask(rawdraw::PersistentDisplayDependency::Date) |
+    rawdraw::PersistentDependencyMask(rawdraw::PersistentDisplayDependency::PageDate);
+
 bool HasDateWakeDependency(const ui::PersistentDisplayContract& contract) {
-    const auto date_dependencies =
-        rawdraw::PersistentDependencyMask(rawdraw::PersistentDisplayDependency::Date) |
-        rawdraw::PersistentDependencyMask(rawdraw::PersistentDisplayDependency::PageDate);
     return contract.restorable &&
-           (contract.wake_dependencies & date_dependencies) != 0;
+           (contract.wake_dependencies & kDateDependencies) != 0;
+}
+
+bool ValidClockTime(time_t epoch, struct tm& local) {
+    return localtime_r(&epoch, &local) && local.tm_year >= 120 && local.tm_year <= 199;
+}
+
+void WriteSystemTimeToRtc(const char* source) {
+    portENTER_CRITICAL(&s_rtc_write_lock);
+    s_rtc_write_state = kRtcWriteInProgress;
+    portEXIT_CRITICAL(&s_rtc_write_lock);
+    struct tm local = {};
+    auto* rtc = ZectrixGetRtc();
+    if (!rtc || !ValidClockTime(time(nullptr), local) || !rtc->SetTime(local)) {
+        ESP_LOGW(kTag, "%s: RTC write pending; keeping system time", source);
+        return;
+    }
+    // A new sync can arrive on the lwIP task during the I2C transaction.
+    // Leave its pending state intact so the newest time is written too.
+    portENTER_CRITICAL(&s_rtc_write_lock);
+    if (s_rtc_write_state == kRtcWriteInProgress) s_rtc_write_state = 0;
+    portEXIT_CRITICAL(&s_rtc_write_lock);
+    ESP_LOGI(kTag, "%s: PCF8563 updated", source);
 }
 
 void InitializeLocalClockFromRtc() {
     setenv("TZ", "CST-8", 1);
     tzset();
+    // Networking and the SNTP callback have not been started during boot.
+    if (s_rtc_write_state == kRtcWritePending || s_rtc_write_state == kRtcWriteInProgress) {
+        struct tm local = {};
+        if (ValidClockTime(time(nullptr), local)) {
+            WriteSystemTimeToRtc("Retained system clock");
+            return;
+        }
+        s_rtc_write_state = 0;
+    }
     auto* rtc = ZectrixGetRtc();
     if (!rtc) return;
     struct tm rtc_tm = {};
@@ -530,8 +588,8 @@ void StartSntpClockSyncOnce() {
     esp_sntp_setservername(1, "cn.pool.ntp.org");
     esp_sntp_setservername(2, "pool.ntp.org");
     esp_sntp_set_time_sync_notification_cb([](struct timeval*) {
-        // This callback runs in lwIP's TCP/IP task.  Publish only an atomic
-        // event here: stopping Wi-Fi, destroying esp-netif, touching UI state,
+        // This callback runs in lwIP's TCP/IP task. Only publish pending
+        // state here: stopping Wi-Fi, destroying esp-netif, touching UI state,
         // or performing an I2C RTC transaction from this context can deadlock
         // the network stack that is currently delivering the callback.
         Application::GetInstance().OnSntpSynchronized();
@@ -565,6 +623,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     input_ready_.store(false, std::memory_order_release);
     scheduled_wake_accepts_input_.store(false, std::memory_order_release);
     InitializePowerManagement();
+    planner_home_ = Settings("display", false).GetBool("planner_home", true);
     Settings gallery_nvs(kGalleryNamespace, false);
     slideshow_interval_minutes_ = gallery_nvs.GetInt(kSlideshowIntervalKey, 5);
     if (!IsValidSlideshowInterval(slideshow_interval_minutes_)) {
@@ -577,10 +636,6 @@ void Application::Initialize(bool display_stall_recovery_boot,
     if (!IsValidNetworkSyncInterval(network_sync_interval_minutes_)) {
         network_sync_interval_minutes_ = 0;
     }
-    auto& board = Board::GetInstance();
-    RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
-    InitializeLocalClockFromRtc();
-
     const esp_reset_reason_t reset_reason = esp_reset_reason();
     const uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
     const bool deep_sleep_wake = reset_reason == ESP_RST_DEEPSLEEP;
@@ -592,6 +647,28 @@ void Application::Initialize(bool display_stall_recovery_boot,
     }
     const uint64_t button_wakeup_mask =
         ext1_wakeup_mask & ((1ULL << BOOT_BUTTON_GPIO) | (1ULL << TODO_DOWN_BUTTON_GPIO));
+    const bool down_wake = (button_wakeup_mask & (1ULL << TODO_DOWN_BUTTON_GPIO)) != 0;
+    const gpio_num_t wake_gpio = down_wake ? TODO_DOWN_BUTTON_GPIO : BOOT_BUTTON_GPIO;
+    bool held_wake = false;
+    if (deep_sleep_wake && button_wakeup_mask) {
+        // Sample before board/display initialization, which can outlast the
+        // hold itself. A released wake key is still the normal short press.
+        gpio_config_t key_input{};
+        key_input.pin_bit_mask = 1ULL << wake_gpio;
+        key_input.mode = GPIO_MODE_INPUT;
+        key_input.pull_up_en = GPIO_PULLUP_ENABLE;
+        if (gpio_config(&key_input) == ESP_OK) {
+            while (gpio_get_level(wake_gpio) == 0 &&
+                   esp_timer_get_time() < DESKTOP_BUTTON_LONG_PRESS_MS * 1000LL) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            held_wake = gpio_get_level(wake_gpio) == 0;
+        }
+    }
+    auto& board = Board::GetInstance();
+    RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
+    InitializeLocalClockFromRtc();
+
     const bool charger_wakeup =
         (wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0 ||
         (ext1_wakeup_mask & (1ULL << CHARGE_DETECT_GPIO)) != 0;
@@ -603,12 +680,16 @@ void Application::Initialize(bool display_stall_recovery_boot,
         boot_kind_ = BootKind::UserRestart;
     } else if (unexpected_reset) {
         boot_kind_ = BootKind::Recovery;
+    } else if (deep_sleep_wake && button_wakeup_mask != 0) {
+        boot_kind_ = BootKind::ButtonWake;
+    } else if (deep_sleep_wake && charger_wakeup) {
+        // Detaching from USB after a manual sleep (or charging becoming
+        // full) only needs a new wake configuration. Stay on the quiet path
+        // unless the timer or the display also has real work due.
+        boot_kind_ = retained_valid && s_retained_schedule.charger_release_armed
+                         ? BootKind::ScheduledWake : BootKind::ChargerWake;
     } else if (timer_wakeup && retained_valid) {
         boot_kind_ = BootKind::ScheduledWake;
-    } else if (deep_sleep_wake && !timer_wakeup && button_wakeup_mask != 0) {
-        boot_kind_ = BootKind::ButtonWake;
-    } else if (deep_sleep_wake && !timer_wakeup && charger_wakeup) {
-        boot_kind_ = BootKind::ChargerWake;
     } else {
         boot_kind_ = BootKind::ColdBoot;
     }
@@ -685,9 +766,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
     const ui::PersistentDisplayMetadata retained_metadata = RetainedDisplayMetadata();
     const int retained_photo_index = s_retained_schedule.selected_photo_index;
     const bool retained_fullscreen = s_retained_schedule.gallery_fullscreen != 0;
-    const bool retained_gallery_restorable =
+    const auto home_kind = planner_home_ ? ui::PersistentRestoreKind::Planner : ui::PersistentRestoreKind::Gallery;
+    const bool retained_home_restorable =
         retained_valid && retained_metadata.contract.restorable &&
-        retained_metadata.contract.restore_kind == ui::PersistentRestoreKind::Gallery;
+        retained_metadata.contract.restore_kind == home_kind;
     const bool quiet_recovery =
         boot_kind_ == BootKind::Recovery &&
         s_power_diagnostics.consecutive_unexpected_resets >= kQuietRecoveryThreshold;
@@ -703,7 +785,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
         retained_valid && s_retained_schedule.low_battery_notice_shown != 0;
     const bool restore_retained_frame =
         (boot_kind_ == BootKind::Recovery || boot_kind_ == BootKind::ChargerWake) &&
-        (retained_gallery_restorable || notice_on_glass);
+        (retained_home_restorable || notice_on_glass);
     const bool adopt_retained_display =
         retained_valid && (scheduler_timer_wake_ || interactive_button_wake ||
                            restore_retained_frame || quiet_recovery);
@@ -748,20 +830,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
 
     SetDeviceState(kDeviceStateStarting);
 
-    if (!scheduler_timer_wake_) {
-        AudioCodec* codec = board.GetAudioCodec();
-        if (codec == nullptr) {
-            ESP_LOGE(kTag, "Audio codec is null");
-            SetDeviceState(kDeviceStateFatalError);
-            return;
-        }
-        audio_service_.Initialize(codec);
-        audio_service_.Start();
-        audio_started_ = true;
-    } else {
-        ZectrixPrepareForScheduledWake();
-        ESP_LOGI(kTag, "Timer wake: audio codec and audio tasks skipped");
-    }
+    // RTC initialization has finished. Calendar and gallery interactions do
+    // not use the shared I2C/audio rail, the amplifier or the I2S channels.
+    PowerDownUnusedAudio();
 
     Display* display = board.GetDisplay();
     if (display == nullptr) {
@@ -778,7 +849,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
     RuntimeGuardRegisterDisplay(lcd);
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
-    rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>();
+    rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>(planner_home_);
+    rawdraw_ui_manager_->SetDesktopActionCallback([this](ui::RawDrawPageId page) {
+        return ActivateDesktopItem(page);
+    });
     // Seed the very first framebuffer with a real battery sample. Previously
     // this happened accidentally through the automatic Wi-Fi status callback;
     // with radio-idle startup that callback does not run, leaving level=-1 and
@@ -848,7 +922,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
         // Leave the glass and the radio alone, keep the retained photo
         // position, and go straight back to the deep-sleep schedule.
         if (restore_retained_frame) {
-            rawdraw_ui_manager_->RestoreRetainedGalleryState(
+            rawdraw_ui_manager_->RestoreHomeState(
                 retained_photo_index, retained_fullscreen, false);
         }
         MarkBootRecord(kBootFlagQuietRecovery);
@@ -860,8 +934,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
         // the panel mid-waveform. A charger wake only repaints a page that
         // shows the battery state; a fullscreen photo is already on glass.
         const bool refresh =
-            boot_kind_ == BootKind::Recovery || !retained_fullscreen || notice_on_glass;
-        const bool restored = rawdraw_ui_manager_->RestoreRetainedGalleryState(
+            boot_kind_ == BootKind::Recovery || notice_on_glass ||
+            (!planner_home_ && !retained_fullscreen) ||
+            (planner_home_ && retained_metadata.snapshot.date_key != CurrentLocalDateKey());
+        const bool restored = rawdraw_ui_manager_->RestoreHomeState(
             retained_photo_index, retained_fullscreen, refresh);
         if (!restored) {
             rawdraw_ui_manager_->PresentBootBaseline();
@@ -870,7 +946,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
             MarkBootRecord(kBootFlagFrameRefreshed);
         }
         ESP_LOGW(kTag,
-                 "%s restored retained gallery frame=%d photo=%d fullscreen=%d refresh=%d",
+                 "%s restored retained desktop frame=%d photo=%d fullscreen=%d refresh=%d",
                  BootKindName(static_cast<uint8_t>(boot_kind_)), restored ? 1 : 0,
                  retained_photo_index, retained_fullscreen ? 1 : 0, refresh ? 1 : 0);
     } else if (scheduler_timer_wake_ && slideshow_due_) {
@@ -881,25 +957,21 @@ void Application::Initialize(bool display_stall_recovery_boot,
         }
         ESP_LOGI(kTag, "Scheduled slideshow frame requested=%d",
                  slideshow_refresh_requested_ ? 1 : 0);
-    } else if (scheduler_timer_wake_ && display_invalidation_due_) {
-        display_invalidation_refresh_requested_ =
-            rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
-                retained_photo_index, retained_fullscreen);
-        if (display_invalidation_refresh_requested_) {
-            MarkBootRecord(kBootFlagFrameRefreshed);
-        }
-        ESP_LOGI(kTag,
-                 "Scheduled display invalidation caused refresh=%d",
-                 display_invalidation_refresh_requested_ ? 1 : 0);
     } else if (interactive_button_wake) {
-        const bool down_wake =
-            (button_wakeup_mask & (1ULL << TODO_DOWN_BUTTON_GPIO)) != 0;
         const rawdraw::ButtonEvent wake_event{
-            down_wake ? rawdraw::ButtonEvent::kDownClick
-                      : rawdraw::ButtonEvent::kBootClick};
-        slideshow_refresh_requested_ =
-            rawdraw_ui_manager_->PrepareGalleryInteractiveWakeFrame(
+            down_wake ? rawdraw::ButtonEvent::kDownClick : rawdraw::ButtonEvent::kBootClick};
+        if (held_wake) {
+            // Restore the photo index/view under the menu without displaying a
+            // second frame. BOOT management waits for network callbacks below.
+            if (!planner_home_) rawdraw_ui_manager_->RestoreHomeState(retained_photo_index, retained_fullscreen, false);
+            if (down_wake) rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress});
+        } else if (planner_home_) {
+            const bool changed = rawdraw_ui_manager_->HandleInput(wake_event);
+            if (!changed) rawdraw_ui_manager_->PresentBootBaseline();
+        } else {
+            slideshow_refresh_requested_ = rawdraw_ui_manager_->PrepareGalleryInteractiveWakeFrame(
                 retained_photo_index, retained_fullscreen, wake_event);
+        }
         MarkBootRecord(kBootFlagFrameRefreshed);
         ESP_LOGI(kTag,
                  "Interactive button wake replayed: gpio=%d requested=%d",
@@ -1012,6 +1084,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              UpdateStatusBarForUi();
                          }});
         items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
+        items.push_back({"网络配网", "长按上下键", nullptr, rawdraw::SettingsItemType::Action, false,
+                         [this]() { EnterWifiConfigMode(); }});
+        items.push_back({"桌面菜单", "长按下键", nullptr, rawdraw::SettingsItemType::Action, false,
+                         [this]() { rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress}); }});
         items.push_back({"关于", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"固件", PROJECT_VER, nullptr, rawdraw::SettingsItemType::Normal, false});
         sr->SetItems(items);
@@ -1026,7 +1102,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
         sr->SetDeviceInfo(mac_str, "ESP32-S3");
     }
 
-    ESP_LOGI(kTag, "Rawdraw gallery UI initialized");
+    ESP_LOGI(kTag, "Desktop ready: %s", planner_home_ ? "planner" : "gallery");
     if (interactive_button_wake) {
         ESP_LOGI(kTag, "Interactive wake from deep sleep");
         board.FlashActivityLed();
@@ -1039,7 +1115,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
         Schedule([this, event, data]() { HandleNetworkEvent(event, data); });
     });
 
-    if (network_sync_pending_) {
+    if (interactive_button_wake && held_wake && !down_wake) {
+        ActivateDesktopItem(ui::RawDrawPageId::APTransfer);
+    } else if (network_sync_pending_) {
         StartScheduledNetworkSync();
         MarkBootRecord(kBootFlagNetworkSession);
     } else if (!scheduler_timer_wake_ && boot_kind_ != BootKind::Recovery &&
@@ -1054,13 +1132,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
     if (!scheduler_timer_wake_) {
         const int64_t now_us = esp_timer_get_time();
         interactive_sleep_deadline_us_ =
-            quiet_recovery ? now_us : now_us + kInteractiveAwakeUs;
+            quiet_recovery ? now_us : now_us + InteractiveWindowUs();
         last_input_us_ = now_us;
         if (interactive_button_wake) {
-            const gpio_num_t wake_gpio =
-                (button_wakeup_mask & (1ULL << TODO_DOWN_BUTTON_GPIO)) != 0
-                    ? static_cast<gpio_num_t>(TODO_DOWN_BUTTON_GPIO)
-                    : static_cast<gpio_num_t>(BOOT_BUTTON_GPIO);
             // The wake action above is deterministic. Keep normal callbacks
             // gated until release so the same physical press is not delivered
             // a second time by the button component during startup.
@@ -1099,8 +1173,7 @@ void Application::PostButtonAction(ButtonAction action) {
     // one-second long-press time -- reaches the button component while
     // Initialize() is still waiting for that release. Checked later on the
     // app task, the queued event already saw input_ready_ == true and acted a
-    // second time: a DOWN wake held for a second advanced the photo and then
-    // opened Settings. Only BOOT used to be gated here.
+    // second time. The startup press is classified and delivered exactly once.
     if (input_ready_.load(std::memory_order_acquire)) {
         Schedule([this, action]() { DispatchButtonAction(action); });
         return;
@@ -1154,19 +1227,19 @@ void Application::PromoteScheduledWakeToInteractive(const char* reason) {
         // and repaint it when the glass shows something else (a page that
         // cannot be restored, or the low-battery notice).
         const auto retained = RetainedDisplayMetadata();
-        const bool glass_shows_gallery =
+        const bool glass_shows_home =
             retained.contract.restorable &&
-            retained.contract.restore_kind == ui::PersistentRestoreKind::Gallery &&
+            retained.contract.restore_kind == (planner_home_ ? ui::PersistentRestoreKind::Planner : ui::PersistentRestoreKind::Gallery) &&
             s_retained_schedule.low_battery_notice_shown == 0;
-        const bool restored = rawdraw_ui_manager_->RestoreRetainedGalleryState(
+        const bool restored = rawdraw_ui_manager_->RestoreHomeState(
             s_retained_schedule.selected_photo_index,
-            s_retained_schedule.gallery_fullscreen != 0, !glass_shows_gallery);
+            s_retained_schedule.gallery_fullscreen != 0, !glass_shows_home);
         if (!restored) {
             rawdraw_ui_manager_->PresentBootBaseline();
         }
     }
     const int64_t now_us = esp_timer_get_time();
-    interactive_sleep_deadline_us_ = now_us + kInteractiveAwakeUs;
+    interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
     last_input_us_ = now_us;
     external_power_probe_deadline_us_ = now_us;
     display_freshness_probe_deadline_us_ = now_us + 30LL * 1000 * 1000;
@@ -1198,10 +1271,12 @@ void Application::OnUpLongPress() {
     InputScope scope(*this);
     ESP_LOGI(kTag, "UP long press");
     NoteButtonActivity();
-    if (rawdraw_ui_manager_ &&
-        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
-        ESP_LOGI(kTag, "UP long press - leaving settings");
-        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+    if (!rawdraw_ui_manager_) return;
+    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
+        !rawdraw_ui_manager_->IsQuickSwitchOpen()) {
+        rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
+    } else {
+        rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kUpLongPress});
     }
 }
 
@@ -1211,8 +1286,7 @@ void Application::OnDownLongPress() {
     ESP_LOGI(kTag, "DOWN long press");
     NoteButtonActivity();
     if (rawdraw_ui_manager_) {
-        ESP_LOGI(kTag, "DOWN long press - entering settings");
-        rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Settings);
+        rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress});
     }
 }
 
@@ -1239,11 +1313,14 @@ void Application::OnBootLongPress() {
     InputScope scope(*this);
     ESP_LOGI(kTag, "BOOT long press");
     NoteButtonActivity();
+    if (!rawdraw_ui_manager_) return;
+    if (rawdraw_ui_manager_->IsQuickSwitchOpen()) {
+        rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kBootLongPress});
+        return;
+    }
     if (network_initialized_ && WifiManager::GetInstance().IsConfigMode()) {
         ESP_LOGI(kTag, "BOOT long press - exiting WiFi config AP");
-        if (rawdraw_ui_manager_) {
-            rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
-        }
+        rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
         // StopStation() alone used to be the "Wi-Fi off" branch here, but
         // StartConfigAp() had already marked the station inactive, so it
         // returned at once and left the hotspot, its web/DNS servers and a
@@ -1255,22 +1332,41 @@ void Application::OnBootLongPress() {
         }
         return;
     }
-    if (rawdraw_ui_manager_) {
-        if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Gallery &&
-            !rawdraw_ui_manager_->IsApTransferRunning()) {
-            // BOOT long press on the gallery opens AP transfer, which drives
-            // the Wi-Fi driver directly. With the Wi-Fi switch off since boot
-            // that driver, esp-netif and the default event loop did not exist,
-            // and esp_netif_create_default_wifi_ap() aborted the device.
-            // Initialization alone leaves the radio off.
-            EnsureNetworkInitialized();
-            // An interactive station attempt still waiting to connect must not
-            // time out underneath the hotspot: its StopStation() would stop
-            // the driver the AP is running on.
-            wifi_connect_deadline_us_ = 0;
+    rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kBootLongPress});
+}
+
+bool Application::ActivateDesktopItem(ui::RawDrawPageId page) {
+    using Page = ui::RawDrawPageId;
+    auto& manager = *rawdraw_ui_manager_;
+    if (page == Page::Calendar || page == Page::Gallery) {
+        const bool planner = page == Page::Calendar;
+        if (planner != planner_home_) {
+            // The Settings destructor commits. Read it back before advertising
+            // a new standby desktop or changing the retained wake schedule.
+            Settings("display", true).SetBool("planner_home", planner);
+            if (Settings("display", false).GetBool("planner_home", !planner) != planner) return false;
+            planner_home_ = planner;
+            manager.SetPlannerHome(planner);
+            ResetSlideshowDeadline();
         }
-        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kBootLongPress});
     }
+    const bool was_config = network_initialized_ && WifiManager::GetInstance().IsConfigMode();
+    if (was_config) StopConfigApIfRunning();
+    if (page == Page::APTransfer) {
+        // Both shortcuts reach this path, including on a cold boot with Wi-Fi
+        // disabled. The config portal must release its AP netif and port first.
+        EnsureNetworkInitialized();
+        wifi_connect_deadline_us_ = 0;
+        manager.StartApTransferMode();
+    } else {
+        if (manager.GetCurrentPage() == Page::APTransfer || manager.IsApTransferModeRunning()) {
+            manager.StopApTransferMode(false);
+        }
+        manager.SwitchPage(page);
+        if (was_config && wifi_enabled_.load(std::memory_order_acquire)) StartInteractiveWifiAttempt();
+    }
+    interactive_sleep_deadline_us_ = esp_timer_get_time() + InteractiveWindowUs();
+    return true;
 }
 
 void Application::OnRestartItemActivated() {
@@ -1294,9 +1390,15 @@ void Application::OnRestartItemActivated() {
     ESP_LOGI(kTag, "Restart confirmed; waiting for the panel to settle");
 }
 
+int64_t Application::InteractiveWindowUs() const {
+    return planner_home_ && rawdraw_ui_manager_ &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Calendar
+        ? kPlannerAwakeUs : kInteractiveAwakeUs;
+}
+
 void Application::NoteButtonActivity() {
     const int64_t now_us = esp_timer_get_time();
-    interactive_sleep_deadline_us_ = now_us + kInteractiveAwakeUs;
+    interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
     last_input_us_ = now_us;
     manual_sleep_requested_.store(false, std::memory_order_release);
     // Fold a fresh battery/network sample into the button handler's one
@@ -1319,7 +1421,7 @@ void Application::EnterWifiConfigMode() {
         // while AP transfer still owns it made esp_netif_new() refuse the
         // duplicate key, and the assert behind it aborted the device.
         ESP_LOGI(kTag, "Stopping AP transfer before entering Wi-Fi config");
-        rawdraw_ui_manager_->StopApTransferMode();
+        rawdraw_ui_manager_->StopApTransferMode(false);
     }
     wifi_connected_.store(false, std::memory_order_release);
     wifi_connect_deadline_us_ = 0;
@@ -1347,7 +1449,7 @@ void Application::StopConfigApIfRunning() {
 // ---------------------------------------------------------------------------
 
 void Application::ResetSlideshowDeadline() {
-    const int period = SchedulePeriodSeconds(slideshow_interval_minutes_);
+    const int period = planner_home_ ? 0 : SchedulePeriodSeconds(slideshow_interval_minutes_);
     s_retained_schedule.slideshow_config_minutes = slideshow_interval_minutes_;
     s_retained_schedule.slideshow_due_rtc_us =
         period > 0 ? static_cast<uint64_t>(NowRtcUs()) +
@@ -1363,7 +1465,7 @@ void Application::ResetSlideshowDeadline() {
 // deadline further out than one whole period is the observable symptom, and
 // silently parking the slideshow for hours is the cost of ignoring it.
 void Application::NormalizeScheduleDeadlines() {
-    const int slideshow_period = SchedulePeriodSeconds(slideshow_interval_minutes_);
+    const int slideshow_period = planner_home_ ? 0 : SchedulePeriodSeconds(slideshow_interval_minutes_);
     if (slideshow_period <= 0) {
         s_retained_schedule.slideshow_due_rtc_us = 0;
     } else {
@@ -1402,7 +1504,7 @@ void Application::ResetNetworkSyncDeadline() {
 }
 
 int Application::SecondsUntilSlideshow() const {
-    if (slideshow_interval_minutes_ <= 0) return -1;
+    if (planner_home_ || slideshow_interval_minutes_ <= 0) return -1;
     return SecondsUntilRtcDeadline(s_retained_schedule.slideshow_due_rtc_us);
 }
 
@@ -1461,6 +1563,39 @@ void Application::RequestSlideshowIntervalChange(int minutes) {
 void Application::RequestWifiDisabled(const char* reason) {
     ESP_LOGI(kTag, "Wi-Fi disable requested: %s", reason ? reason : "unspecified");
     wifi_disable_requested_.store(true, std::memory_order_release);
+}
+
+void Application::RequestWebServiceClose(uint32_t session, bool disable_wifi, bool sleep) {
+    // Allow the response to leave the Wi-Fi interface before taking it down.
+    const int64_t deadline = esp_timer_get_time() + 300000;
+    Schedule([this, session, disable_wifi, sleep, deadline]() {
+        if (pending_web_close_.session != session) pending_web_close_ = {};
+        pending_web_close_.session = session;
+        pending_web_close_.deadline_us = deadline;
+        pending_web_close_.disable_wifi |= disable_wifi;
+        pending_web_close_.sleep |= sleep;
+    });
+}
+
+void Application::ApplyPendingWebServiceClose() {
+    if (pending_web_close_.deadline_us == 0) return;
+    const bool preparing_sleep = sleep_phase_ != SleepPhase::Awake ||
+                                 manual_sleep_requested_.load(std::memory_order_acquire);
+    if (!preparing_sleep && esp_timer_get_time() < pending_web_close_.deadline_us) return;
+    const auto request = pending_web_close_;
+    pending_web_close_ = {};
+    if (!rawdraw_ui_manager_ || !rawdraw_ui_manager_->StopWebServiceSession(request.session)) {
+        ESP_LOGI(kTag, "Discarded web close request for a stopped or replaced session");
+        return;
+    }
+    if (request.disable_wifi) DisableWifiAndPersist("web control request");
+    if (request.sleep && !preparing_sleep) EnterManualSleep();
+    const bool interactive = !preparing_sleep && !request.sleep && !scheduler_timer_wake_;
+    const bool return_home = interactive &&
+        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
+        !WifiManager::GetInstance().IsConfigMode();
+    UpdateStatusBarForUi(interactive && !return_home);
+    if (return_home) rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
 }
 
 void Application::DisableWifiAndPersist(const char* reason) {
@@ -1567,9 +1702,9 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             // keeps the radio up long enough for SNTP, then turns it off.
             if (rawdraw_ui_manager_ &&
                 rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
-                !rawdraw_ui_manager_->IsApTransferModeRunning()) {
-                ESP_LOGI(kTag, "WiFi connected while config page is visible, returning to gallery");
-                rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+                !rawdraw_ui_manager_->IsHttpServerRunning()) {
+                ESP_LOGI(kTag, "WiFi configured; returning to the selected desktop");
+                rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
             }
             UpdateStatusBarForUi();
             break;
@@ -1595,6 +1730,7 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             }
             break;
         case NetworkEvent::WifiConfigModeEnter:
+            if (!WifiManager::GetInstance().IsConfigMode()) break;
             ESP_LOGI(kTag, "WiFi config mode entered: %s", data.c_str());
             wifi_connected_.store(false, std::memory_order_release);
             if (!update_interactive_ui) break;
@@ -1612,9 +1748,9 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             if (!update_interactive_ui) break;
             if (rawdraw_ui_manager_ &&
                 rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer &&
-                !rawdraw_ui_manager_->IsApTransferModeRunning()) {
-                ESP_LOGI(kTag, "WiFi config AP exited, returning to gallery");
-                rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::Gallery);
+                !rawdraw_ui_manager_->IsHttpServerRunning()) {
+                ESP_LOGI(kTag, "WiFi config AP exited, returning to desktop");
+                rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
             }
             UpdateStatusBarForUi();
             break;
@@ -1674,28 +1810,9 @@ void Application::RequestManualSleep(bool disable_wifi) {
     EnterManualSleep();
 }
 
-// A photo frame should never go to sleep showing a menu. Leaving Settings
-// (or a stopped service page) open and walking away used to commit deep sleep
-// on that page; it then stayed on glass until the next slideshow wake, or for
-// good with the slideshow off -- the "menu frozen mid-refresh" frame.
-void Application::ReturnToSlideshowBeforeSleep() {
-    if (!rawdraw_ui_manager_) return;
-    const auto page = rawdraw_ui_manager_->GetCurrentPage();
-    if (page == ui::RawDrawPageId::Gallery) return;
-    if (rawdraw_ui_manager_->ReturnToGalleryForSleep()) {
-        ESP_LOGI(kTag, "[FULL_COLOR] returning from %s to the gallery before sleep",
-                 ui::RawDrawUiManager::GetPageTitle(page));
-    }
-}
-
 void Application::UpdateBatteryProtection(int level, bool external_power) {
     uint8_t& strikes = s_retained_schedule.low_battery_strikes;
-    if (external_power || level > kBatteryResumePercent) {
-        strikes = 0;
-    } else if (level >= 0 && level <= kCriticalBatteryPercent) {
-        if (strikes < UINT8_MAX) ++strikes;
-    }
-    // Between the two thresholds the previous verdict stands (hysteresis).
+    strikes = BatteryStrikesAfterSample(strikes, level, external_power);
     battery_critical_ = strikes >= kCriticalBatteryStrikes;
     SealRetainedSchedule();
     if (battery_critical_ || strikes > 0) {
@@ -1749,14 +1866,27 @@ void Application::EnterLowPowerSleep(const char* reason) {
     network_sync_deadline_us_ = 0;
     wifi_connect_deadline_us_ = 0;
     UpdateStatusBarForUi(false);
+    if (rawdraw_ui_manager_ && s_retained_schedule.low_battery_strikes) {
+        // A long interactive/USB session can recharge after the boot sample.
+        // Admit recovery here without counting the same low wake twice.
+        const int level = rawdraw_ui_manager_->GetStatusBarData().battery_level;
+        const bool external = ZectrixIsExternalPowerPresent();
+        if (external || level > kCriticalBatteryPercent) {
+            UpdateBatteryProtection(level, external);
+        }
+    }
     // After the radio and the services are down, so the one frame drawn here
     // already carries the final status bar.
     if (quiet_recovery_) {
         // Paint nothing: a waveform may be what keeps resetting the device.
     } else if (battery_critical_) {
         ShowLowBatteryNoticeBeforeSleep();
-    } else {
-        ReturnToSlideshowBeforeSleep();
+    } else if (rawdraw_ui_manager_ && s_retained_schedule.low_battery_notice_shown &&
+               !rawdraw_ui_manager_->DisplayedStateReconstructed()) {
+        rawdraw_ui_manager_->RestoreHomeState(s_retained_schedule.selected_photo_index,
+                                             s_retained_schedule.gallery_fullscreen != 0, true);
+    } else if (rawdraw_ui_manager_) {
+        rawdraw_ui_manager_->ReturnToHomeForSleep();
     }
 
     auto* sleep_lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
@@ -1913,21 +2043,26 @@ void Application::CommitLowPowerSleep() {
     if (network_initialized_) WifiManager::GetInstance().StopStation();
     wifi_connected_.store(false, std::memory_order_release);
     StopSntpIfStarted();
-    if (audio_started_) {
-        audio_service_.Stop();
-        audio_started_ = false;
+    {
+        std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
+        if (audio_started_) {
+            audio_service_.Stop();
+            audio_started_ = false;
+        }
     }
 
     s_retained_schedule.magic = kRetainedMagic;
     s_retained_schedule.size = sizeof(s_retained_schedule);
     s_retained_schedule.slideshow_config_minutes = slideshow_interval_minutes_;
     s_retained_schedule.sync_config_minutes = network_sync_interval_minutes_;
-    if (!scheduler_timer_wake_ || slideshow_refresh_requested_ ||
-        display_invalidation_refresh_requested_) {
-        s_retained_schedule.selected_photo_index =
-            rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetGallerySelectedIndex() : 0;
+    // A planner-only session never selected a photo. Keep the gallery's last
+    // position for the next time it is used as the desktop.
+    const int gallery_index = rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetGallerySelectedIndex() : -1;
+    if (gallery_index >= 0 && (!scheduler_timer_wake_ || slideshow_refresh_requested_ ||
+                               display_invalidation_refresh_requested_)) {
+        s_retained_schedule.selected_photo_index = gallery_index;
         s_retained_schedule.gallery_fullscreen =
-            rawdraw_ui_manager_ && rawdraw_ui_manager_->IsGalleryFullscreen() ? 1 : 0;
+            rawdraw_ui_manager_->IsGalleryFullscreen() ? 1 : 0;
     }
     if (rawdraw_ui_manager_) {
         StoreRetainedDisplayMetadata(
@@ -1938,7 +2073,7 @@ void Application::CommitLowPowerSleep() {
     }
     // A deadline that has already elapsed while awake is consumed here rather
     // than turned into a zero-second timer wake.
-    if (slideshow_interval_minutes_ <= 0) {
+    if (planner_home_ || slideshow_interval_minutes_ <= 0) {
         s_retained_schedule.slideshow_due_rtc_us = 0;
     } else if (SecondsUntilSlideshow() == 0) {
         ResetSlideshowDeadline();
@@ -1948,10 +2083,6 @@ void Application::CommitLowPowerSleep() {
     } else if (SecondsUntilNetworkSync() == 0) {
         ResetNetworkSyncDeadline();
     }
-    // Last write before the commit. Every field above must be covered: a
-    // stale checksum makes the next wake discard the whole schedule.
-    SealRetainedSchedule();
-
     int display_invalidation_seconds = 0;
     const ui::PersistentDisplayMetadata committed_metadata = RetainedDisplayMetadata();
     if (HasDateWakeDependency(committed_metadata.contract)) {
@@ -2004,14 +2135,28 @@ void Application::CommitLowPowerSleep() {
     // The active-high FULL output uses EXT0 so USB insertion also wakes a
     // device whose battery is already full. Together these cover the charger
     // states without running a ULP program during deep sleep.
-    constexpr uint64_t kLowLevelWakeMask =
-        (1ULL << BOOT_BUTTON_GPIO) |
-        (1ULL << TODO_DOWN_BUTTON_GPIO) |
-        (1ULL << CHARGE_DETECT_GPIO);
+    uint64_t low_level_wake_mask =
+        (1ULL << BOOT_BUTTON_GPIO) | (1ULL << TODO_DOWN_BUTTON_GPIO);
+    // While attached, watch the active charger pin *release*. The quiet
+    // wake then re-arms insertion, so unplug/replug remains usable. No cell:
+    // CHRG/FULL alternate continuously and unplugging removes board power.
+    s_retained_schedule.charger_release_armed = 0;
+    if (!ZectrixGetChargeSnapshot().no_battery) {
+        if (gpio_get_level(CHARGE_DETECT_GPIO) == CHARGE_DETECT_CHARGING_LEVEL) {
+            ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(
+                CHARGE_DETECT_GPIO, !CHARGE_DETECT_CHARGING_LEVEL));
+            s_retained_schedule.charger_release_armed = 1;
+        } else if (gpio_get_level(CHARGE_FULL_GPIO) != 0) {
+            ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(CHARGE_FULL_GPIO, 0));
+            s_retained_schedule.charger_release_armed = 1;
+        } else {
+            low_level_wake_mask |= 1ULL << CHARGE_DETECT_GPIO;
+            ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(CHARGE_FULL_GPIO, 1));
+        }
+    }
     ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(
-        kLowLevelWakeMask, ESP_EXT1_WAKEUP_ANY_LOW));
-    ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(
-        static_cast<gpio_num_t>(CHARGE_FULL_GPIO), 1));
+        low_level_wake_mask, ESP_EXT1_WAKEUP_ANY_LOW));
+    SealRetainedSchedule();
 
     ESP_LOGI(kTag, "Final deep-sleep commit: %s",
              pending_sleep_reason_ ? pending_sleep_reason_ : "unspecified");
@@ -2050,7 +2195,24 @@ void Application::CommitLowPowerSleep() {
     esp_deep_sleep_start();
 }
 
+bool Application::RequestPlannerClock(int64_t epoch_seconds) {
+    const time_t epoch = epoch_seconds;
+    struct tm local = {};
+    if (!ValidClockTime(epoch, local)) return false;
+    Schedule([this, epoch]() {
+        const timeval tv{.tv_sec = epoch, .tv_usec = 0};
+        if (settimeofday(&tv, nullptr) != 0) return;
+        WriteSystemTimeToRtc("Phone time");
+        PowerDownUnusedAudio();
+        display_freshness_probe_deadline_us_ = 0;
+    });
+    return true;
+}
+
 void Application::OnSntpSynchronized() {
+    portENTER_CRITICAL(&s_rtc_write_lock);
+    s_rtc_write_state = kRtcWritePending;
+    portEXIT_CRITICAL(&s_rtc_write_lock);
     sntp_sync_pending_.store(true, std::memory_order_release);
 }
 
@@ -2062,19 +2224,9 @@ void Application::HandleSntpSynchronized() {
     char time_buf[32] = {};
     strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", &local_tm);
     ESP_LOGI(kTag, "SNTP time synchronized on main task: %s", time_buf);
-    if (auto* rtc = ZectrixGetRtc()) {
-        if (!rtc->SetTime(local_tm)) {
-            ESP_LOGW(kTag, "SNTP succeeded but writing PCF8563 failed");
-        } else {
-            ESP_LOGI(kTag, "PCF8563 updated from SNTP");
-        }
-    }
-    if (scheduler_timer_wake_) {
-        // RTC access temporarily powers the shared I2C/audio rail. No scheduled
-        // job uses audio or NFC, so return those rails to their low-power state
-        // while the display waveform and Wi-Fi teardown finish.
-        ZectrixPrepareForScheduledWake();
-    }
+    WriteSystemTimeToRtc("SNTP");
+    PowerDownUnusedAudio();
+    display_freshness_probe_deadline_us_ = 0;
     if (network_sync_pending_) {
         // Also after a press turned the scheduled wake interactive: the
         // session it started still has to end with the radio off.
@@ -2094,6 +2246,7 @@ void Application::Run() {
                 ? RuntimeGuardPhase::Running
                 : RuntimeGuardPhase::PreparingSleep);
         DrainScheduledCallbacks();
+        ApplyPendingWebServiceClose();
         if (sntp_sync_pending_.exchange(false, std::memory_order_acq_rel)) {
             HandleSntpSynchronized();
         }
@@ -2141,17 +2294,12 @@ void Application::Run() {
             }
         }
 
-        if (!scheduler_timer_wake_ && sleep_phase_ == SleepPhase::Awake &&
+        if (!scheduler_timer_wake_ && !display_busy && sleep_phase_ == SleepPhase::Awake &&
             now_us >= display_freshness_probe_deadline_us_) {
             display_freshness_probe_deadline_us_ = now_us + 30LL * 1000 * 1000;
-            const auto date_dependencies =
-                rawdraw::PersistentDependencyMask(
-                    rawdraw::PersistentDisplayDependency::Date) |
-                rawdraw::PersistentDependencyMask(
-                    rawdraw::PersistentDisplayDependency::PageDate);
-            if (!display_busy && rawdraw_ui_manager_ &&
+            if (rawdraw_ui_manager_ &&
                 (rawdraw_ui_manager_->GetVisiblePersistentChanges() &
-                 date_dependencies) != 0) {
+                 kDateDependencies) != 0) {
                 const auto refresh = rawdraw_ui_manager_->PreparePersistentFrame();
                 ESP_LOGI(kTag,
                          "Awake display invalidation: refresh=%d visible=0x%lx",
@@ -2194,8 +2342,15 @@ void Application::Run() {
                 // Continuously move the idle deadline forward. After USB is
                 // removed the device gets one normal interaction window, then
                 // returns to the configured deep-sleep schedule.
-                interactive_sleep_deadline_us_ = now_us + kInteractiveAwakeUs;
+                interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
             }
+        }
+
+        if (external_power_present_ && planner_home_ && !scheduler_timer_wake_ &&
+            sleep_phase_ == SleepPhase::Awake && !display_busy && rawdraw_ui_manager_ &&
+            rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
+            !rawdraw_ui_manager_->IsQuickSwitchOpen() && now_us - last_input_us_ >= kInteractiveAwakeUs) {
+            rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
         }
 
         // Not gated on scheduler_timer_wake_: a press can turn a scheduled
@@ -2248,6 +2403,22 @@ void Application::Run() {
                     if (slideshow_refresh_requested_) {
                         MarkBootRecord(kBootFlagFrameRefreshed);
                         vTaskDelay(pdMS_TO_TICKS(250));
+                        continue;
+                    }
+                }
+                // Compare after SNTP and any due slideshow frame. A sync-only
+                // wake has no reconstructed framebuffer, so normal pre-sleep
+                // preflight cannot repair a date that changed during sync.
+                if (!battery_critical_ && rawdraw_ui_manager_) {
+                    const auto metadata = rawdraw_ui_manager_->GetDisplayedPersistentMetadata();
+                    if (HasDateWakeDependency(metadata.contract) &&
+                        metadata.snapshot.date_key != CurrentLocalDateKey() &&
+                        rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
+                            s_retained_schedule.selected_photo_index,
+                            s_retained_schedule.gallery_fullscreen != 0) &&
+                        lcd && lcd->IsRefreshPending()) {
+                        display_invalidation_refresh_requested_ = true;
+                        MarkBootRecord(kBootFlagFrameRefreshed);
                         continue;
                     }
                 }
@@ -2346,20 +2517,41 @@ void Application::DrainScheduledCallbacks() {
     }
 }
 
+AudioService& Application::GetAudioService() {
+    std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
+    if (!audio_started_) {
+        AudioCodec* codec = Board::GetInstance().GetAudioCodec();
+        ESP_ERROR_CHECK(codec == nullptr ? ESP_ERR_NOT_FOUND : ESP_OK);
+        audio_service_.Initialize(codec);
+        audio_service_.Start();
+        audio_started_ = true;
+    }
+    return audio_service_;
+}
+
+void Application::PowerDownUnusedAudio() {
+    // The RTC shares its I2C pull-ups with the audio supply. Serialize with
+    // lazy codec startup before releasing the rail after a clock transaction.
+    std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
+    if (!audio_started_) ZectrixPowerOffIdleAudioRail();
+}
+
 void Application::PlaySound(const std::string_view& sound) {
-    audio_service_.PlaySound(sound);
+    GetAudioService().PlaySound(sound);
 }
 
 void Application::PlaySound(const std::string_view& sound, int duration_ms) {
-    audio_service_.PlaySound(sound, duration_ms);
+    GetAudioService().PlaySound(sound, duration_ms);
 }
 
 void Application::MuteSound() {
-    audio_service_.MuteOutput();
+    std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
+    if (audio_started_) audio_service_.MuteOutput();
 }
 
 void Application::StopSound() {
-    audio_service_.ResetDecoder();
+    std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
+    if (audio_started_) audio_service_.ResetDecoder();
 }
 
 bool Application::CanEnterSleepMode() const {
@@ -2419,8 +2611,14 @@ void Application::UpdateStatusBarForUi(bool request_refresh) {
         if (dirty && visible_changes != 0 && request_refresh &&
             !scheduler_timer_wake_ && sleep_phase_ == SleepPhase::Awake &&
             !InInputScope()) {
-            rawdraw_ui_manager_->RequestActivePageRefresh(
-                ui::RefreshIntent::FastBwDeferredInteraction);
+            if (visible_changes & kDateDependencies) {
+                // The date repaint also includes these status changes. Do
+                // one native waveform, including after an SNTP date jump.
+                display_freshness_probe_deadline_us_ = 0;
+            } else {
+                rawdraw_ui_manager_->RequestActivePageRefresh(
+                    ui::RefreshIntent::FastBwDeferredInteraction);
+            }
         }
     }
     return;

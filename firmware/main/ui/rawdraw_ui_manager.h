@@ -114,6 +114,7 @@ enum class RefreshIntent {
 enum class PersistentRestoreKind : uint8_t {
     None = 0,
     Gallery = 1,
+    Planner = 2,
 };
 
 struct PersistentDisplayContract {
@@ -163,7 +164,10 @@ using PageSwitchCallback = std::function<void(RawDrawPageId page)>;
  */
 class RawDrawUiManager {
 public:
-    RawDrawUiManager();
+    explicit RawDrawUiManager(bool planner_home);
+    void SetPlannerHome(bool enabled);
+    void SetDesktopActionCallback(std::function<bool(RawDrawPageId)> callback) { desktop_action_cb_ = std::move(callback); }
+    RawDrawPageId HomePage() const { return home_page_; }
     ~RawDrawUiManager();
 
     /**
@@ -219,12 +223,7 @@ public:
      */
     bool HandleInput(const rawdraw::ButtonEvent& event);
 
-    /**
-     * @brief Whether the global UP-double quick switch modal is open.
-     *
-     * LanMicApp checks this before page-local input handling so UP/DN/BOOT
-     * are consumed by the modal and do not leak into Todo/Gallery/etc.
-     */
+    // The menu takes precedence over the page it covers.
     bool IsQuickSwitchOpen() const { return quick_switch_open_; }
     bool IsApTransferRunning() const {
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
@@ -239,7 +238,8 @@ public:
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
     }
     void StartApTransferMode();
-    void StopApTransferMode();
+    void StopApTransferMode(bool return_home = true);
+    bool StopWebServiceSession(uint32_t session);
     void ShowWifiConfigPage(const std::string& ssid,
                             const std::string& password,
                             const std::string& url);
@@ -282,6 +282,7 @@ public:
                                      bool refresh);
     // Renders the current page and requests the boot full-colour baseline.
     void PresentBootBaseline();
+    bool RestoreHomeState(int photo_index, bool fullscreen, bool refresh);
     // True once this boot has rebuilt (or drawn) the state that the glass
     // shows. False after AdoptRetainedPersistentMetadata() until a Prepare*/
     // Restore* call reconstructs it.
@@ -462,7 +463,7 @@ public:
                                       bool retained_fullscreen = false);
     // Before deep sleep: leave a non-gallery page (Settings, a stopped
     // service page) for the gallery and queue its full-colour frame.
-    bool ReturnToGalleryForSleep();
+    bool ReturnToHomeForSleep();
     // Replaces the frame with a "battery low, please charge" notice and
     // queues its full-colour refresh. The page state is left untouched, so a
     // later wake can rebuild the gallery from the retained selection.
@@ -528,12 +529,6 @@ public:
 private:
     static bool IsInteractivePage(RawDrawPageId page);
     void SetCurrentPageId(RawDrawPageId page);
-    struct QuickSwitchItem {
-        RawDrawPageId page;
-        const char* label;
-        const char* icon;  // UTF-8 icon string (FontAwesome codepoint)
-    };
-
     // Display state
     CustomLcdDisplay* lcd_ = nullptr;
     int width_ = 400;
@@ -541,6 +536,7 @@ private:
 
     // Current page
     // Only SetCurrentPageId() assigns this: it also selects the theme surface.
+    RawDrawPageId home_page_;
     RawDrawPageId current_page_ = RawDrawPageId::Gallery;
 
     // Status bar
@@ -566,10 +562,12 @@ private:
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
     std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
+    bool management_started_lan_ = false;  // app task owns this temporary LAN session
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;
     PageSwitchCallback page_switch_cb_;
+    std::function<bool(RawDrawPageId)> desktop_action_cb_;
 
     // Full refresh flag
     bool full_refresh_pending_ = false;
@@ -594,6 +592,7 @@ private:
     // Set by the first RenderAll() after boot. A deferred Init() renders
     // nothing, so until then the framebuffer is still the blank allocation.
     bool framebuffer_holds_page_ = false;
+    int framebuffer_date_key_ = -1;
     PersistentDisplayMetadata displayed_metadata_{};
     std::mutex gallery_storage_sync_mutex_;
     std::string gallery_preferred_photo_id_;
@@ -604,9 +603,8 @@ private:
 
     // Global quick switch overlay
     bool quick_switch_open_ = false;
-    int quick_switch_index_ = 0;
-    int quick_switch_first_visible_ = 0;
-    std::vector<uint8_t> quick_switch_backing_;
+    bool desktop_save_failed_ = false;
+    rawdraw::DesktopMenuItem desktop_cursor_ = rawdraw::DesktopMenuItem::Planner;
 
     // Internal helpers
     rawdraw::PageRenderer* GetRendererForPage(RawDrawPageId page) const;
@@ -623,15 +621,9 @@ private:
     void NotifySlideshowDwellReset();
     void QueueGalleryStorageSync(const char* preferred_photo_id = nullptr);
     void DrawGlobalPageFrame(uint8_t* fb, int width, int height);
-    void DrawQuickSwitchOverlay(uint8_t* fb, int width, int height);
-    bool HandleQuickSwitchInput(const rawdraw::ButtonEvent& event);
-    rawdraw::Rect GetQuickSwitchBounds() const;
-    void SnapshotQuickSwitchBacking(uint8_t* fb);
-    void RestoreQuickSwitchBacking(uint8_t* fb);
-    void RedrawQuickSwitchOnly(uint8_t* fb);
+    bool HandleDesktopMenuInput(const rawdraw::ButtonEvent& event);
     void RefreshRect(const rawdraw::Rect& rect,
                      RefreshIntent intent = RefreshIntent::FullColor);
-    static const std::array<QuickSwitchItem, 2>& GetQuickSwitchItems();
     void MarkAllRenderersFullRefresh();
     PersistentDisplaySnapshot CapturePersistentSnapshot() const;
     rawdraw::PersistentDisplayDependencies GetPersistentChanges() const;

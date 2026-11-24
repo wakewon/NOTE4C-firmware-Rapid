@@ -1,216 +1,125 @@
-/**
- * @file calendar_renderer.cc
- * @brief Monthly calendar grid renderer — delegates to rawdraw::Calendar component
- *
- * Navigation: UP/DOWN=翻月, BOOT=进入选择模式/确认日期
- * In selection mode: UP/DOWN=移动光标, BOOT=确认选择
- */
-
 #include "calendar_renderer.h"
-#include "rawdraw/rawdraw.h"
-#include "rawdraw/style.h"
+#include "settings.h"
+
 #include <algorithm>
-#include <cstdio>
 #include <ctime>
 
 namespace rawdraw {
-
-// ============================================================
-// Lifecycle
-// ============================================================
-
-CalendarRenderer::CalendarRenderer()
-    : cal_(0, 0, 400, 300)
-    , title_font_(&SourceHanSansSC_Medium_slim)
-    , body_font_(&SourceHanSansSC_Regular_slim)
-    , small_font_(&SourceHanSansSC_Regular_slim)
-    , year_(2026)
-    , month_(1)
-    , today_day_(1)
-    , today_month_(1)
-    , today_year_(2026)
-    , selected_date_{0, 0, 0} {
+namespace {
+int Today() {
+    time_t now = time(nullptr);
+    struct tm local = {};
+    if (!localtime_r(&now, &local) || local.tm_year < 120) return 0;
+    int date = (1900 + local.tm_year) * 10000 + (1 + local.tm_mon) * 100 + local.tm_mday;
+    return planner::ValidDate(date) ? date : 0;
 }
-
-CalendarRenderer::~CalendarRenderer() {}
-
-// ============================================================
-// Init
-// ============================================================
+}  // namespace
 
 void CalendarRenderer::Init(int width, int height) {
     width_ = width;
     height_ = height;
-    needs_full_refresh_ = true;
-
-    // Get today's date
-    time_t now = time(nullptr);
-    struct tm tm_buf;
-    localtime_r(&now, &tm_buf);
-    today_year_ = tm_buf.tm_year + 1900;
-    today_month_ = tm_buf.tm_mon + 1;
-    today_day_ = tm_buf.tm_mday;
-
-    // Calendar has no bottom footer/menu bar. Start lower than generic pages
-    // so the first week (1-4) is not visually glued to the status bar, while
-    // still using the full lower panel for the 6-row month grid.
-    const int content_top = Style::kStatusBarHeight + 22;
-    cal_.SetBounds(0, content_top, width, height - content_top);
-    cal_.SetTitleFont(title_font_);
-    cal_.SetBodyFont(body_font_);
-    cal_.SetSmallFont(small_font_);
-    cal_.SetShowLunar(true);
-    cal_.SetShowOverflowDays(false);
-    cal_.SetShowHeader(false);  // Use global status bar for title instead
-
-    // Sync state
-    year_ = today_year_;
-    month_ = today_month_;
-    selected_date_ = {0, 0, 0};
+    ReturnToToday();
+    const int stored = Settings("display", false).GetInt("planner_view", 0);
+    view_ = stored >= 0 && stored <= static_cast<int>(PlannerView::Month)
+        ? static_cast<PlannerView>(stored) : PlannerView::Day;
 }
 
-// ============================================================
-// Render
-// ============================================================
+bool CalendarRenderer::ReturnToToday() {
+    const bool changed = browse_date_ != 0 || selected_id_ != 0 || save_failed_;
+    browse_date_ = 0;
+    selected_id_ = 0;
+    save_failed_ = false;
+    return changed;
+}
+
+bool CalendarRenderer::TasksChanged() const {
+    return revision_ != planner::Revision();
+}
+
+void CalendarRenderer::LoadTasks() {
+    if (loaded_ && !read_failed_ && !TasksChanged()) return;
+    read_failed_ = !planner::ReadTasks(tasks_, &revision_);
+    loaded_ = true;
+}
 
 void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     if (!fb) return;
-
-    // Sync year/month to component (component may have changed via navigation)
-    cal_.SetDate(year_, month_);
-    cal_.Draw(fb, width, height);
-
+    LoadTasks();
+    const int today = Today();
+    const int date = browse_date_ ? browse_date_ : today;
+    int cursor = -1;
+    int row = 0;
+    for (const auto& task : tasks_) {
+        if (task.date != date) continue;
+        if (task.id == selected_id_) cursor = row;
+        ++row;
+    }
+    if (cursor < 0) selected_id_ = 0;
+    DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor,
+                read_failed_ ? "无法读取待办" : save_failed_ ? "保存失败" : "");
     needs_full_refresh_ = false;
 }
 
-PersistentDisplayDependencies
-CalendarRenderer::GetPersistentDisplayDependencies() const {
-    time_t now = time(nullptr);
-    struct tm tm_buf = {};
-    localtime_r(&now, &tm_buf);
-    return year_ == tm_buf.tm_year + 1900 && month_ == tm_buf.tm_mon + 1
-        ? PersistentDependencyMask(PersistentDisplayDependency::PageDate)
-        : PersistentDependencyMask(PersistentDisplayDependency::None);
+PersistentDisplayDependencies CalendarRenderer::GetPersistentDisplayDependencies() const {
+    return PersistentDependencyMask(PersistentDisplayDependency::PageDate);
 }
-
-void CalendarRenderer::RefreshPersistentDisplayData(
-    PersistentDisplayDependencies dependencies) {
-    if ((dependencies & PersistentDependencyMask(
-             PersistentDisplayDependency::PageDate)) == 0) {
-        return;
-    }
-    time_t now = time(nullptr);
-    struct tm tm_buf = {};
-    localtime_r(&now, &tm_buf);
-    today_year_ = tm_buf.tm_year + 1900;
-    today_month_ = tm_buf.tm_mon + 1;
-    today_day_ = tm_buf.tm_mday;
-    cal_.RefreshToday();
-}
-
-// ============================================================
-// Input handling
-// ============================================================
 
 bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
-    // If in selection mode, route to calendar cursor navigation
-    if (cal_.InSelectionMode()) {
-        switch (event.type) {
-            case ButtonEvent::kUpClick:
-                cal_.NavigateSelection(-1);  // Move cursor up
-                needs_full_refresh_ = true;
-                return true;
-
-            case ButtonEvent::kDownClick:
-                cal_.NavigateSelection(1);   // Move cursor down
-                needs_full_refresh_ = true;
-                return true;
-
-            case ButtonEvent::kBootClick:
-                if (cal_.ConfirmSelection()) {
-                    // Capture the confirmed date
-                    int sel_day = cal_.GetSelectedDay();
-                    selected_date_ = {cal_.GetYear(), cal_.GetMonth(), sel_day};
-                    year_ = cal_.GetYear();
-                    month_ = cal_.GetMonth();
-                    needs_full_refresh_ = true;
-                }
-                return true;
-
-            case ButtonEvent::kUpLongPress:
-                cal_.PrevMonth();
-                needs_full_refresh_ = true;
-                return true;
-
-            case ButtonEvent::kDownLongPress:
-                cal_.NextMonth();
-                needs_full_refresh_ = true;
-                return true;
-
-            default:
-                break;
+    const int today = Today();
+    const int date = browse_date_ ? browse_date_ : today;
+    const auto key = event.type;
+    save_failed_ = false;
+    if (key == ButtonEvent::kUpLongPress && (selected_id_ || view_ != PlannerView::Day)) {
+        if (selected_id_) {
+            selected_id_ = 0;
+            return true;
         }
-        return false;
+        return ReturnToToday();
     }
 
-    // Normal mode (not in selection)
-    switch (event.type) {
-        case ButtonEvent::kUpClick:
-            cal_.PrevMonth();
-            year_ = cal_.GetYear();
-            month_ = cal_.GetMonth();
-            needs_full_refresh_ = true;
+    // Use the task ID that was on glass, even if a concurrent web edit
+    // inserted a new row ahead of it. Never apply a press to its replacement.
+    if (selected_id_ || key == ButtonEvent::kUpLongPress) {
+        LoadTasks();
+        if (read_failed_) return true;
+        auto begin = std::lower_bound(tasks_.begin(), tasks_.end(), date,
+            [](const auto& task, int value) { return task.date < value; });
+        auto end = std::find_if(begin, tasks_.end(), [date](const auto& task) {
+            return task.date != date;
+        });
+        if (key == ButtonEvent::kUpLongPress) {
+            if (begin == end) return ReturnToToday();
+            selected_id_ = begin->id;
             return true;
-
-        case ButtonEvent::kDownClick:
-            cal_.NextMonth();
-            year_ = cal_.GetYear();
-            month_ = cal_.GetMonth();
-            needs_full_refresh_ = true;
-            return true;
-
-        case ButtonEvent::kBootClick:
-            // Enter selection mode with cursor on today
-            cal_.EnterSelectionMode();
-            year_ = cal_.GetYear();
-            month_ = cal_.GetMonth();
-            needs_full_refresh_ = true;
-            return true;
-
-        default:
-            break;
+        }
+        auto item = std::find_if(begin, end, [this](const auto& task) {
+            return task.id == selected_id_;
+        });
+        if (item == end) { selected_id_ = 0; return true; }
+        if (key == ButtonEvent::kBootClick) {
+            save_failed_ = !planner::SetDone(item->id, !item->done);
+        } else if (key == ButtonEvent::kUpClick) {
+            selected_id_ = (item == begin ? end - 1 : item - 1)->id;
+        } else if (key == ButtonEvent::kDownClick) {
+            selected_id_ = (item + 1 == end ? begin : item + 1)->id;
+        } else {
+            return false;
+        }
+        return true;
     }
 
-    return false;
-}
-
-CalendarRenderer::SelectedDate CalendarRenderer::GetSelectedDate() const {
-    return selected_date_;
-}
-
-std::string CalendarRenderer::GetVoiceQueryContext() const {
-    if (selected_date_.year == 0 || selected_date_.month == 0 || selected_date_.day == 0) {
-        return "";
+    if (key == ButtonEvent::kBootClick) {
+        view_ = view_ == PlannerView::Day ? PlannerView::Week :
+                view_ == PlannerView::Week ? PlannerView::Month : PlannerView::Day;
+        Settings("display", true).SetInt("planner_view", static_cast<int>(view_));
+        return true;
     }
-
-    // Get lunar date
-    rawdraw::Calendar::LunarDate ld = rawdraw::Calendar::ToLunarDate(
-        selected_date_.year, selected_date_.month, selected_date_.day);
-
-    char buf[128];
-    if (ld.lunar_year > 0) {
-        const char* year_name = rawdraw::Calendar::GetLunarYearName(selected_date_.year);
-        const char* leap_prefix = ld.is_leap_month ? "闰" : "";
-        snprintf(buf, sizeof(buf), "%d年%d月%d日 %s年%s%s%s",
-                 selected_date_.year, selected_date_.month, selected_date_.day,
-                 year_name, leap_prefix,
-                 rawdraw::Calendar::GetLunarMonthName(ld.lunar_month),
-                 rawdraw::Calendar::GetLunarDayName(ld.lunar_day));
-    } else {
-        snprintf(buf, sizeof(buf), "%d年%d月%d日",
-                 selected_date_.year, selected_date_.month, selected_date_.day);
-    }
-    return std::string(buf);
+    if (!date || (key != ButtonEvent::kUpClick && key != ButtonEvent::kDownClick)) return false;
+    const int step = key == ButtonEvent::kUpClick ? -1 : 1;
+    const int next = view_ == PlannerView::Month ? planner::AddMonths(date, step) :
+                     planner::AddDays(date, view_ == PlannerView::Week ? step * 7 : step);
+    if (!next) return false;
+    browse_date_ = next == today ? 0 : next;
+    return true;
 }
-
 }  // namespace rawdraw

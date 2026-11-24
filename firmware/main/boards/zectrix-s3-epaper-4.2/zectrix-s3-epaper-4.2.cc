@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "FT/factory_test_service.h"
 #include "application.h"
@@ -17,6 +18,7 @@
 #include "board_power_bsp.h"
 #include "boards/common/gpio_isr_service.h"
 #include "boards/common/i2c_bus_lock.h"
+#include "boards/common/i2c_power_hook.h"
 #include "boards/zectrix/zectrix_nfc.h"
 #include "button.h"
 #include "charge_status.h"
@@ -34,7 +36,7 @@
 namespace {
 
 constexpr char kTag[] = "ZectrixFtBoard";
-constexpr uint16_t kNavLongPressMs = 1000;
+constexpr uint16_t kNavLongPressMs = DESKTOP_BUTTON_LONG_PRESS_MS;
 constexpr uint16_t kFactoryComboLongPressMs = 3000;
 static std::atomic<bool> s_up_held{false};
 static std::atomic<bool> s_down_held{false};
@@ -96,6 +98,7 @@ public:
         InitializeRtc();
         InitializeNfc();
         InitializeChargeStatus();
+        InitializeBatteryAdc();
         InitializeLcdDisplay();
         InitializeButtons();
         BindFactoryTestCallbacks();
@@ -107,6 +110,11 @@ public:
     }
 
     AudioCodec* GetAudioCodec() override {
+        ScopedI2cBusLock bus_lock("CustomBoard::GetAudioCodec");
+        ESP_ERROR_CHECK(bus_lock.status());
+        if (BoardI2cForcePowerOn()) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(i2c_master_bus_reset(i2c_bus_));
+        }
         static Es8311AudioCodec codec(i2c_bus_,
                                       I2C_NUM_0,
                                       AUDIO_INPUT_SAMPLE_RATE,
@@ -209,7 +217,7 @@ public:
         uint16_t voltage_mv = 0;
         uint8_t percent = 0;
         const bool ok = ReadBatteryStatus(voltage_mv, percent);
-        level = static_cast<int>(percent);
+        level = ok ? static_cast<int>(percent) : -1;
         return ok;
     }
 
@@ -295,13 +303,9 @@ public:
         }
     }
 
-    void PrepareForScheduledWake() {
-        // Timer wakes never use voice/audio or NFC. Cut those rails as soon as
-        // the wake is classified instead of leaving them powered throughout a
-        // 20-30 second e-paper refresh/network session.
-        if (nfc_ != nullptr) {
-            nfc_->PowerOff();
-        }
+    void PowerOffIdleAudioRail() {
+        ScopedI2cBusLock bus_lock("CustomBoard::PowerOffIdleAudioRail");
+        if (!bus_lock.locked() || (nfc_ && nfc_->IsPowered())) return;
         if (power_ != nullptr) {
             power_->PowerAmpOff();
             power_->PowerAudioOff();
@@ -420,10 +424,10 @@ private:
                                                  &charge_status_);
         power_->VbatPowerOn();
         power_->PowerAudioOn();
-        power_->PowerEpdOn();
-        while (!gpio_get_level(VBAT_PWR_GPIO)) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
+        // VBAT_PWR_GPIO is the DOWN key, not a power-good signal. A held
+        // wake key must not block board construction. The latch is driven
+        // independently by VBAT_PWR_PIN.
+        power_->PowerEpdOff();
     }
 
     void InitializeI2c() {
@@ -568,8 +572,7 @@ private:
             s_down_held.store(false);
         });
 
-        // UP+DOWN long press enters Wi-Fi config. Single-key long press only
-        // gives feedback and refreshes, so it cannot accidentally open AP mode.
+        // A chord opens Wi-Fi provisioning; a solitary DOWN hold opens the desktop menu.
         up_button_.OnLongPress([]() {
             s_up_long_handled.store(true);
             s_up_suppress_click.store(true);
@@ -630,50 +633,52 @@ private:
         });
     }
 
-    uint16_t ReadBatteryVoltage() {
-        static bool initialized = false;
-        static adc_oneshot_unit_handle_t adc_handle = nullptr;
-        static adc_cali_handle_t cali_handle = nullptr;
-
-        if (!initialized) {
-            adc_oneshot_unit_init_cfg_t init_config = {
-                .unit_id = ADC_UNIT_1,
-                .ulp_mode = ADC_ULP_MODE_DISABLE,
-            };
-            ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
-
-            adc_oneshot_chan_cfg_t ch_config = {
-                .atten = ADC_ATTEN_DB_12,
-                .bitwidth = ADC_BITWIDTH_12,
-            };
-            ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_3, &ch_config));
-
-            adc_cali_curve_fitting_config_t cali_config = {
-                .unit_id = ADC_UNIT_1,
-                .chan = ADC_CHANNEL_3,
-                .atten = ADC_ATTEN_DB_12,
-                .bitwidth = ADC_BITWIDTH_12,
-            };
-            if (adc_cali_create_scheme_curve_fitting(&cali_config, &cali_handle) == ESP_OK) {
-                initialized = true;
-            }
+    void InitializeBatteryAdc() {
+        adc_oneshot_unit_init_cfg_t init_config = {
+            .unit_id = ADC_UNIT_1,
+            .ulp_mode = ADC_ULP_MODE_DISABLE,
+        };
+        esp_err_t err = adc_oneshot_new_unit(&init_config, &battery_adc_);
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Battery ADC unavailable: %s", esp_err_to_name(err));
+            return;
         }
 
-        if (!initialized) {
-            return 0;
-        }
+        adc_oneshot_chan_cfg_t ch_config = {
+            .atten = ADC_ATTEN_DB_12,
+            .bitwidth = ADC_BITWIDTH_12,
+        };
+        err = adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_3, &ch_config);
 
-        int raw_value = 0;
-        int raw_voltage = 0;
-        ESP_ERROR_CHECK(adc_oneshot_read(adc_handle, ADC_CHANNEL_3, &raw_value));
-        ESP_ERROR_CHECK(adc_cali_raw_to_voltage(cali_handle, raw_value, &raw_voltage));
-        return static_cast<uint16_t>(raw_voltage * 2);
+        adc_cali_curve_fitting_config_t cali_config = {
+            .unit_id = ADC_UNIT_1,
+            .chan = ADC_CHANNEL_3,
+            .atten = ADC_ATTEN_DB_12,
+            .bitwidth = ADC_BITWIDTH_12,
+        };
+        if (err == ESP_OK) {
+            err = adc_cali_create_scheme_curve_fitting(&cali_config, &battery_cali_);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Battery ADC calibration unavailable: %s", esp_err_to_name(err));
+            adc_oneshot_del_unit(battery_adc_);
+            battery_adc_ = nullptr;
+            return;
+        }
     }
 
     bool ReadBatteryStatus(uint16_t& voltage_mv, uint8_t& percent) {
+        if (!battery_adc_) return false;
+        std::lock_guard<std::mutex> lock(battery_adc_mutex_);
         int voltage_sum = 0;
         for (int i = 0; i < 10; ++i) {
-            voltage_sum += ReadBatteryVoltage();
+            int raw = 0;
+            int millivolts = 0;
+            if (adc_oneshot_read(battery_adc_, ADC_CHANNEL_3, &raw) != ESP_OK ||
+                adc_cali_raw_to_voltage(battery_cali_, raw, &millivolts) != ESP_OK) {
+                return false;
+            }
+            voltage_sum += 2 * millivolts;
         }
 
         const int average_voltage = voltage_sum / 10;
@@ -692,6 +697,9 @@ private:
         return true;
     }
 
+    std::mutex battery_adc_mutex_;
+    adc_oneshot_unit_handle_t battery_adc_ = nullptr;
+    adc_cali_handle_t battery_cali_ = nullptr;
     EspNetwork network_;
     NetworkEventCallback network_event_callback_;
     bool network_started_ = false;
@@ -756,9 +764,9 @@ extern "C" void ZectrixPrepareForDeepSleep() {
     board.PrepareForDeepSleep();
 }
 
-extern "C" void ZectrixPrepareForScheduledWake() {
+extern "C" void ZectrixPowerOffIdleAudioRail() {
     auto& board = static_cast<CustomBoard&>(Board::GetInstance());
-    board.PrepareForScheduledWake();
+    board.PowerOffIdleAudioRail();
 }
 
 extern "C" bool ZectrixEnterLowPowerWait() {

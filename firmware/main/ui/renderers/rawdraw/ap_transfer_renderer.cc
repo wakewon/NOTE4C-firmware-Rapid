@@ -53,9 +53,6 @@ ApTransferRenderer::~ApTransferRenderer() {
 void ApTransferRenderer::Init(int width, int height) {
     width_ = width;
     height_ = height;
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    state_ = kWaitingForConnection;
-    status_message_.clear();
     ESP_LOGI(kTag, "ApTransferRenderer initialized: %dx%d", width, height);
 }
 
@@ -125,7 +122,7 @@ void ApTransferRenderer::Render(uint8_t* fb, int width, int height) {
     const char* exit_hint = exit_hint_text_.empty() ? "长按 BOOT 退出" : exit_hint_text_.c_str();
     const int hint_y = InkCenteredTextTopYInBox(font_, exit_hint, top + 1, kFooterH, 0);
     DrawText(fb, width, kMarginX + 4, hint_y, exit_hint, font_, ink, height);
-    const char* mode = title_text_.empty() ? "WiFi 传图" : title_text_.c_str();
+    const char* mode = title_text_.empty() ? "网页管理" : title_text_.c_str();
     const int mode_w = MeasureTextWidth(mode, font_);
     DrawText(fb, width, width - kMarginX - 4 - mode_w, hint_y, mode, font_, ink, height);
 }
@@ -149,12 +146,14 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     // up; until then the page says it is still starting. Every upload ends
     // back here at once, so the count is the on-device receipt for it.
     std::string state_hint;
-    if (!hint_text_.empty()) {
+    if (title_text_ == "网页管理" && !local_network_ && !LooksLikeIpv4(status_message_)) {
+        state_hint = "热点启动中";
+    } else if (received_count_ > 0) {
+        state_hint = "已接收 " + std::to_string(received_count_) + " 张，可继续上传";
+    } else if (!hint_text_.empty()) {
         state_hint = hint_text_;
     } else if (!LooksLikeIpv4(status_message_)) {
         state_hint = status_message_.empty() ? "启动中，可先连接热点" : status_message_;
-    } else if (received_count_ > 0) {
-        state_hint = "已接收 " + std::to_string(received_count_) + " 张，可继续上传";
     } else {
         state_hint = "热点已开启，等待连接";
     }
@@ -167,19 +166,29 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
                         ink);
     const int head1_y = kStep1Top + 20;
     DrawStepBadge(fb, width, kMarginX + 20, head1_y, "1", font_, accent, paper);
-    DrawText(fb, width, text_x, InkCenteredTextTopY(title_font_, "连接热点", head1_y, 0),
-             "连接热点", title_font_, ink, height);
-    const int row1_y = kStep1Top + 48;
-    const int row2_y = kStep1Top + 70;
-    const int value_x = text_x + 44;
-    DrawText(fb, width, text_x, InkCenteredTextTopY(font_, "名称", row1_y, 0), "名称", font_, ink,
-             height);
-    DrawText(fb, width, value_x, InkCenteredTextTopY(font_, ssid.c_str(), row1_y, 0),
-             ssid.c_str(), font_, ink, height);
-    DrawText(fb, width, text_x, InkCenteredTextTopY(font_, "密码", row2_y, 0), "密码", font_, ink,
-             height);
-    DrawText(fb, width, value_x, InkCenteredTextTopY(font_, password.c_str(), row2_y, 0),
-             password.c_str(), font_, ink, height);
+    if (local_network_) {
+        const char* heading = "连接同一局域网";
+        DrawText(fb, width, text_x, InkCenteredTextTopY(title_font_, heading, head1_y, 0),
+                 heading, title_font_, ink, height);
+        const char* message = ssid_text_.empty() ? "手机连接设备所在的 Wi-Fi" : ssid_text_.c_str();
+        if (MeasureTextWidth(message, font_) > card_w - 62) message = "手机连接设备所在的 Wi-Fi";
+        DrawText(fb, width, text_x, InkCenteredTextTopY(font_, message, kStep1Top + 55, 0),
+                 message, font_, ink, height);
+    } else {
+        DrawText(fb, width, text_x, InkCenteredTextTopY(title_font_, "连接热点", head1_y, 0),
+                 "连接热点", title_font_, ink, height);
+        const int row1_y = kStep1Top + 48;
+        const int row2_y = kStep1Top + 70;
+        const int value_x = text_x + 44;
+        DrawText(fb, width, text_x, InkCenteredTextTopY(font_, "名称", row1_y, 0), "名称", font_, ink,
+                 height);
+        DrawText(fb, width, value_x, InkCenteredTextTopY(font_, ssid.c_str(), row1_y, 0),
+                 ssid.c_str(), font_, ink, height);
+        DrawText(fb, width, text_x, InkCenteredTextTopY(font_, "密码", row2_y, 0), "密码", font_, ink,
+                 height);
+        DrawText(fb, width, value_x, InkCenteredTextTopY(font_, password.c_str(), row2_y, 0),
+                 password.c_str(), font_, ink, height);
+    }
 
     // Step 2: open the page. The address is the one thing to read off the
     // screen, so it gets an accent underline.
@@ -215,7 +224,7 @@ void ApTransferRenderer::RenderStatus(uint8_t* fb, int width, int height) {
         case kUploading: status_text = "正在上传"; break;
         case kProcessing: status_text = "正在处理图片"; break;
         case kComplete: status_text = "传输完成"; break;
-        case kError: status_text = "传输失败"; break;
+        case kError: status_text = "操作失败"; break;
         default: break;
     }
 
@@ -288,19 +297,8 @@ void ApTransferRenderer::SetState(TransferState state, const std::string& messag
 }
 
 void ApTransferRenderer::UseDefaultTransferInstructions() {
-    {
-        // A new session: "starting" until the server reports its address.
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        state_ = kWaitingForConnection;
-        status_message_.clear();
-        received_count_ = 0;
-    }
-    SetInstructionContent("WiFi 传图",
-                          "InkScreen-AP",
-                          "12345678",
-                          "http://192.168.4.1",
-                          "",
-                          "长按 BOOT 退出");
+    SetInstructionContent("网页管理", "InkScreen-AP", "12345678", "http://192.168.4.1/",
+                          "无互联网时，选择继续连接", "长按 BOOT 返回");
 }
 
 void ApTransferRenderer::SetInstructionContent(const std::string& title,
@@ -308,7 +306,13 @@ void ApTransferRenderer::SetInstructionContent(const std::string& title,
                                                const std::string& password,
                                                const std::string& url,
                                                const std::string& hint,
-                                               const std::string& exit_hint) {
+                                               const std::string& exit_hint,
+                                               bool local_network) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    state_ = kWaitingForConnection;
+    received_count_ = 0;
+    status_message_.clear();
+    local_network_ = local_network;
     title_text_ = title;
     ssid_text_ = ssid;
     password_text_ = password;

@@ -1,5 +1,6 @@
 #include "rtc_pcf8563.h"
 
+#include <chrono>
 #include <driver/gpio.h>
 #include <esp_log.h>
 
@@ -78,14 +79,38 @@ bool RtcPcf8563::GetTime(tm& out_local_tm) {
         return false;
     }
 
-    out_local_tm.tm_sec = FromBcd(buf[0] & 0x7F);
-    out_local_tm.tm_min = FromBcd(buf[1] & 0x7F);
-    out_local_tm.tm_hour = FromBcd(buf[2] & 0x3F);
-    out_local_tm.tm_mday = FromBcd(buf[3] & 0x3F);
-    out_local_tm.tm_wday = FromBcd(buf[4] & 0x07);
-    out_local_tm.tm_mon = FromBcd(buf[5] & 0x1F) - 1;
-    out_local_tm.tm_year = FromBcd(buf[6]) + 100;
+    // VL means that the oscillator or calendar lost integrity. mktime()
+    // also silently normalizes out-of-range fields into a plausible date.
+    if (buf[0] & 0x80) return false;
+    constexpr uint8_t masks[] = {0x7f, 0x7f, 0x3f, 0x3f, 0x07, 0x1f, 0xff};
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        buf[i] &= masks[i];
+        if ((buf[i] & 0x0f) > 9 || (buf[i] >> 4) > 9) return false;
+    }
+    tm local = {};
+    local.tm_sec = FromBcd(buf[0]);
+    local.tm_min = FromBcd(buf[1]);
+    local.tm_hour = FromBcd(buf[2]);
+    local.tm_mday = FromBcd(buf[3]);
+    local.tm_wday = buf[4];
+    local.tm_mon = FromBcd(buf[5]) - 1;
+    local.tm_year = FromBcd(buf[6]) + 100;
+    const auto date = std::chrono::year{local.tm_year + 1900} /
+        unsigned(local.tm_mon + 1) / unsigned(local.tm_mday);
+    if (!date.ok() || local.tm_sec > 59 || local.tm_min > 59 ||
+        local.tm_hour > 23 || local.tm_wday > 6) return false;
+    out_local_tm = local;
+    return true;
+}
 
+bool RtcPcf8563::ReadOscillatorSecond(int& second) {
+    // The seconds counter can be tested even when VL says the calendar has
+    // never been set. Reading it preserves VL and every calendar register.
+    uint8_t value = 0;
+    if (ReadReg(kRegSeconds, &value) != ESP_OK) return false;
+    value &= 0x7f;
+    if (value > 0x59 || (value & 0x0f) > 9) return false;
+    second = FromBcd(value);
     return true;
 }
 

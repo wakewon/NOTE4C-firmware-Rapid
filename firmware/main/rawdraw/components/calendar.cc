@@ -3,7 +3,7 @@
  * @brief Calendar grid component implementation
  *
  * Renders a 7x6 monthly calendar with solar term and lunar date labels.
- * Solar terms use fixed-date approximation (±1 day accuracy).
+ * Lunar dates and solar terms follow the Hong Kong Observatory (UTC+8).
  * Lunar month/day names are shown when enabled.
  */
 
@@ -19,34 +19,66 @@
 
 namespace rawdraw {
 
-// ============================================================
-// Solar term lookup table (approximate fixed dates, ±1 day)
-// ============================================================
-
-struct SolarTermEntry {
-    int month;
-    int day;
-    const char* name;
+// Hong Kong Observatory (UTC+8) daily conversion tables, 2000–2050.
+// High nibble = first term's day, low nibble = second term's day minus 16.
+static constexpr uint8_t kSolarTermDays[][12] = {
+    {0x65, 0x43, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2000
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2001
+    {0x54, 0x43, 0x65, 0x54, 0x65, 0x65, 0x77, 0x87, 0x87, 0x87, 0x76, 0x76},  // 2002
+    {0x64, 0x43, 0x65, 0x54, 0x65, 0x66, 0x77, 0x87, 0x87, 0x98, 0x87, 0x76},  // 2003
+    {0x65, 0x43, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2004
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2005
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2006
+    {0x64, 0x43, 0x65, 0x54, 0x65, 0x66, 0x77, 0x87, 0x87, 0x98, 0x87, 0x76},  // 2007
+    {0x65, 0x43, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x76, 0x87, 0x76, 0x75},  // 2008
+    {0x54, 0x42, 0x54, 0x44, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2009
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2010
+    {0x64, 0x43, 0x65, 0x54, 0x65, 0x66, 0x77, 0x87, 0x87, 0x88, 0x87, 0x76},  // 2011
+    {0x65, 0x43, 0x54, 0x44, 0x54, 0x55, 0x76, 0x77, 0x76, 0x87, 0x76, 0x75},  // 2012
+    {0x54, 0x42, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2013
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2014
+    {0x64, 0x43, 0x65, 0x54, 0x65, 0x66, 0x77, 0x87, 0x87, 0x88, 0x86, 0x76},  // 2015
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x76, 0x77, 0x76, 0x87, 0x76, 0x75},  // 2016
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2017
+    {0x54, 0x43, 0x55, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2018
+    {0x54, 0x43, 0x65, 0x54, 0x65, 0x65, 0x77, 0x87, 0x87, 0x88, 0x86, 0x76},  // 2019
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x75},  // 2020
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2021
+    {0x54, 0x43, 0x54, 0x54, 0x55, 0x65, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2022
+    {0x54, 0x43, 0x65, 0x54, 0x65, 0x65, 0x77, 0x87, 0x87, 0x88, 0x86, 0x76},  // 2023
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x65},  // 2024
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2025
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2026
+    {0x54, 0x43, 0x65, 0x54, 0x65, 0x65, 0x77, 0x87, 0x87, 0x87, 0x76, 0x76},  // 2027
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x65},  // 2028
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2029
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2030
+    {0x54, 0x43, 0x65, 0x54, 0x65, 0x65, 0x77, 0x87, 0x87, 0x87, 0x76, 0x76},  // 2031
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x65},  // 2032
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2033
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2034
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2035
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x65},  // 2036
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x75},  // 2037
+    {0x54, 0x42, 0x54, 0x54, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2038
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2039
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x65},  // 2040
+    {0x54, 0x32, 0x54, 0x44, 0x54, 0x55, 0x76, 0x77, 0x76, 0x87, 0x76, 0x75},  // 2041
+    {0x54, 0x42, 0x54, 0x44, 0x55, 0x55, 0x77, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2042
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2043
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x77, 0x76, 0x65},  // 2044
+    {0x54, 0x32, 0x54, 0x43, 0x54, 0x55, 0x76, 0x77, 0x76, 0x87, 0x76, 0x75},  // 2045
+    {0x54, 0x42, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2046
+    {0x54, 0x43, 0x65, 0x54, 0x55, 0x65, 0x77, 0x77, 0x87, 0x87, 0x76, 0x76},  // 2047
+    {0x64, 0x43, 0x54, 0x43, 0x54, 0x54, 0x66, 0x76, 0x76, 0x77, 0x75, 0x65},  // 2048
+    {0x53, 0x32, 0x54, 0x43, 0x54, 0x55, 0x66, 0x76, 0x76, 0x87, 0x76, 0x75},  // 2049
+    {0x54, 0x32, 0x54, 0x44, 0x55, 0x55, 0x76, 0x77, 0x77, 0x87, 0x76, 0x76},  // 2050
 };
-
-// Approximate solar term dates (fixed-day approximation)
-// In reality these shift by ±1 day depending on the year
-static const SolarTermEntry kSolarTerms[] = {
-    { 1,  5, "小寒" }, { 1, 20, "大寒" },
-    { 2,  4, "立春" }, { 2, 19, "雨水" },
-    { 3,  5, "惊蛰" }, { 3, 20, "春分" },
-    { 4,  4, "清明" }, { 4, 20, "谷雨" },
-    { 5,  5, "立夏" }, { 5, 21, "小满" },
-    { 6,  5, "芒种" }, { 6, 21, "夏至" },
-    { 7,  7, "小暑" }, { 7, 23, "大暑" },
-    { 8,  7, "立秋" }, { 8, 23, "处暑" },
-    { 9,  7, "白露" }, { 9, 23, "秋分" },
-    {10,  8, "寒露" }, {10, 23, "霜降" },
-    {11,  7, "立冬" }, {11, 22, "小雪" },
-    {12,  7, "大雪" }, {12, 22, "冬至" },
+static constexpr const char* kSolarTermNames[] = {
+    "小寒", "大寒", "立春", "雨水", "惊蛰", "春分", "清明", "谷雨",
+    "立夏", "小满", "芒种", "夏至", "小暑", "大暑", "立秋", "处暑",
+    "白露", "秋分", "寒露", "霜降", "立冬", "小雪", "大雪", "冬至",
 };
-
-static constexpr int kSolarTermCount = sizeof(kSolarTerms) / sizeof(kSolarTerms[0]);
 
 // Lunar month names (lunar calendar months 1-12)
 static const char* kLunarMonths[] = {
@@ -132,140 +164,66 @@ const char* Calendar::GetLunarDayName(int day) {
     return kLunarDays[day - 1];
 }
 
-const char* Calendar::GetSolarTerm(int month, int day) {
-    for (int i = 0; i < kSolarTermCount; i++) {
-        if (kSolarTerms[i].month == month && kSolarTerms[i].day == day) {
-            return kSolarTerms[i].name;
-        }
-    }
+const char* Calendar::GetSolarTerm(int year, int month, int day) {
+    if (year < 2000 || year > 2050 || month < 1 || month > 12) return nullptr;
+    const uint8_t pair = kSolarTermDays[year - 2000][month - 1];
+    const int index = 2 * (month - 1);
+    if (day == (pair >> 4)) return kSolarTermNames[index];
+    if (day == 16 + (pair & 15)) return kSolarTermNames[index + 1];
     return nullptr;
 }
 
-// ============================================================
-// Proper lunar calendar algorithm (2000-2050)
-// Uses embedded Chinese New Year dates + alternating month sizes.
-// Accuracy: ±1-2 days for lunar day, ±1 month in leap years.
-// ============================================================
-
-// Chinese New Year dates for 2000-2050
-// Format: (month << 8) | day  (day in decimal, NOT hex!)
-static const uint16_t kSpringInfo[] = {
-    0x0205, 0x0118, 0x020C, 0x0201, 0x0116,  // 2000-2004
-    0x0209, 0x011D, 0x0212, 0x0207, 0x011A,  // 2005-2009
-    0x020E, 0x0203, 0x0117, 0x020A, 0x011F,  // 2010-2014
-    0x0213, 0x0208, 0x011C, 0x0210, 0x0205,  // 2015-2019
-    0x0119, 0x020C, 0x0201, 0x0116, 0x020A,  // 2020-2024
-    0x011D, 0x0211, 0x0206, 0x011A, 0x020D,  // 2025-2029
-    0x0203, 0x0117, 0x020B, 0x011F, 0x0213,  // 2030-2034
-    0x0208, 0x011C, 0x020F, 0x0204, 0x0118,  // 2035-2039
-    0x020C, 0x0201, 0x0116, 0x020A, 0x011E,  // 2040-2044
-    0x0211, 0x0206, 0x011A, 0x020E, 0x0202,  // 2045-2049
-    0x0117,                                     // 2050
+// Month lengths and Chinese New Year ordinals from the Hong Kong Observatory's
+// daily conversion tables: https://www.hko.gov.hk/en/gts/time/conversion.htm
+// The preceding lunar year also covers January 2000. Bit 0 is the first
+// chronological month, including an intercalary month when present.
+struct LunarYearInfo {
+    uint16_t long_months;
+    uint8_t new_year_ordinal;
+    uint8_t leap_month;
+};
+static constexpr LunarYearInfo kLunarYears[] = {
+    {0x0749, 47,  0}, {0x0693, 36,  0}, {0x152b, 24,  4}, {0x052b, 43,  0},  // 1999–2002
+    {0x0a5b, 32,  0}, {0x155a, 22,  2}, {0x056a, 40,  0}, {0x1b55, 29,  7},  // 2003–2006
+    {0x0ba4, 49,  0}, {0x0b49, 38,  0}, {0x1a93, 26,  5}, {0x0a95, 45,  0},  // 2007–2010
+    {0x052d, 34,  0}, {0x0aad, 23,  4}, {0x0ab5, 41,  0}, {0x15aa, 31,  9},  // 2011–2014
+    {0x05d2, 50,  0}, {0x0da5, 39,  0}, {0x1d4a, 28,  6}, {0x0d4a, 47,  0},  // 2015–2018
+    {0x0c95, 36,  0}, {0x152e, 25,  4}, {0x0556, 43,  0}, {0x0ab5, 32,  0},  // 2019–2022
+    {0x15b2, 22,  2}, {0x06d2, 41,  0}, {0x0ea5, 29,  6}, {0x0725, 48,  0},  // 2023–2026
+    {0x064b, 37,  0}, {0x0c97, 26,  5}, {0x0cab, 44,  0}, {0x055a, 34,  0},  // 2027–2030
+    {0x0ad6, 23,  3}, {0x0b69, 42,  0}, {0x1752, 31, 11}, {0x0b52, 50,  0},  // 2031–2034
+    {0x0b25, 39,  0}, {0x1a4b, 28,  6}, {0x0a4b, 46,  0}, {0x04ab, 35,  0},  // 2035–2038
+    {0x055b, 24,  5}, {0x05ad, 43,  0}, {0x0b6a, 32,  0}, {0x1b52, 22,  2},  // 2039–2042
+    {0x0d92, 41,  0}, {0x1d25, 30,  7}, {0x0d25, 48,  0}, {0x0a55, 37,  0},  // 2043–2046
+    {0x14ad, 26,  5}, {0x04b6, 45,  0}, {0x05b5, 33,  0}, {0x0daa, 23,  3},  // 2047–2050
 };
 
-static constexpr int kLunarMinYear = 2000;
-static constexpr int kLunarMaxYear = 2050;
-static constexpr int kLunarYearCount = kLunarMaxYear - kLunarMinYear + 1;  // 51
-
-// Tian Gan (天干) and Di Zhi (地支) for year names
 static const char* kTianGan[] = {"甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"};
 static const char* kDiZhi[] = {"子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"};
 
-// Leap month info for 2000-2050 (0 = no leap, 1-12 = which month has leap)
-// Derived from lunardate library validation
-static const uint8_t kLeapMonths[] = {
-    0, 4, 0, 0, 2, 0, 7, 0, 0, 5,  // 2000-2009
-    0, 0, 4, 0, 9, 0, 0, 6, 0, 0,  // 2010-2019
-    4, 0, 0, 2, 0, 6, 0, 0, 5, 0,  // 2020-2029
-    0, 3, 0, 11, 0, 0, 6, 0, 0, 5,  // 2030-2039
-    0, 0, 2, 0, 7, 0, 0, 5, 0, 0,  // 2040-2049
-    3,                                // 2050
-};
-
-static bool IsGregorianLeap(int year) {
-    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-}
-
-static int DaysInGregorianMonth(int year, int month) {
-    static const int d[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (month == 2 && IsGregorianLeap(year)) return 29;
-    return d[month];
-}
-
-// Day-of-year for a Gregorian date
-static int DayOfYear(int year, int month, int day) {
-    int doy = 0;
-    for (int m = 1; m < month; m++) {
-        doy += DaysInGregorianMonth(year, m);
-    }
-    return doy + day;
-}
-
-// Total days in a Gregorian year
-static int DaysInGregorianYear(int year) {
-    return IsGregorianLeap(year) ? 366 : 365;
-}
-
 Calendar::LunarDate Calendar::ToLunarDate(int year, int month, int day) {
-    if (year < kLunarMinYear || year > kLunarMaxYear) return {0, 0, 0, false};
-
-    int idx = year - kLunarMinYear;
-    uint16_t cny = kSpringInfo[idx];
-    int cny_m = (cny >> 8) & 0xff;
-    int cny_d = cny & 0xff;
-
-    int doy = DayOfYear(year, month, day);
-    int cny_doy = DayOfYear(year, cny_m, cny_d);
-
+    if (year < 2000 || year > 2050 || day < 1 || day > DaysInMonth(year, month)) {
+        return {};
+    }
+    int ordinal = day;
+    for (int m = 1; m < month; ++m) ordinal += DaysInMonth(year, m);
     int lunar_year = year;
-    int days_since_cny;
-
-    if (doy < cny_doy) {
-        // Before CNY, belongs to previous lunar year
-        if (year <= kLunarMinYear) return {0, 0, 0, false};
-        lunar_year = year - 1;
-        uint16_t prev_cny = kSpringInfo[idx - 1];
-        int prev_cny_m = (prev_cny >> 8) & 0xff;
-        int prev_cny_d = prev_cny & 0xff;
-        int prev_cny_doy = DayOfYear(year - 1, prev_cny_m, prev_cny_d);
-        int prev_year_days = DaysInGregorianYear(year - 1);
-        days_since_cny = (prev_year_days - prev_cny_doy) + doy;
-    } else {
-        days_since_cny = doy - cny_doy;
+    if (ordinal < kLunarYears[year - 1999].new_year_ordinal) {
+        --lunar_year;
+        ordinal += IsLeap(lunar_year) ? 366 : 365;
     }
-
-    // Walk through lunar months using alternating 30/29 pattern
-    int lunar_month = 1;
-    int leap_month = (lunar_year >= kLunarMinYear && lunar_year <= kLunarMaxYear)
-        ? kLeapMonths[lunar_year - kLunarMinYear] : 0;
-
-    while (lunar_month <= 12) {
-        // Alternating: odd months = 30, even = 29
-        int days_in_month = (lunar_month % 2 == 1) ? 30 : 29;
-
-        if (days_since_cny < days_in_month) {
-            return {lunar_year, lunar_month, days_since_cny + 1, false};
+    const auto& info = kLunarYears[lunar_year - 1999];
+    int offset = ordinal - info.new_year_ordinal;
+    for (int index = 0; index < (info.leap_month ? 13 : 12); ++index) {
+        const int length = 29 + ((info.long_months >> index) & 1);
+        if (offset < length) {
+            const bool after_intercalation = info.leap_month && index >= info.leap_month;
+            const int lunar_month = index + 1 - after_intercalation;
+            return {lunar_year, lunar_month, offset + 1, after_intercalation && index == info.leap_month};
         }
-        days_since_cny -= days_in_month;
-
-        // Check for leap month
-        if (leap_month == lunar_month) {
-            int leap_days = 29;  // Default 29 days for leap month
-            if (days_since_cny < leap_days) {
-                return {lunar_year, lunar_month, days_since_cny + 1, true};
-            }
-            days_since_cny -= leap_days;
-        }
-
-        lunar_month++;
+        offset -= length;
     }
-
-    // If we still have days left (shouldn't happen with correct data), clamp
-    if (lunar_month > 12) {
-        return {lunar_year, 12, 1, false};
-    }
-
-    return {lunar_year, lunar_month, days_since_cny + 1, false};
+    return {};
 }
 
 const char* Calendar::GetLunarYearName(int year) {
@@ -695,7 +653,7 @@ void Calendar::DrawGrid(uint8_t* fb, int width, int y) const {
         const char* holiday = nullptr;
         const char* makeup_label = nullptr;
         if (is_current_month) {
-            solar_term = GetSolarTerm(month_, display_day);
+            solar_term = GetSolarTerm(year_, month_, display_day);
             for (int h = 0; h < kHolidayCount; h++) {
                 if (kHolidays[h].month == month_ && kHolidays[h].day == display_day) {
                     holiday = kHolidays[h].name;
@@ -795,7 +753,7 @@ void Calendar::DrawBottomInfo(uint8_t* fb, int width, int y) const {
 
         // Add lunar date
         LunarDate ld = ToLunarDate(today_year_, today_month_, today_day_);
-        const char* year_name = GetLunarYearName(today_year_);
+        const char* year_name = GetLunarYearName(ld.lunar_year);
         int extra_len = snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf),
                                  " %s年%s%s", year_name, GetLunarMonthName(ld.lunar_month), GetLunarDayName(ld.lunar_day));
         (void)extra_len;

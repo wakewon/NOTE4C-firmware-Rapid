@@ -1,8 +1,32 @@
 # Youn Ink Four Color
 
-这是一个面向 ESP32-S3 墨水屏设备的个人 AI 助手项目。当前主线由三部分组成：ESP32 固件、Python 后端服务、以及图片/待办/设备管理页面。
+本项目为 ESP32-S3 四色墨水屏提供离线日程簿、相册和设备自带的手机管理网页。电脑上的 Python 语音中转可单独试用。设备端录音备忘、云端转写及朗读的接入方案见[语音备忘说明](docs/voice-memo-options.md)。
 
-项目重点不是一个通用 npm 包，而是一套可以真实运行在墨水屏设备上的系统：语音对话、TTS 播放、待办同步、天气/新闻/日历/电子书/相册页面、AP 传图、OTA 固件管理，以及适配四色屏的 RawDraw UI。
+## 日程簿
+
+NOTE4C 默认在 400 × 300 墨水屏上显示日程。日视图用红色大日期和黄色清单标题组织当天待办，全日事项排在最前。周视图从周一开始，红色通栏标出今天，黄色日期栏与右侧任务逐行对应。月视图以黄底标出周末，格内数字表示未完成项数，勾号表示当日事项已全部完成。任务保存在设备上，三个视图均可离线使用。
+
+正文使用 GNU Unifont 的点阵字形，中文占 16 × 16 像素，半宽字符占 8 × 16 像素。大号日期用单独绘制的 9 × 14 数字点阵作整数倍放大。下图由固件绘图代码和同一份字库生成。
+
+![同一组示例待办的日、周、月视图](docs/planner-preview.png)
+
+| 设备操作 | 功能 |
+| --- | --- |
+| 短按 BOOT | 在日、周、月之间切换，记住上次使用的视图 |
+| 短按上键或下键 | 向前或向后翻一天、一周或一个月 |
+| 日视图长按上键 | 进入或退出任务选择；用上、下键选任务，短按 BOOT 勾选或撤销完成 |
+| 长按下键 | 打开桌面菜单，短按上下键选择，BOOT 确认，再长按下键收起 |
+| 长按 BOOT | 在桌面打开网页管理，使用屏上地址，长按 BOOT 返回 |
+| 设置中长按上键 | 回到所选桌面 |
+| 同时长按上下键 | 打开 Wi-Fi 配网页面，也可从设置里选择「网络配网」 |
+
+菜单里选择「日程簿」或「相册」后立即显示，重启和休眠唤醒都记住这次选择。相册中短按上下键翻图，短按 BOOT 切换全屏。设备深睡时，短按下键向后翻页，短按 BOOT 切换视图或全屏。按住下键唤醒可直接打开桌面菜单，按住 BOOT 唤醒可直接进入网页管理。
+
+![设备全刷完成后读回的桌面菜单，当前待机桌面为日程簿](docs/desktop-menu.png)
+
+打开「网页管理」后，设备已连 Wi-Fi 时会显示局域网地址，手机连接同一网络即可访问。没有 Wi-Fi 连接时，按屏上的信息连接临时热点并打开 [本机管理页](http://192.168.4.1/)。首页可进入相册或日程。日程页支持新增、编辑、删除任务，以及用手机校时。退出网页管理会关闭临时服务，先前在设置中开启的局域网服务继续运行。设备使用 UTC+8，可保存 96 项任务，标题上限为 120 个 UTF-8 字节。
+
+电池供电时，日程桌面空闲 45 秒且屏幕刷新结束后进入休眠。休眠前回到当前日期并保留所选视图；时钟有效时会安排下一次本地午夜更新。日程模式暂停相册轮播唤醒。可在设置中单独开启定时联网校时。切换或翻页后，面板会先快刷，再恢复黑、白、红、黄原色。
 
 ## 2BP 四色图像链路
 
@@ -12,110 +36,17 @@
 
 ## 当前状态
 
-- 后端已经切换为 `server/` 下的 Python 服务，根目录旧 Node `scripts/` 已删除。
+- 设备自行提供相册及待办网页。局域网语音中转位于 `server/voice_bridge.py`，使用 Python 标准库。
 - 固件主界面使用 RawDraw 渲染，默认按四色屏设计，同时保留 1bpp 黑白屏兼容。
 - 主题暂时只保留一个默认视觉方向：偏任天堂感的四色主题，强调红、黄、黑、白的语义使用。
 - 图片传输支持 1bpp 黑白与 2bpp 四色 BWRY 两种格式。
 - 根目录 `.gitignore` 已排除构建产物、日志、pid、数据库、本地配置和密钥文件。
 
-## 目录结构
+## 手机网页与语音中转
 
-```text
-.
-├── firmware/        ESP32-IDF 固件，RawDraw UI、页面渲染、屏幕驱动、AP 传图
-├── server/          Python 后端，WebSocket 对话、TTS、Discovery、图片推送、OTA API
-├── frontend/        管理前端源码，使用独立的 package/pnpm 工作流
-├── docs/            历史设计文档和实现记录
-├── documents/       项目资料
-└── package.json     仅保留仓库级辅助命令，不再作为旧 Node 服务入口
-```
+手机管理使用设备显示的 HTTP 地址。进入首页后，点「相册传图」选照片、预览四色效果、上传或管理相册；点「日程待办」编辑设备上的日程。电脑也可以从同一网络访问。需要从 NAS 或脚本传输时，请查阅[设备端 HTTP API](docs/LAN_PHOTO_PUSH_API.md)。
 
-注意：`firmware/scripts/` 和 `frontend/scripts/` 仍然有用，分别属于固件工具和前端工具；删除的是根目录历史遗留的 `scripts/`。
-
-## 后端服务
-
-后端入口是 `server/llmserve.py`，推荐通过 `server/start.sh` 管理。服务默认端口：
-
-| 端口 | 协议 | 用途 |
-| --- | --- | --- |
-| `9001` | WebSocket | ESP32 语音、LLM、TTS、同步消息 |
-| `8766` | UDP | 设备发现 |
-| `8766` | HTTP | 图片推送、设备图片管理、OTA API |
-| `8090` | HTTP | 独立管理服务，可选 |
-
-### 安装依赖
-
-```bash
-cd server
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 启动服务
-
-```bash
-export DASHSCOPE_API_KEY=你的百炼APIKey
-cd server
-./start.sh start
-```
-
-常用命令：
-
-```bash
-cd server
-./start.sh status
-./start.sh logs
-./start.sh restart
-./start.sh stop
-```
-
-也可以从仓库根目录调用：
-
-```bash
-npm run server:start
-npm run server:status
-npm run server:logs
-```
-
-### 本地模拟设备
-
-```bash
-cd server
-python3 mock_client.py --server ws://127.0.0.1:9001
-```
-
-## 图片和设备管理
-
-图片 HTTP API 由 `server/push_image.py` 挂到 `8766` 端口。它支持：
-
-- 上传图片文件并转换后推送到设备。
-- 选择 `1bpp` 黑白格式或 `2bpp` 四色 BWRY 格式。
-- 查询设备图片列表。
-- 删除设备图片。
-- 上传固件并提供 OTA 下载。
-
-常用接口：
-
-```bash
-curl http://localhost:8766/api/status
-curl http://localhost:8766/api/images
-```
-
-上传图片示例：
-
-```bash
-curl -X POST http://localhost:8766/api/upload_image \
-  -F "image=@/path/to/photo.jpg" \
-  -F "format=bwry2bpp" \
-  -F "title=照片标题"
-```
-
-设备进入 AP 传图模式后，手机连接设备热点并访问：
-
-```text
-http://192.168.4.1
-```
+语音中转是独立的可选程序。macOS 和 Windows 用户可安装 Python 3.10 或以上，设置配对口令和 DeepSeek 凭据，在电脑上试用 WAV 转文字与文本朗读。配置和启动命令见[跨平台语音中转指南](docs/voice-memo-options.md)。设备自带的网页目前管理相册和待办。
 
 ## 固件
 
@@ -345,22 +276,6 @@ Note4C 四色屏默认启用面板厂商 `epaper_refresh_demo` 提供的黑/黄�
 - 快速切换 Overlay：用于页面间快速跳转。
 
 四色屏主题层通过语义样式绘制组件，不建议在业务页面里继续新增裸 `RED/YELLOW/BLACK/WHITE`。新增 UI 时优先使用 RawDraw 组件和 theme token。
-
-## 环境变量
-
-常用后端环境变量：
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `DASHSCOPE_API_KEY` | 无 | 百炼 API Key，启动后端必需 |
-| `LISTEN_HOST` | `0.0.0.0` | WebSocket 监听地址 |
-| `LISTEN_PORT` | `9001` | WebSocket 端口 |
-| `DISCOVERY_PORT` | `8766` | UDP 发现端口 |
-| `PUSH_IMAGE_PORT` | `8766` | 图片/OTA HTTP API 端口 |
-| `TTS_WS_CHUNK_BYTES` | `8000` | TTS 推送分片大小 |
-| `TTS_WS_CHUNK_GAP_SEC` | `0.01` | TTS 分片发送间隔 |
-
-不要提交 `.env`、数据库、日志、pid、构建目录和固件产物。
 
 ## Git 提交范围
 

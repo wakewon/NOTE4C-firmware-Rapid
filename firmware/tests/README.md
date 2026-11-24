@@ -31,3 +31,16 @@ verify that credentials survive reboot. The device obtains the household
 address and gateway via DHCP; the router need not use `192.168.0.1`.
 The configuration hotspot uses `192.168.4.1`; same-subnet AP/STA conflicts
 and WPA3/router-specific compatibility are not addressed by these tests.
+
+## Planner regression checks
+
+From `firmware/`, build the calendar and storage tests with C++20. Each test
+uses a private temporary directory and restarts the in-memory store between
+persistence checks.
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
+  -DPLANNER_DIRECTORY='"."' -I main tests/planner_test.cc \
+  main/common/planner.cc main/common/planner_store.cc -o /tmp/note4c_planner_test
+/tmp/note4c_planner_test
+```

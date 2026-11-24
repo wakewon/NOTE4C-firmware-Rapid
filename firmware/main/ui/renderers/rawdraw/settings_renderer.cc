@@ -541,7 +541,7 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
 
     char page_counter[24];
     snprintf(page_counter, sizeof(page_counter), "%d/%d", current_section_pos + 1, tab_count);
-    DrawKeyHints(fb, width, height, font_, "UP/DN 选择   BOOT 确认   长按UP 返回",
+    DrawKeyHints(fb, width, height, font_, "上下选择  BOOT确认  长按上返回  长按下菜单",
                  page_counter, ink);
 
     const int64_t now = esp_timer_get_time();

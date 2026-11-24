@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 // Debounced view of the charger's CHRG/FULL outputs.
@@ -77,9 +78,10 @@ private:
 
     std::atomic<uint32_t> snapshot_{0};
     std::atomic<bool> configured_{false};
-    std::atomic<bool> sampler_stop_requested_{false};
     std::atomic<bool> low_power_cadence_{false};
     TaskHandle_t sampler_task_ = nullptr;
+    StaticSemaphore_t sampler_stopped_storage_{};
+    SemaphoreHandle_t sampler_stopped_ = nullptr;
 
     static constexpr int kPowerPresentHoldMs = 1000;
     static constexpr int kStableHighMs = 400;

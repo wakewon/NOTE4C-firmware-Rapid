@@ -32,8 +32,7 @@ public:
 private:
     void DrawTitleBar(uint8_t* fb, int width);
     void RefreshData();
-    static const char* GetLunarMonthName(int month);
-    static const char* GetLunarDayName(int day);
+    void UpdateDateFields();
 
     const lv_font_t* font_;
     const lv_font_t* title_font_;
@@ -45,7 +44,6 @@ private:
     int weekday_ = 0;
     struct tm tm_{};
     Calendar::LunarDate lunar_{};
-    const char* lunar_year_name_ = "";
     const char* solar_term_ = nullptr;
     const char** yi_ = nullptr;
     const char** ji_ = nullptr;
