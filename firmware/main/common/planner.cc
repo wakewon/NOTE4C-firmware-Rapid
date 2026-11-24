@@ -55,6 +55,13 @@ bool ValidTask(const Task& task) {
     if (!ValidDate(task.date) || task.minutes < -1 || task.minutes >= 1440 ||
         task.title.empty() || task.title.size() > kMaxTitleBytes ||
         task.title.find_first_not_of(' ') == std::string::npos) return false;
+    if (task.end_date == 0) {
+        if (task.end_minutes != -1) return false;
+    } else if (!ValidDate(task.end_date) || task.minutes < 0 || task.end_minutes < 0 ||
+               task.end_minutes >= 1440 || task.end_date < task.date ||
+               (task.end_date == task.date && task.end_minutes <= task.minutes)) {
+        return false;
+    }
 
     // Keep the display's UTF-8 decoder on complete, printable scalar values.
     for (size_t i = 0; i < task.title.size();) {
@@ -72,5 +79,23 @@ bool ValidTask(const Task& task) {
         }
     }
     return true;
+}
+
+bool IntersectsDates(const Task& task, int first, int last) {
+    if (first <= 0 || last < first || task.date > last) return false;
+    return task.date >= first || task.end_date > first ||
+           (task.end_date == first && task.end_minutes > 0);
+}
+
+std::vector<const Task*> TasksOnDate(const std::vector<Task>& tasks, int date) {
+    std::vector<const Task*> day;
+    for (const auto& task : tasks) {
+        if (task.date > date) break;
+        if (IntersectsDates(task, date, date)) day.push_back(&task);
+    }
+    // All-day items precede carryovers from the preceding night, then items
+    // starting today retain their actual start-time and stable ID order.
+    std::stable_partition(day.begin(), day.end(), [](const Task* t) { return t->minutes < 0; });
+    return day;
 }
 }  // namespace planner

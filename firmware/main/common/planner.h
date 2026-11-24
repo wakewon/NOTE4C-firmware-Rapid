@@ -14,11 +14,15 @@ struct Task {
     int minutes = -1;
     std::string title;
     bool done = false;
-    uint32_t source_memo = 0;  // A confirmed memo generates at most one live task.
+    uint32_t source_memo = 0;  // Nonzero for items created together from one dictation.
+    int end_date = 0;          // Local date and minute of the exclusive interval end.
+    int end_minutes = -1;      // No end date/time for a point reminder or all-day task.
+    bool reminded = false;
 };
 
 constexpr size_t kMaxTasks = 96;
 constexpr size_t kMaxTitleBytes = 120;
+constexpr size_t kMaxMemoTasks = 4;
 bool ValidDate(int date);
 int DaysInMonth(int year, int month);
 int Weekday(int date);  // Monday = 0
@@ -26,6 +30,9 @@ int MondayOfWeek(int date);
 int AddDays(int date, int days);
 int AddMonths(int date, int months);
 bool ValidTask(const Task& task);
+bool IntersectsDates(const Task& task, int first, int last);
+// The input snapshot is sorted by the store. Pointers borrow from that snapshot.
+std::vector<const Task*> TasksOnDate(const std::vector<Task>& tasks, int date);
 
 // Read a consistent snapshot sorted by date, time and ID. Reading is lazy:
 // other firmware screens do not open the planner files at boot.
@@ -39,5 +46,9 @@ enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
 // expected_revision protects a browser edit from overwriting intervening
 // changes on another phone or the device itself.
 Result ChangeTask(Operation operation, const Task& task, uint32_t expected_revision);
+Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks);
+// Persist delivery only for this exact reminder. Edits or completion during
+// playback must not acknowledge a replacement. Repeating a delivery is idempotent.
+Result MarkReminded(const Task& expected);
 
 }  // namespace planner

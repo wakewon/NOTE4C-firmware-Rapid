@@ -22,7 +22,8 @@ namespace {
 constexpr const char* kSlots[] = {PLANNER_DIRECTORY "/planner-a.idx", PLANNER_DIRECTORY "/planner-b.idx"};
 constexpr uint32_t kMagic = 0x314e4c50;  // PLN1, little-endian
 constexpr uint32_t kVoiceMagic = 0x324e4c50;  // PLN2 adds the source memo ID.
-constexpr size_t kMaxBytes = 16 + kMaxTasks * (16 + kMaxTitleBytes);
+constexpr uint32_t kIntervalMagic = 0x334e4c50;  // PLN3 adds end time and a delivery flag.
+constexpr size_t kMaxBytes = 16 + kMaxTasks * (22 + kMaxTitleBytes);
 struct Snapshot {
     uint32_t revision = 0;
     std::vector<Task> tasks;
@@ -78,24 +79,33 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
     const uint8_t* tail = end;
     if (Checksum(pos, size - 4) != Take(tail, 4)) return SlotState::Damaged;
     const auto magic = Take(pos, 4);
-    if (magic != kMagic && magic != kVoiceMagic) return SlotState::Damaged;
+    if (magic != kMagic && magic != kVoiceMagic && magic != kIntervalMagic) return SlotState::Damaged;
     snapshot.revision = Take(pos, 4);
     const size_t count = Take(pos, 2);
     if (!snapshot.revision || count > kMaxTasks) return SlotState::Damaged;
     snapshot.tasks.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        if (end - pos < (magic == kVoiceMagic ? 16 : 12)) return SlotState::Damaged;
+        const int fixed_bytes = magic == kIntervalMagic ? 22 : (magic == kVoiceMagic ? 16 : 12);
+        if (end - pos < fixed_bytes) return SlotState::Damaged;
         Task task;
         task.id = Take(pos, 4);
-        if (magic == kVoiceMagic) task.source_memo = Take(pos, 4);
+        if (magic != kMagic) task.source_memo = Take(pos, 4);
         const uint32_t date = Take(pos, 4);
         task.minutes = int(Take(pos, 2)) - 1;
-        const unsigned done = Take(pos, 1);
+        if (magic == kIntervalMagic) {
+            const uint32_t end_date = Take(pos, 4);
+            if (end_date > 99991231) return SlotState::Damaged;
+            task.end_date = static_cast<int>(end_date);
+            task.end_minutes = int(Take(pos, 2)) - 1;
+        }
+        const unsigned flags = Take(pos, 1);
         const size_t length = Take(pos, 1);
-        if (!task.id || task.id > snapshot.revision || date > 99991231 || done > 1 ||
+        if (!task.id || task.id > snapshot.revision || date > 99991231 ||
+            flags > (magic == kIntervalMagic ? 3u : 1u) ||
             length > size_t(end - pos) || length > kMaxTitleBytes) return SlotState::Damaged;
         task.date = int(date);
-        task.done = done;
+        task.done = flags & 1;
+        task.reminded = flags & 2;
         task.title.assign(reinterpret_cast<const char*>(pos), length);
         pos += length;
         if (!ValidTask(task)) return SlotState::Damaged;
@@ -130,15 +140,21 @@ bool Save(const Snapshot& snapshot) {
     std::vector<uint8_t> data;
     const bool has_voice = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.source_memo != 0; });
-    Put(data, has_voice ? kVoiceMagic : kMagic, 4);
+    const bool extended = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+        [](const Task& t) { return t.end_date || t.reminded; });
+    Put(data, extended ? kIntervalMagic : (has_voice ? kVoiceMagic : kMagic), 4);
     Put(data, snapshot.revision, 4);
     Put(data, snapshot.tasks.size(), 2);
     for (const Task& task : snapshot.tasks) {
         Put(data, task.id, 4);
-        if (has_voice) Put(data, task.source_memo, 4);
+        if (extended || has_voice) Put(data, task.source_memo, 4);
         Put(data, task.date, 4);
         Put(data, task.minutes + 1, 2);
-        Put(data, task.done, 1);
+        if (extended) {
+            Put(data, task.end_date, 4);
+            Put(data, task.end_minutes + 1, 2);
+        }
+        Put(data, unsigned(task.done) | (unsigned(task.reminded) << 1), 1);
         Put(data, task.title.size(), 1);
         data.insert(data.end(), task.title.begin(), task.title.end());
     }
@@ -158,6 +174,21 @@ bool Save(const Snapshot& snapshot) {
     if (ok) active_slot = slot;
     else remove(temporary);
     return ok;
+}
+
+bool SameReminder(const Task& a, const Task& b) {
+    return a.title == b.title && a.date == b.date && a.minutes == b.minutes &&
+           a.end_date == b.end_date && a.end_minutes == b.end_minutes;
+}
+
+Result Install(Snapshot& next) {
+    std::sort(next.tasks.begin(), next.tasks.end(), [](const Task& a, const Task& b) {
+        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
+    });
+    if (!Save(next)) return Result::StorageError;
+    current = std::move(next);
+    published_revision.store(current.revision);
+    return Result::Saved;
 }
 
 Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) {
@@ -180,6 +211,7 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
         if (next.tasks.size() >= kMaxTasks) return Result::Full;
         next.tasks.push_back(task);
         next.tasks.back().id = next.revision;
+        next.tasks.back().reminded = false;
     } else {
         auto it = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.id == task.id; });
         if (it == next.tasks.end()) return Result::Missing;
@@ -189,20 +221,15 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
             if (it->done == task.done) return Result::Saved;
             it->done = task.done;
         } else {
-            if (it->title == task.title && it->date == task.date && it->minutes == task.minutes &&
-                it->done == task.done) return Result::Saved;
+            if (SameReminder(*it, task) && it->done == task.done) return Result::Saved;
             const uint32_t source = it->source_memo;
+            const bool reminded = it->reminded && it->date == task.date && it->minutes == task.minutes;
             *it = task;
             it->source_memo = source;
+            it->reminded = reminded;
         }
     }
-    std::sort(next.tasks.begin(), next.tasks.end(), [](const Task& a, const Task& b) {
-        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
-    });
-    if (!Save(next)) return Result::StorageError;
-    current = std::move(next);
-    published_revision.store(current.revision);
-    return Result::Saved;
+    return Install(next);
 }
 }  // namespace
 
@@ -227,5 +254,39 @@ bool SetDone(uint32_t id, bool done) {
 
 Result ChangeTask(Operation op, const Task& task, uint32_t expected_revision) {
     return Apply(op, task, &expected_revision);
+}
+
+Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks) {
+    if (!source_memo || tasks.empty() || tasks.size() > kMaxMemoTasks ||
+        !std::all_of(tasks.begin(), tasks.end(), ValidTask)) return Result::Invalid;
+    std::lock_guard lock(mutex);
+    if (!Load()) return Result::StorageError;
+    if (std::any_of(current.tasks.begin(), current.tasks.end(),
+            [source_memo](const Task& t) { return t.source_memo == source_memo; })) return Result::Saved;
+    if (current.tasks.size() + tasks.size() > kMaxTasks) return Result::Full;
+    if (tasks.size() > UINT32_MAX - current.revision) return Result::StorageError;
+    Snapshot next = current;
+    for (const auto& task : tasks) {
+        auto& added = next.tasks.emplace_back(task);
+        added.source_memo = source_memo;
+        added.id = ++next.revision;
+        added.done = added.reminded = false;
+    }
+    return Install(next);
+}
+
+Result MarkReminded(const Task& expected) {
+    std::lock_guard lock(mutex);
+    if (!Load()) return Result::StorageError;
+    auto it = std::find_if(current.tasks.begin(), current.tasks.end(),
+        [&](const Task& t) { return t.id == expected.id; });
+    if (it == current.tasks.end()) return Result::Missing;
+    if (it->done || it->minutes < 0 || !SameReminder(*it, expected)) return Result::Conflict;
+    if (it->reminded) return Result::Saved;
+    if (current.revision == UINT32_MAX) return Result::StorageError;
+    Snapshot next = current;
+    next.tasks[it - current.tasks.begin()].reminded = true;
+    ++next.revision;
+    return Install(next);
 }
 }  // namespace planner

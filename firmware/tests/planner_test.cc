@@ -98,11 +98,77 @@ static void TestVoiceMigration() {
     assert(chdir("..") == 0);
 }
 
+static void TestIntervalsAndDelivery() {
+    const Task night{0, 20261231, 22 * 60, "夜班", false, 0, 20270101, 6 * 60};
+    const Task check{0, 20270101, 2 * 60, "巡检"};
+    const Task all_day{0, 20270101, -1, "元旦"};
+    assert(ValidTask(night) && IntersectsDates(night, 20261231, 20261231));
+    assert(IntersectsDates(night, 20270101, 20270131));
+    assert(!IntersectsDates(night, 20270102, 20270102));
+    Task midnight = night;
+    midnight.end_minutes = 0;
+    assert(ValidTask(midnight) && !IntersectsDates(midnight, 20270101, 20270101));
+    for (const Task& bad : std::vector<Task>{
+             {0,20261231,-1,"全天无终点",false,0,20270101,0},
+             {0,20261231,120,"起止相同",false,0,20261231,120},
+             {0,20261231,120,"结束过早",false,0,20261230,120},
+             {0,20261231,120,"结束日期错误",false,0,20260229,120},
+             {0,20261231,120,"结束时刻错误",false,0,20270101,1440},
+             {0,20261231,120,"缺少结束日期",false,0,0,1}}) assert(!ValidTask(bad));
+
+    assert(std::filesystem::create_directory("intervals") && chdir("intervals") == 0);
+    assert(AddMemoTasks(123, {night,check}) == Result::Saved);
+    assert(AddMemoTasks(123, {night,check}) == Result::Saved && Revision() == 2);
+    assert(ChangeTask(Operation::Add, all_day, 2) == Result::Saved);
+    std::vector<Task> tasks;
+    assert(ReadTasks(tasks) && tasks.size() == 3);
+    auto day = TasksOnDate(tasks, 20270101);
+    assert(day.size() == 3 && day[0]->title == all_day.title && day[1]->title == night.title &&
+           day[2]->title == check.title && day[1]->id != day[2]->id);
+    Task before = *day[1];
+    Task edited = before;
+    edited.title = "调整后的夜班";
+    assert(ChangeTask(Operation::Edit, edited, 3) == Result::Saved);
+    assert(MarkReminded(before) == Result::Conflict && MarkReminded(*day[0]) == Result::Conflict);
+    assert(MarkReminded(edited) == Result::Saved && Revision() == 5);
+    assert(MarkReminded(edited) == Result::Saved && Revision() == 5);
+    edited.end_minutes = 7 * 60;
+    assert(ChangeTask(Operation::Edit, edited, 5) == Result::Saved);
+    assert(ReadTasks(tasks) && tasks.front().reminded);
+    edited.minutes += 15;
+    assert(ChangeTask(Operation::Edit, edited, 6) == Result::Saved);
+    assert(ReadTasks(tasks) && !tasks.front().reminded);
+    // A failed commit must not deliver an alarm or publish part of a group.
+    assert(std::filesystem::create_directory("planner-new.idx"));
+    assert(MarkReminded(edited) == Result::StorageError);
+    assert(AddMemoTasks(456, {night,check}) == Result::StorageError);
+    assert(ReadTasks(tasks) && tasks.size() == 3 && !tasks.front().reminded && Revision() == 7);
+    assert(std::filesystem::remove("planner-new.idx"));
+    assert(MarkReminded(edited) == Result::Saved);
+    assert(ChangeTask(Operation::Remove, edited, 8) == Result::Saved);
+    assert(AddMemoTasks(123, {night,check}) == Result::Saved && Revision() == 9);
+    assert(ReadTasks(tasks) && tasks.size() == 2);
+    const Task point = tasks.back();
+    assert(point.title == check.title && point.source_memo == 123 && !point.reminded);
+    assert(MarkReminded(point) == Result::Saved);
+    assert(AddMemoTasks(456, {night,check}) == Result::Saved);
+    assert(chdir("..") == 0);
+}
+
 int main() {
     TestDatesAndText();
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
     TestVoiceMigration();
+    Reboot(TestIntervalsAndDelivery);
+    Reboot([] {
+        assert(chdir("intervals") == 0);
+        std::vector<Task> tasks;
+        assert(ReadTasks(tasks) && tasks.size() == 4 && Revision() == 12);
+        assert(tasks.front().end_date == 20270101 && tasks.front().end_minutes == 360);
+        assert(!tasks.front().reminded && tasks[2].source_memo == 123 && tasks[2].reminded);
+        assert(tasks.back().source_memo == 456 && !tasks.back().reminded);
+    });
     Reboot([] {
         std::vector<Task> tasks;
         uint32_t revision = 42;
@@ -156,7 +222,9 @@ int main() {
     std::filesystem::remove("planner-b.idx");
     Reboot([] {
         Task input{0, 20261124, -1, "测试", false};
-        for (uint32_t i = 0; i < kMaxTasks; ++i) assert(ChangeTask(Operation::Add, input, i) == Result::Saved);
+        for (uint32_t i = 0; i < kMaxTasks - 1; ++i) assert(ChangeTask(Operation::Add, input, i) == Result::Saved);
+        assert(AddMemoTasks(1, {input,input}) == Result::Full && Revision() == kMaxTasks - 1);
+        assert(ChangeTask(Operation::Add, input, kMaxTasks - 1) == Result::Saved);
         assert(ChangeTask(Operation::Add, input, kMaxTasks) == Result::Full);
     });
     assert(chdir("/") == 0);
