@@ -1,0 +1,14 @@
+#pragma once
+
+#include <string_view>
+
+#include "voice_provider.h"
+
+namespace voice::contract {
+constexpr size_t kMaxTranscriptBytes = 4096;
+bool ValidText(std::string_view text, size_t max_bytes);
+bool ValidWav(const uint8_t* wav, size_t size);
+std::string JsonString(std::string_view text);
+bool ParseTranscript(const std::string& body, std::string& transcript);
+bool ParseTaskResponse(const std::string& body, planner::Task& task, std::string& error);
+}  // namespace voice::contract

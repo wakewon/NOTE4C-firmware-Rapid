@@ -223,6 +223,7 @@ const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
         case RawDrawPageId::Log:      return "日志";
         case RawDrawPageId::YearProgress: return "年度进度";
         case RawDrawPageId::Calendar:   return "日历";
+        case RawDrawPageId::VoiceMemos: return "语音备忘";
         case RawDrawPageId::FontDebug:  return "对齐测试";
         case RawDrawPageId::FontMetrics: return "字体指标";
         case RawDrawPageId::APTransfer:
@@ -261,10 +262,14 @@ RawDrawUiManager::RawDrawUiManager(bool planner_home)
     log_renderer_ = std::make_unique<rawdraw::LogRenderer>();
     yearprogress_renderer_ = std::make_unique<rawdraw::YearProgressRenderer>();
     calendar_renderer_ = std::make_unique<rawdraw::CalendarRenderer>();
+    memo_renderer_ = std::make_unique<rawdraw::VoiceMemoRenderer>();
     font_debug_renderer_ = std::make_unique<rawdraw::FontDebugRenderer>();
     font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
     ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
+    ap_transfer_server_->SetHotspotPasswordCallback([this](const std::string& password) {
+        ap_transfer_renderer_->SetHotspotPassword(password);
+    });
     ap_transfer_server_->SetStateCallback(
         [this](rawdraw::ApTransferServer::ServerState state, const std::string& message) {
             if (!ap_transfer_renderer_) return;
@@ -601,6 +606,7 @@ rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) 
         case RawDrawPageId::Log:      return log_renderer_.get();
         case RawDrawPageId::YearProgress: return yearprogress_renderer_.get();
         case RawDrawPageId::Calendar:   return calendar_renderer_.get();
+        case RawDrawPageId::VoiceMemos: return memo_renderer_.get();
         case RawDrawPageId::FontDebug:  return font_debug_renderer_.get();
         case RawDrawPageId::FontMetrics: return font_metrics_renderer_.get();
         case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
@@ -618,6 +624,7 @@ bool RawDrawUiManager::IsInteractivePage(RawDrawPageId page) {
 }
 
 void RawDrawUiManager::SetCurrentPageId(RawDrawPageId page) {
+    if (current_page_ == RawDrawPageId::VoiceMemos && page != current_page_) memo_renderer_->Leave();
     current_page_ = page;
     // Menus and service pages are what the black/yellow fast refresh redraws,
     // so they are drawn on yellow paper; photos keep the runtime theme. Every
@@ -635,7 +642,7 @@ bool RawDrawUiManager::HasGlobalChrome() const {
     const bool ebook_portrait_reader =
         current_page_ == RawDrawPageId::Ebook &&
         ebook_renderer_ && ebook_renderer_->IsPortraitReader();
-    return current_page_ != RawDrawPageId::Calendar && !gallery_fullscreen && !ebook_portrait_reader;
+    return current_page_ != RawDrawPageId::Calendar && current_page_ != RawDrawPageId::VoiceMemos && !gallery_fullscreen && !ebook_portrait_reader;
 }
 
 PersistentDisplayContract RawDrawUiManager::GetCurrentPersistentDisplayContract() const {
@@ -972,12 +979,15 @@ bool RawDrawUiManager::TryDisplayCurrentPhotoRaw4Color() {
     return shown;
 }
 
-void RawDrawUiManager::StartApTransferMode() {
+void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
     if (!ap_transfer_server_ || !ap_transfer_renderer_) return;
     auto& wifi = WifiManager::GetInstance();
     const std::string station_ip = wifi.IsConnected() ? wifi.GetIpAddress() : "";
-    const bool use_lan = !station_ip.empty() && station_ip != "0.0.0.0";
-    if (!use_lan && IsLanHttpServerRunning()) StopLanHttpServer();
+    const bool use_lan = !force_hotspot && !station_ip.empty() && station_ip != "0.0.0.0";
+    if (!use_lan && IsLanHttpServerRunning()) {
+        ap_transfer_server_->Stop();
+        management_started_lan_ = false;
+    }
 
     if (use_lan) {
         const bool was_running = IsLanHttpServerRunning();
@@ -991,7 +1001,7 @@ void RawDrawUiManager::StartApTransferMode() {
         }
         management_started_lan_ = management_started_lan_ || !was_running;
     } else {
-        ap_transfer_renderer_->UseDefaultTransferInstructions();
+        if (!IsApTransferModeRunning()) ap_transfer_renderer_->UseDefaultTransferInstructions();
         SwitchPage(RawDrawPageId::APTransfer);
         ap_transfer_server_->Start();
     }
@@ -1385,10 +1395,11 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
     using Item = rawdraw::DesktopMenuItem;
     using Key = rawdraw::ButtonEvent;
     constexpr RawDrawPageId pages[] = {RawDrawPageId::Calendar, RawDrawPageId::Gallery,
-                                       RawDrawPageId::APTransfer, RawDrawPageId::Settings};
+                                       RawDrawPageId::APTransfer, RawDrawPageId::Settings, RawDrawPageId::VoiceMemos};
     static_assert(std::size(pages) == rawdraw::kDesktopMenuCount);
     if (!quick_switch_open_) {
         if (event.type != Key::kDownLongPress && event.type != Key::kUpDoubleClick) return false;
+        if (current_page_ == RawDrawPageId::VoiceMemos) memo_renderer_->Leave();
         const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
         desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
         quick_switch_open_ = true;
@@ -1626,6 +1637,7 @@ bool RawDrawUiManager::AdvanceGallerySlideshow(bool return_to_slideshow) {
         // and the Wi-Fi config page describe a live service, and a dialog or
         // overlay is waiting for an answer.
         if (!return_to_slideshow || current_page_ == RawDrawPageId::APTransfer ||
+            current_page_ == RawDrawPageId::VoiceMemos ||
             photo_gallery_renderer_->IsDeleteDialogOpen() ||
             rawdraw::VoiceWakeupIsVisible(&voice_wakeup_state_)) {
             return false;
@@ -1861,6 +1873,8 @@ void RawDrawUiManager::PumpClockRefresh() {
             NotifySlideshowDwellReset();
         }
     }
+    const bool voice_changed = current_page_ == RawDrawPageId::VoiceMemos && !quick_switch_open_ &&
+                               memo_renderer_->Changed();
     const bool planner_changed = current_page_ == RawDrawPageId::Calendar &&
         current_state_matches_display_ && calendar_renderer_->TasksChanged();
     const bool page_pending =
@@ -1888,7 +1902,7 @@ void RawDrawUiManager::PumpClockRefresh() {
             ? RefreshIntent::FullColor
             : (page_pending ? page_intent : gallery_refresh_intent);
         RefreshActivePage(intent);
-    } else if (planner_changed && RenderActivePageToFramebuffer()) {
+    } else if ((planner_changed || voice_changed) && RenderActivePageToFramebuffer()) {
         // A phone may have edited a different week or month. Only power the
         // panel when the visible pixels actually changed.
         if (lcd_->FramebufferDiffersFromLastRefresh()) TriggerRefresh(RefreshIntent::FastBwQuality);

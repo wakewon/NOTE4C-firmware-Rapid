@@ -21,7 +21,8 @@ namespace planner {
 namespace {
 constexpr const char* kSlots[] = {PLANNER_DIRECTORY "/planner-a.idx", PLANNER_DIRECTORY "/planner-b.idx"};
 constexpr uint32_t kMagic = 0x314e4c50;  // PLN1, little-endian
-constexpr size_t kMaxBytes = 16 + kMaxTasks * (12 + kMaxTitleBytes);
+constexpr uint32_t kVoiceMagic = 0x324e4c50;  // PLN2 adds the source memo ID.
+constexpr size_t kMaxBytes = 16 + kMaxTasks * (16 + kMaxTitleBytes);
 struct Snapshot {
     uint32_t revision = 0;
     std::vector<Task> tasks;
@@ -75,15 +76,18 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
     const uint8_t* pos = data.data();
     const uint8_t* end = pos + size - 4;
     const uint8_t* tail = end;
-    if (Checksum(pos, size - 4) != Take(tail, 4) || Take(pos, 4) != kMagic) return SlotState::Damaged;
+    if (Checksum(pos, size - 4) != Take(tail, 4)) return SlotState::Damaged;
+    const auto magic = Take(pos, 4);
+    if (magic != kMagic && magic != kVoiceMagic) return SlotState::Damaged;
     snapshot.revision = Take(pos, 4);
     const size_t count = Take(pos, 2);
     if (!snapshot.revision || count > kMaxTasks) return SlotState::Damaged;
     snapshot.tasks.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        if (end - pos < 12) return SlotState::Damaged;
+        if (end - pos < (magic == kVoiceMagic ? 16 : 12)) return SlotState::Damaged;
         Task task;
         task.id = Take(pos, 4);
+        if (magic == kVoiceMagic) task.source_memo = Take(pos, 4);
         const uint32_t date = Take(pos, 4);
         task.minutes = int(Take(pos, 2)) - 1;
         const unsigned done = Take(pos, 1);
@@ -124,11 +128,14 @@ bool Load() {
 
 bool Save(const Snapshot& snapshot) {
     std::vector<uint8_t> data;
-    Put(data, kMagic, 4);
+    const bool has_voice = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+        [](const Task& t) { return t.source_memo != 0; });
+    Put(data, has_voice ? kVoiceMagic : kMagic, 4);
     Put(data, snapshot.revision, 4);
     Put(data, snapshot.tasks.size(), 2);
     for (const Task& task : snapshot.tasks) {
         Put(data, task.id, 4);
+        if (has_voice) Put(data, task.source_memo, 4);
         Put(data, task.date, 4);
         Put(data, task.minutes + 1, 2);
         Put(data, task.done, 1);
@@ -155,7 +162,14 @@ bool Save(const Snapshot& snapshot) {
 
 Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) {
     std::lock_guard<std::mutex> guard(mutex);
-    if (!Load() || current.revision == std::numeric_limits<uint32_t>::max()) return Result::StorageError;
+    if (!Load()) return Result::StorageError;
+    // A lost acknowledgement can repeat a confirmed memo with its old
+    // revision. An existing link is already saved, including any later edits.
+    if (op == Operation::Add && task.source_memo &&
+        std::any_of(current.tasks.begin(), current.tasks.end(), [&](const Task& existing) {
+            return existing.source_memo == task.source_memo;
+        })) return ValidTask(task) ? Result::Saved : Result::Invalid;
+    if (current.revision == std::numeric_limits<uint32_t>::max()) return Result::StorageError;
     if (expected_revision && current.revision != *expected_revision) return Result::Conflict;
     Snapshot next = current;
     ++next.revision;
@@ -177,7 +191,9 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
         } else {
             if (it->title == task.title && it->date == task.date && it->minutes == task.minutes &&
                 it->done == task.done) return Result::Saved;
+            const uint32_t source = it->source_memo;
             *it = task;
+            it->source_memo = source;
         }
     }
     std::sort(next.tasks.begin(), next.tasks.end(), [](const Task& a, const Task& b) {

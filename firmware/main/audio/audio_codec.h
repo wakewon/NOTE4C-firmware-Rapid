@@ -27,6 +27,8 @@ public:
     virtual void OutputData(std::vector<int16_t>& data);
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
+    bool ReadPcm(int16_t* samples, int count) { return Read(samples, count) == count; }
+    bool WritePcm(const int16_t* samples, int count) { return Write(samples, count) == count; }
 
     inline bool duplex() const { return duplex_; }
     inline bool input_reference() const { return input_reference_; }

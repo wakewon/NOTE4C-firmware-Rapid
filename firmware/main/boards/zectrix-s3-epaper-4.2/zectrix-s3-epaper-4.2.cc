@@ -14,6 +14,7 @@
 
 #include "FT/factory_test_service.h"
 #include "application.h"
+#include "common/voice_memos.h"
 #include "board.h"
 #include "board_power_bsp.h"
 #include "boards/common/gpio_isr_service.h"
@@ -196,6 +197,7 @@ public:
     }
 
     void EnterFactoryTestFlow() override {
+        if (voice::MemoBusy()) return;
         if (display_ == nullptr) {
             return;
         }

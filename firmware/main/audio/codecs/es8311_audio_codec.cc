@@ -44,7 +44,7 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     gpio_if_ = audio_codec_new_gpio();
     assert(gpio_if_ != NULL);
 
-    es8311_codec_cfg_t es8311_cfg = {};
+    auto& es8311_cfg = chip_config_;
     es8311_cfg.ctrl_if = ctrl_if_;
     es8311_cfg.gpio_if = gpio_if_;
     es8311_cfg.codec_mode = ESP_CODEC_DEV_WORK_MODE_BOTH;
@@ -76,13 +76,22 @@ void Es8311AudioCodec::UpdateDeviceState() {
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::UpdateDeviceState");
     ESP_ERROR_CHECK(bus_lock.status());
     if ((input_enabled_ || output_enabled_) && dev_ == nullptr) {
+        // The board cuts this rail between memo sessions. The codec library
+        // retains its software state through that physical loss of registers.
+        if (restore_registers_ && codec_if_->open(codec_if_, &chip_config_, sizeof(chip_config_)) != ESP_OK) {
+            input_enabled_ = output_enabled_ = false;
+            return;
+        }
         esp_codec_dev_cfg_t dev_cfg = {
             .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
             .codec_if = codec_if_,
             .data_if = data_if_,
         };
         dev_ = esp_codec_dev_new(&dev_cfg);
-        assert(dev_ != NULL);
+        if (!dev_) {
+            input_enabled_ = output_enabled_ = false;
+            return;
+        }
 
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
@@ -91,9 +100,15 @@ void Es8311AudioCodec::UpdateDeviceState() {
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
         };
-        ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
+        if (esp_codec_dev_open(dev_, &fs) != ESP_OK ||
+            esp_codec_dev_set_in_gain(dev_, input_gain_) != ESP_OK ||
+            esp_codec_dev_set_out_vol(dev_, output_volume_) != ESP_OK) {
+            esp_codec_dev_close(dev_);
+            esp_codec_dev_delete(dev_);
+            dev_ = nullptr;
+            input_enabled_ = output_enabled_ = false;
+        }
+        restore_registers_ = true;
     } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
         esp_err_t err = esp_codec_dev_close(dev_);
         if (err != ESP_OK) {
@@ -209,15 +224,11 @@ void Es8311AudioCodec::EnableOutput(bool enable) {
 }
 
 int Es8311AudioCodec::Read(int16_t* dest, int samples) {
-    if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(dev_, (void*)dest, samples * sizeof(int16_t)));
-    }
-    return samples;
+    return input_enabled_ && dev_ &&
+           esp_codec_dev_read(dev_, dest, samples * sizeof(int16_t)) == ESP_OK ? samples : 0;
 }
 
 int Es8311AudioCodec::Write(const int16_t* data, int samples) {
-    if (output_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(dev_, (void*)data, samples * sizeof(int16_t)));
-    }
-    return samples;
+    return output_enabled_ && dev_ &&
+           esp_codec_dev_write(dev_, const_cast<int16_t*>(data), samples * sizeof(int16_t)) == ESP_OK ? samples : 0;
 }

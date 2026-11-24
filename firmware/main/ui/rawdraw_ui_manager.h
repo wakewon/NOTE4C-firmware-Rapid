@@ -29,6 +29,7 @@
 #include "ui/renderers/rawdraw/font_debug_renderer.h"
 #include "ui/renderers/rawdraw/font_metrics_renderer.h"
 #include "ui/renderers/rawdraw/calendar_renderer.h"
+#include "ui/renderers/rawdraw/voice_memo_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_renderer.h"
 #include "ui/renderers/rawdraw/ap_transfer_server.h"
 #include "rawdraw/rawdraw.h"
@@ -76,6 +77,7 @@ enum class RawDrawPageId {
     FontDebug = 15,
     FontMetrics = 16,
     APTransfer = 17,
+    VoiceMemos = 18,
     Count,
 };
 
@@ -237,7 +239,7 @@ public:
     bool IsHttpServerRunning() const {
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
     }
-    void StartApTransferMode();
+    void StartApTransferMode(bool force_hotspot = false);
     void StopApTransferMode(bool return_home = true);
     bool StopWebServiceSession(uint32_t session);
     void ShowWifiConfigPage(const std::string& ssid,
@@ -558,6 +560,7 @@ private:
     std::unique_ptr<rawdraw::LogRenderer> log_renderer_;
     std::unique_ptr<rawdraw::YearProgressRenderer> yearprogress_renderer_;
     std::unique_ptr<rawdraw::CalendarRenderer> calendar_renderer_;
+    std::unique_ptr<rawdraw::VoiceMemoRenderer> memo_renderer_;
     std::unique_ptr<rawdraw::FontDebugRenderer> font_debug_renderer_;
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;

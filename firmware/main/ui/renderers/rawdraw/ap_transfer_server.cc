@@ -7,6 +7,7 @@
 #include "application.h"
 #include "common/photo_storage.h"
 #include "common/planner.h"
+#include "common/voice_settings.h"
 #include "settings.h"
 #include "wifi_manager.h"
 
@@ -15,9 +16,11 @@
 #include <esp_event.h>
 #include <esp_netif.h>
 #include <esp_mac.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <esp_err.h>
 #include <lwip/ip_addr.h>
+#include <lwip/sockets.h>
 #include <cJSON.h>
 
 #include <cmath>
@@ -38,7 +41,6 @@ static const char* kTag = "ApTransferServer";
 
 // AP configuration
 constexpr const char* kApSsid = "InkScreen-AP";
-constexpr const char* kApPassword = "12345678";
 constexpr const char* kApIp = "192.168.4.1";
 constexpr int64_t kUploadDeadlineUs = 45LL * 1000 * 1000;
 constexpr const char* kGalleryNamespace = "gallery";
@@ -138,8 +140,8 @@ batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!con
 </script></body></html>
 )HTML";
 
-cJSON* ReadJsonBody(httpd_req_t* req) {
-    if (!req || req->content_len == 0 || req->content_len > 2048) return nullptr;
+cJSON* ReadJsonBody(httpd_req_t* req, size_t limit = 2048, bool reject_escaped_nul = false) {
+    if (!req || req->content_len == 0 || req->content_len > limit) return nullptr;
     char* buf = static_cast<char*>(calloc(1, req->content_len + 1));
     if (!buf) return nullptr;
     size_t received = 0;
@@ -153,7 +155,8 @@ cJSON* ReadJsonBody(httpd_req_t* req) {
         received += static_cast<size_t>(ret);
     }
     cJSON* root = nullptr;
-    if (received == req->content_len && !memchr(buf, 0, received)) {
+    if (received == req->content_len && !memchr(buf, 0, received) &&
+        !(reject_escaped_nul && strstr(buf, "\\u0000"))) {
         root = cJSON_ParseWithLengthOpts(buf, received + 1, nullptr, true);
     }
     free(buf);
@@ -334,6 +337,8 @@ void ApTransferServer::Stop() {
     if (httpd_handle_t server = std::exchange(server_, nullptr)) {
         httpd_stop(server);
     }
+    memset(voice_csrf_, 0, sizeof(voice_csrf_));
+    voice_config_until_us_ = 0;
 
     if (old_mode == TransferMode::kAp || ap_owns_radio_) {
         ReleaseAccessPoint();
@@ -450,13 +455,33 @@ bool ApTransferServer::StartAccessPoint() {
         return false;
     }
 
-    // WiFi AP config
+    // RF must be on to continuously supply the hardware RNG with entropy.
+    // STA mode does not join a network here: its owner is suspended.
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) {
+        ESP_LOGE(kTag, "Could not enable radio for hotspot pairing");
+        return false;
+    }
+    uint8_t random[32];
+    esp_fill_random(random, sizeof(random));
+    if (esp_wifi_stop() != ESP_OK) return false;
+    static constexpr char alphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+    static_assert(sizeof(alphabet) == 33);
+    char password[17]{};
+    for (size_t i = 0; i < 16; ++i) {
+        password[i] = alphabet[random[i] & 31];
+        static constexpr char hex[] = "0123456789abcdef";
+        voice_csrf_[2 * i] = hex[random[16 + i] >> 4];
+        voice_csrf_[2 * i + 1] = hex[random[16 + i] & 15];
+    }
+    voice_csrf_[32] = 0;
+
+    // WifiManager initializes the Wi-Fi driver with NVS storage disabled.
     wifi_config_t wifi_config = {};
     strcpy((char*)wifi_config.ap.ssid, kApSsid);
     wifi_config.ap.ssid_len = strlen(kApSsid);
     wifi_config.ap.max_connection = 4;
     wifi_config.ap.channel = 1;
-    strcpy((char*)wifi_config.ap.password, kApPassword);
+    memcpy(wifi_config.ap.password, password, sizeof(password));
     wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
 
     ESP_LOGI(kTag, "Setting WiFi AP mode");
@@ -491,6 +516,8 @@ bool ApTransferServer::StartAccessPoint() {
             esp_netif_get_ip_info(ap_netif_, &actual) == ESP_OK && actual.ip.addr == ip_info.ip.addr &&
             esp_netif_dhcps_get_status(ap_netif_, &dhcp) == ESP_OK && dhcp == ESP_NETIF_DHCP_STARTED) {
             ap_ip_ = kApIp;
+            voice_config_until_us_ = esp_timer_get_time() + 10LL * 60 * 1000 * 1000;
+            if (hotspot_password_callback_) hotspot_password_callback_(password);
             ESP_LOGI(kTag, "AP and DHCP ready: SSID=%s, IP=%s", kApSsid, ap_ip_.c_str());
             return true;
         }
@@ -513,6 +540,12 @@ bool ApTransferServer::StartHttpServer() {
         {.uri="/planner",    .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
         {.uri="/planner/",   .method=HTTP_GET,    .handler=PlannerPageHandler, .user_ctx=this},
         {.uri="/planner/",   .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
+        {.uri="/voice",      .method=HTTP_GET,    .handler=VoicePageHandler,   .user_ctx=this},
+        {.uri="/voice",      .method=HTTP_HEAD,   .handler=VoicePageHandler,   .user_ctx=this},
+        {.uri="/voice/",     .method=HTTP_GET,    .handler=VoicePageHandler,   .user_ctx=this},
+        {.uri="/voice/",     .method=HTTP_HEAD,   .handler=VoicePageHandler,   .user_ctx=this},
+        {.uri="/api/voice/settings", .method=HTTP_GET, .handler=VoiceConfigHandler, .user_ctx=this},
+        {.uri="/api/voice/settings", .method=HTTP_POST,.handler=VoiceConfigHandler, .user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_GET,    .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_POST,   .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/upload",     .method=HTTP_POST,   .handler=UploadHandler,      .user_ctx=this},
@@ -532,6 +565,7 @@ bool ApTransferServer::StartHttpServer() {
     // for a reused private IP. IDF allocates its header scratch buffer on demand.
     config.max_req_hdr_len = 8192;
     config.max_open_sockets = 4;
+    config.stack_size = 8192;  // NVS operations in the voice settings handler
     // Per-recv wait. httpd_stop() on the app task waits for the handler in
     // progress, so this (together with the upload's overall deadline) bounds
     // how long a stalled client can hold the supervisor loop.
@@ -567,6 +601,163 @@ bool ApTransferServer::StartHttpServer() {
     server_ = server;
     ESP_LOGI(kTag, "HTTP server started at http://%s/", ap_ip_.c_str());
     return true;
+}
+
+namespace {
+bool VoiceHeaderIs(httpd_req_t* req, const char* name, const char* expected) {
+    char value[64];
+    return httpd_req_get_hdr_value_str(req, name, value, sizeof(value)) == ESP_OK &&
+           strcmp(value, expected) == 0;
+}
+
+bool IsVoiceHotspotRequest(httpd_req_t* req) {
+    if (!VoiceHeaderIs(req, "Host", kApIp) && !VoiceHeaderIs(req, "Host", "192.168.4.1:80")) {
+        return false;
+    }
+    sockaddr_storage addr{};
+    socklen_t length = sizeof(addr);
+    if (getsockname(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr*>(&addr), &length) != 0) {
+        return false;
+    }
+    const uint8_t ip[] = {192, 168, 4, 1};
+    if (addr.ss_family == AF_INET) {
+        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&addr);
+        return memcmp(&v4->sin_addr.s_addr, ip, sizeof(ip)) == 0;
+    }
+#if CONFIG_LWIP_IPV6
+    if (addr.ss_family == AF_INET6) {
+        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+        return IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) &&
+               memcmp(v6->sin6_addr.s6_addr + 12, ip, sizeof(ip)) == 0;
+    }
+#endif
+    return false;
+}
+
+esp_err_t VoiceReply(httpd_req_t* req, const char* status, const char* body) {
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    return SendJson(req, body);
+}
+
+const char* VoiceString(cJSON* object, const char* field) {
+    const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, field);
+    return cJSON_IsString(value) ? value->valuestring : nullptr;
+}
+
+std::string ProviderOrigin(const std::string& base) {
+    const auto scheme = base.find("://");
+    if (scheme == std::string::npos) return {};
+    return base.substr(0, base.find('/', scheme + 3));
+}
+}  // namespace
+
+esp_err_t ApTransferServer::VoicePageHandler(httpd_req_t* req) {
+    static constexpr char page[] =
+#include "voice_web.inc"
+    ;
+    httpd_resp_set_hdr(req, "Content-Security-Policy",
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    return SendPage(req, page, sizeof(page) - 1);
+}
+
+esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
+    auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (!self || !self->IsApMode() || !IsVoiceHotspotRequest(req) ||
+        !VoiceHeaderIs(req, "X-Note4c-Voice", "1")) {
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请连接设备的语音配置热点"})");
+    }
+    if (esp_timer_get_time() >= self->voice_config_until_us_) {
+        return VoiceReply(req, "403 Forbidden", R"({"error":"配置窗口已到期，请退出并重新开启设备热点"})");
+    }
+    const bool has_origin = httpd_req_get_hdr_value_len(req, "Origin") != 0;
+    if ((has_origin || req->method == HTTP_POST) &&
+        !VoiceHeaderIs(req, "Origin", "http://192.168.4.1") &&
+        !VoiceHeaderIs(req, "Origin", "http://192.168.4.1:80")) {
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请从设备地址打开本页"})");
+    }
+    if (req->method == HTTP_POST &&
+        (!self->voice_csrf_[0] || !VoiceHeaderIs(req, "X-Note4c-CSRF", self->voice_csrf_))) {
+        return VoiceReply(req, "403 Forbidden", R"({"error":"会话已变更，请刷新页面"})");
+    }
+
+    voice::ProviderConfig old;
+    std::string error;
+    const auto state = voice::ReadProviderConfig(old, error);
+    if (req->method == HTTP_GET) {
+        std::unique_ptr<cJSON, decltype(&cJSON_Delete)> result(cJSON_CreateObject(), cJSON_Delete);
+        if (!result || !cJSON_AddStringToObject(result.get(), "csrf", self->voice_csrf_) ||
+            !cJSON_AddBoolToObject(result.get(), "configured", state == voice::ConfigState::Ready) ||
+            !cJSON_AddBoolToObject(result.get(), "unreadable", state == voice::ConfigState::Error) ||
+            !cJSON_AddBoolToObject(result.get(), "mock", old.allow_lan_mock) ||
+            !cJSON_AddStringToObject(result.get(), "audio_base", old.audio_base.c_str()) ||
+            !cJSON_AddStringToObject(result.get(), "chat_base", old.chat_base.c_str()) ||
+            !cJSON_AddStringToObject(result.get(), "chat_model", old.chat_model.c_str()) ||
+            !cJSON_AddBoolToObject(result.get(), "has_audio_key", !old.audio_key.empty()) ||
+            !cJSON_AddBoolToObject(result.get(), "has_chat_key", !old.chat_key.empty())) {
+            return VoiceReply(req, "500 Internal Server Error", R"({"error":"内存不足"})");
+        }
+        std::unique_ptr<char, decltype(&cJSON_free)> json(cJSON_PrintUnformatted(result.get()), cJSON_free);
+        if (!json) return VoiceReply(req, "500 Internal Server Error", R"({"error":"内存不足"})");
+        return VoiceReply(req, "200 OK", json.get());
+    }
+
+    if (!VoiceHeaderIs(req, "Content-Type", "application/json")) {
+        return VoiceReply(req, "415 Unsupported Media Type", R"({"error":"需要 JSON 请求"})");
+    }
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 4096, true), cJSON_Delete);
+    const char* op = VoiceString(body.get(), "op");
+    if (op && strcmp(op, "clear") == 0) {
+        if (!voice::ClearProviderConfig(error)) {
+            return VoiceReply(req, "500 Internal Server Error", R"({"error":"配置清除失败"})");
+        }
+        return VoiceReply(req, "200 OK", R"({"ok":true})");
+    }
+    const char* audio_base = VoiceString(body.get(), "audio_base");
+    const char* chat_base = VoiceString(body.get(), "chat_base");
+    const char* model = VoiceString(body.get(), "chat_model");
+    const char* audio_key = VoiceString(body.get(), "audio_key");
+    const char* chat_key = VoiceString(body.get(), "chat_key");
+    const cJSON* mock = cJSON_GetObjectItemCaseSensitive(body.get(), "mock");
+    const cJSON* share = cJSON_GetObjectItemCaseSensitive(body.get(), "use_audio_key");
+    if (!op || strcmp(op, "save") != 0 || !audio_base || !chat_base || !model ||
+        !audio_key || !chat_key || !cJSON_IsBool(mock) || !cJSON_IsBool(share)) {
+        return VoiceReply(req, "400 Bad Request", R"({"error":"请填写完整配置"})");
+    }
+    if (state == voice::ConfigState::Error) {
+        return VoiceReply(req, "409 Conflict", R"({"error":"旧配置读取失败，请先清除"})");
+    }
+    voice::ProviderConfig next;
+    next.audio_base = audio_base;
+    next.chat_base = chat_base;
+    next.chat_model = model;
+    next.audio_key = audio_key;
+    next.chat_key = chat_key;
+    next.allow_lan_mock = cJSON_IsTrue(mock);
+    if (!voice::ValidateProviderConfig(next, error)) {
+        return VoiceReply(req, "400 Bad Request", R"({"error":"请检查服务地址、模型和密钥格式"})");
+    }
+    if (!next.allow_lan_mock && !old.allow_lan_mock && state == voice::ConfigState::Ready) {
+        if (next.audio_key.empty() && next.audio_base == old.audio_base) next.audio_key = old.audio_key;
+        if (next.chat_key.empty() && next.chat_base == old.chat_base) next.chat_key = old.chat_key;
+    }
+    if (cJSON_IsTrue(share)) {
+        if (next.allow_lan_mock || ProviderOrigin(next.audio_base) != ProviderOrigin(next.chat_base)) {
+            return VoiceReply(req, "400 Bad Request", R"({"error":"仅同一云端服务可共用密钥"})");
+        }
+        next.chat_key = next.audio_key;
+    }
+    if (!voice::ValidateProviderConfig(next, error)) {
+        return VoiceReply(req, "400 Bad Request", R"({"error":"不同云端服务须使用各自的密钥"})");
+    }
+    if (!voice::SaveProviderConfig(next, error)) {
+        return VoiceReply(req, "500 Internal Server Error", R"({"error":"保存失败，请检查长度及设备存储"})");
+    }
+    return VoiceReply(req, "200 OK", R"({"ok":true})");
 }
 
 esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {

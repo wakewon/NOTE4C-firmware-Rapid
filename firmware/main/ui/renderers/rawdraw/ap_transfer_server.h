@@ -3,7 +3,7 @@
  * @brief WiFi AP + HTTP Server for image transfer
  *
  * Provides:
- * - WiFi AP (SSID: InkScreen-AP, Password: 12345678)
+ * - WiFi AP with a fresh on-screen password for each session.
  * - HTTP Server at 192.168.4.1
  * - HTML page for image upload
  * - Browser-side measured-profile 09k colour conversion
@@ -72,6 +72,9 @@ public:
     void SetSettingsChangedCallback(std::function<void(int slideshow_interval_minutes)> callback);
     void SetPhotosChangedCallback(std::function<void()> callback);
     void SetShowPhotoCallback(std::function<bool(const std::string& photo_id)> callback);
+    void SetHotspotPasswordCallback(std::function<void(const std::string&)> callback) {
+        hotspot_password_callback_ = std::move(callback);
+    }
 
 private:
     enum class TransferMode {
@@ -96,6 +99,9 @@ private:
     bool starting_ = false;
     TaskHandle_t start_task_ = nullptr;
     std::string ap_ip_ = "192.168.4.1";
+    char voice_csrf_[33]{};
+    int64_t voice_config_until_us_ = 0;
+    std::function<void(const std::string&)> hotspot_password_callback_;
     TransferMode mode_ = TransferMode::kNone;
 
     std::function<void(ServerState, const std::string&)> state_callback_;
@@ -116,6 +122,8 @@ private:
 
     // HTTP handlers
     static esp_err_t GalleryPageHandler(httpd_req_t* req);
+    static esp_err_t VoicePageHandler(httpd_req_t* req);
+    static esp_err_t VoiceConfigHandler(httpd_req_t* req);
     static esp_err_t IndexHandler(httpd_req_t* req);
     static esp_err_t UploadHandler(httpd_req_t* req);
     static esp_err_t PlannerPageHandler(httpd_req_t* req);

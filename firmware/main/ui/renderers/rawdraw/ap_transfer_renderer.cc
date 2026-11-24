@@ -297,8 +297,13 @@ void ApTransferRenderer::SetState(TransferState state, const std::string& messag
 }
 
 void ApTransferRenderer::UseDefaultTransferInstructions() {
-    SetInstructionContent("网页管理", "InkScreen-AP", "12345678", "http://192.168.4.1/",
+    SetInstructionContent("网页管理", "InkScreen-AP", "生成中", "http://192.168.4.1/",
                           "无互联网时，选择继续连接", "长按 BOOT 返回");
+}
+
+void ApTransferRenderer::SetHotspotPassword(const std::string& password) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    password_text_ = password;
 }
 
 void ApTransferRenderer::SetInstructionContent(const std::string& title,

@@ -44,6 +44,7 @@ public:
     bool SetDeviceState(DeviceState state);
 
     void Schedule(std::function<void()>&& callback);
+    void PowerDownUnusedAudio();
     void PlaySound(const std::string_view& sound);
     void PlaySound(const std::string_view& sound, int duration_ms);
     void MuteSound();
@@ -165,7 +166,6 @@ private:
     bool low_power_wait_active_ = false;
     int64_t low_power_wait_started_us_ = 0;
     void InitializePowerManagement();
-    void PowerDownUnusedAudio();
     void UpdateLowPowerWait(bool display_busy);
     void EndLowPowerWait(const char* reason);
 

@@ -18,6 +18,8 @@ private:
     const audio_codec_gpio_if_t* gpio_if_ = nullptr;
 
     esp_codec_dev_handle_t dev_ = nullptr;
+    es8311_codec_cfg_t chip_config_{};
+    bool restore_registers_ = false;
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
     bool pa_inverted_ = false;
     std::mutex data_if_mutex_;

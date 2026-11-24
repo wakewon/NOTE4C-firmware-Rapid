@@ -1,4 +1,5 @@
 #include "application.h"
+#include "common/voice_memos.h"
 
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
@@ -1086,6 +1087,13 @@ void Application::Initialize(bool display_stall_recovery_boot,
         items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back({"网络配网", "长按上下键", nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { EnterWifiConfigMode(); }});
+        items.push_back({"语音配置热点", "打开", nullptr, rawdraw::SettingsItemType::Action, false,
+                         [this]() {
+                             EnsureNetworkInitialized();
+                             StopConfigApIfRunning();
+                             wifi_connect_deadline_us_ = 0;
+                             rawdraw_ui_manager_->StartApTransferMode(true);
+                         }});
         items.push_back({"桌面菜单", "长按下键", nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress}); }});
         items.push_back({"关于", "", nullptr, rawdraw::SettingsItemType::Section, false});
@@ -1837,7 +1845,7 @@ void Application::ShowLowBatteryNoticeBeforeSleep() {
 }
 
 void Application::EnterLowPowerSleep(const char* reason) {
-    if (sleep_phase_ != SleepPhase::Awake) return;
+    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy()) return;
     pending_sleep_reason_ = reason ? reason : "unspecified";
     input_ready_.store(false, std::memory_order_release);
     scheduled_wake_accepts_input_.store(false, std::memory_order_release);
@@ -1981,7 +1989,7 @@ void Application::UpdateLowPowerWait(bool display_busy) {
     if (awake_lock_ == nullptr) {
         return;
     }
-    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ &&
+    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() &&
                         !quiet_recovery_ && !ZectrixIsExternalPowerPresent();
     if (!wanted) {
         EndLowPowerWait(display_busy ? "conditions changed" : "panel idle");
@@ -2239,6 +2247,7 @@ void Application::HandleSntpSynchronized() {
 }
 
 void Application::Run() {
+    bool memo_was_busy = false;
     main_task_.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
     while (true) {
         RuntimeGuardNoteProgress(
@@ -2246,6 +2255,12 @@ void Application::Run() {
                 ? RuntimeGuardPhase::Running
                 : RuntimeGuardPhase::PreparingSleep);
         DrainScheduledCallbacks();
+        const bool memo_busy = voice::MemoBusy();
+        if (memo_was_busy && !memo_busy) {
+            PowerDownUnusedAudio();
+            interactive_sleep_deadline_us_ = esp_timer_get_time() + InteractiveWindowUs();
+        }
+        memo_was_busy = memo_busy;
         ApplyPendingWebServiceClose();
         if (sntp_sync_pending_.exchange(false, std::memory_order_acq_rel)) {
             HandleSntpSynchronized();
@@ -2276,7 +2291,7 @@ void Application::Run() {
         bool display_busy = lcd != nullptr && lcd->IsRefreshPending();
         const int64_t now_us = esp_timer_get_time();
 
-        if (restart_requested_ &&
+        if (restart_requested_ && !memo_busy &&
             (!display_busy || now_us - restart_requested_at_us_ >= kRestartDisplayWaitUs)) {
             ESP_LOGI(kTag, "Restarting as requested from Settings");
             MarkBootRecord(kBootFlagRestartRequested);
@@ -2533,7 +2548,7 @@ void Application::PowerDownUnusedAudio() {
     // The RTC shares its I2C pull-ups with the audio supply. Serialize with
     // lazy codec startup before releasing the rail after a clock transaction.
     std::lock_guard<std::mutex> lock(audio_lifecycle_mutex_);
-    if (!audio_started_) ZectrixPowerOffIdleAudioRail();
+    if (!audio_started_ && !voice::MemoBusy()) ZectrixPowerOffIdleAudioRail();
 }
 
 void Application::PlaySound(const std::string_view& sound) {
@@ -2557,7 +2572,7 @@ void Application::StopSound() {
 bool Application::CanEnterSleepMode() const {
     auto* display = Board::GetInstance().GetDisplay();
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
-    return !network_sync_pending_ &&
+    return !network_sync_pending_ && !voice::MemoBusy() &&
            !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
            (lcd == nullptr || !lcd->IsRefreshPending());
 }

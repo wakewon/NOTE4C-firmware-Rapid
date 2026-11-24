@@ -16,8 +16,8 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view,
                  int date, int today, const std::vector<planner::Task>& tasks,
                  int selected_task = -1, const std::string& notice = {});
 
-enum class DesktopMenuItem { Planner, Gallery, Web, Settings };
-constexpr int kDesktopMenuCount = 4;
+enum class DesktopMenuItem { Planner, Gallery, Web, Settings, Voice };
+constexpr int kDesktopMenuCount = 5;
 constexpr DesktopMenuItem MoveDesktopCursor(DesktopMenuItem from, int direction) {
     return static_cast<DesktopMenuItem>((static_cast<int>(from) + direction + kDesktopMenuCount) % kDesktopMenuCount);
 }

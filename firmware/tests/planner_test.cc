@@ -47,10 +47,62 @@ static void Reboot(void (*test)()) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void TestVoiceMigration() {
+    // Fixed PLN1 bytes written by an older firmware, with an independent CRC.
+    constexpr unsigned char legacy[] = {
+        0x50,0x4c,0x4e,0x31,0x08,0x00,0x00,0x00,0x02,0x00,0x02,0x00,0x00,0x00,
+        0x02,0x29,0x35,0x01,0x00,0x00,0x01,0x09,0xe6,0x97,0xa7,0xe5,0xbe,0x85,
+        0xe5,0x8a,0x9e,0x07,0x00,0x00,0x00,0x03,0x29,0x35,0x01,0x2c,0x02,0x00,
+        0x07,0x6d,0x65,0x65,0x74,0x69,0x6e,0x67,0x23,0x59,0xb9,0xab,
+    };
+    constexpr uint32_t source = 0xfedcba98;
+    std::filesystem::create_directory("migration");
+    assert(chdir("migration") == 0);
+    std::ofstream("planner-a.idx", std::ios::binary).write(
+        reinterpret_cast<const char*>(legacy), sizeof(legacy));
+    Reboot([] {
+        std::vector<Task> tasks;
+        uint32_t revision;
+        assert(ReadTasks(tasks, &revision) && revision == 8 && tasks.size() == 2);
+        assert(tasks[0].id == 2 && tasks[0].title == "旧待办" && tasks[0].date == 20261122);
+        assert(tasks[0].done && tasks[0].minutes == -1 && tasks[0].source_memo == 0);
+        assert(tasks[1].id == 7 && tasks[1].date == 20261123 && tasks[1].minutes == 555);
+        assert(!tasks[1].done && tasks[1].source_memo == 0 && tasks[1].title == "meeting");
+        assert(!std::filesystem::exists("planner-b.idx"));
+        Task draft{0, 20261124, 600, "发邮件", false, source};
+        assert(ChangeTask(Operation::Add, draft, revision) == Result::Saved && Revision() == 9);
+        // A lost acknowledgement can replay the original expected revision.
+        assert(ChangeTask(Operation::Add, draft, revision) == Result::Saved && Revision() == 9);
+    });
+    Reboot([] {
+        std::vector<Task> tasks;
+        assert(ReadTasks(tasks) && tasks.size() == 3 && tasks[2].id == 9 && tasks[2].source_memo == source);
+        assert(tasks[0].source_memo == 0 && tasks[1].source_memo == 0);
+        Task edit{9, 20261125, 90, "改过的标题", false};  // Browser sends no source_memo.
+        assert(ChangeTask(Operation::Edit, edit, 9) == Result::Saved);
+        assert(SetDone(9, true) && Revision() == 11);
+        assert(ChangeTask(Operation::Add, {0,20261124,-1,"旧草稿",false,source}, 8) == Result::Saved);
+        assert(ReadTasks(tasks) && Revision() == 11 && tasks.size() == 3);
+        assert(tasks[2].source_memo == source && tasks[2].title == edit.title && tasks[2].done);
+    });
+    Reboot([] {
+        std::vector<Task> tasks;
+        assert(ReadTasks(tasks) && tasks[2].source_memo == source && tasks[2].done);
+        assert(tasks[2].date == 20261125 && tasks[2].minutes == 90);
+        Task again{0, 20261126, -1, "新的确认", false, source};
+        assert(ChangeTask(Operation::Remove, tasks[2], 11) == Result::Saved);
+        assert(ChangeTask(Operation::Add, again, 8) == Result::Conflict);
+        assert(ChangeTask(Operation::Add, again, 12) == Result::Saved);
+        assert(ReadTasks(tasks) && tasks.size() == 3 && tasks[2].id == 13);
+    });
+    assert(chdir("..") == 0);
+}
+
 int main() {
     TestDatesAndText();
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
+    TestVoiceMigration();
     Reboot([] {
         std::vector<Task> tasks;
         uint32_t revision = 42;

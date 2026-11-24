@@ -470,27 +470,27 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
     p.Text(53, 17, "桌面菜单", kBody, WHITE);
     p.Right(384, 17, planner_home ? "待机显示  日程簿" : "待机显示  相册", YELLOW);
 
-    constexpr const char* labels[] = {"日程簿", "相册", "网页管理", "设置"};
-    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与设备"};
+    constexpr const char* labels[] = {"日程簿", "相册", "网页管理", "设置", "语音备忘"};
+    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与设备", "录音与待办"};
     for (int i = 0; i < kDesktopMenuCount; ++i) {
         const auto item = static_cast<DesktopMenuItem>(i);
-        const int y = 56 + i * 52;
+        const int y = 52 + i * 44;
         const bool selected = item == cursor;
         const Color ink = selected ? WHITE : BLACK;
-        p.Fill(8, y, 384, 47, selected ? RED : WHITE);
-        p.Fill(8, y, 42, 47, selected ? BLACK : YELLOW);
+        p.Fill(8, y, 384, 40, selected ? RED : WHITE);
+        p.Fill(8, y, 42, 40, selected ? BLACK : YELLOW);
         if (selected) {
-            for (int j = 0; j < 8; ++j) p.Fill(23 + j, y + 13 + j, 2, 19 - j * 2, YELLOW);
+            for (int j = 0; j < 8; ++j) p.Fill(23 + j, y + 10 + j, 2, 19 - j * 2, YELLOW);
         }
         const bool home = item == (planner_home ? DesktopMenuItem::Planner : DesktopMenuItem::Gallery);
-        p.Text(62, y + 15, labels[i], kBody, ink);
+        p.Text(62, y + 12, labels[i], kBody, ink);
         if (home || (item == DesktopMenuItem::Web && web_running)) {
             const char* state = home ? "待机桌面" : "服务已开";
-            p.Fill(142, y + 10, 76, 26, selected ? YELLOW : BLACK);
-            p.Text(148, y + 15, state, kBody, selected ? BLACK : WHITE);
+            p.Fill(142, y + 7, 76, 26, selected ? YELLOW : BLACK);
+            p.Text(148, y + 12, state, kBody, selected ? BLACK : WHITE);
         }
-        p.Right(382, y + 15, details[i], ink);
-        if (!selected) p.Rule(52, 391, y + 46);
+        p.Right(382, y + 12, details[i], ink);
+        if (!selected) p.Rule(52, 391, y + 39);
     }
     p.Fill(0, kFooterY, width, height - kFooterY, BLACK);
     if (save_failed) {

@@ -14,6 +14,7 @@ struct Task {
     int minutes = -1;
     std::string title;
     bool done = false;
+    uint32_t source_memo = 0;  // A confirmed memo generates at most one live task.
 };
 
 constexpr size_t kMaxTasks = 96;

@@ -44,3 +44,47 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
   main/common/planner.cc main/common/planner_store.cc -o /tmp/note4c_planner_test
 /tmp/note4c_planner_test
 ```
+
+## Recordings and tasks created from voice memos
+
+The planner command above includes a fixed PLN1 snapshot created in the old
+format. It checks the original IDs, dates, titles and completion flags, then
+reopens the migrated PLN2 file. It also replays a memo confirmation after a
+lost acknowledgement, edits the resulting task through the browser data model
+and checks that the edited task keeps its original memo association.
+
+From `firmware/`, run the recording store tests with the managed cJSON source
+installed by ESP-IDF. The test uses its own temporary directory and synthetic
+16 kHz mono PCM.
+
+```sh
+cc -fsanitize=address,undefined \
+  -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4c_store_cjson.o
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
+  -DVOICE_DIRECTORY='"."' -I main -I managed_components/espressif__cjson/cJSON \
+  tests/voice_store_test.cc main/common/voice_store.cc main/common/voice_contract.cc \
+  main/common/planner.cc /tmp/note4c_store_cjson.o -o /tmp/note4c_voice_store_test
+/tmp/note4c_voice_store_test
+```
+
+The recording checks cover WAV headers and PCM bytes after reopening,
+recording length and count limits, concurrent scans and writes, transcript
+retry, recovery from a bad WAV or transcript, filesystem read errors, removal
+after an interrupted delete and preservation of unrelated files.
+
+## Voice provider contract
+
+From `firmware/`, use the cJSON object built in the recording-store command above.
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I main -I managed_components/espressif__cjson/cJSON tests/voice_contract_test.cc \
+  main/common/voice_contract.cc main/common/planner.cc /tmp/note4c_store_cjson.o \
+  -o /tmp/note4c_voice_contract_test
+/tmp/note4c_voice_contract_test
+```
+
+The contract tests check the completion envelope, UTF-8, JSON types and duplicate
+keys, civil dates and times, audio headers, and provider configuration. To exercise
+the same protocol on a device, run `tests/voice_mock_server.py` on a computer
+using the [local mock walkthrough](../../docs/deepseek-voice-memos.md#用本地模拟服务验证).

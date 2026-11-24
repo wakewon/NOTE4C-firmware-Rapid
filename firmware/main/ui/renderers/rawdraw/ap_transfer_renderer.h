@@ -23,7 +23,7 @@ namespace rawdraw {
  * 
  * Shows instructions for WiFi AP image upload:
  * 1. "WiFi 已开启"
- * 2. "连接 InkScreen-AP (密码 12345678)"
+ * 2. Join InkScreen-AP with the password shown for this session.
  * 3. "浏览器访问 192.168.4.1"
  * 4. Upload progress/status
  */
@@ -54,6 +54,7 @@ public:
         return state_;
     }
     void UseDefaultTransferInstructions();
+    void SetHotspotPassword(const std::string& password);
     void SetInstructionContent(const std::string& title,
                                const std::string& ssid,
                                const std::string& password,
@@ -78,7 +79,7 @@ private:
     int received_count_ = 0;
     std::string title_text_ = "网页管理";
     std::string ssid_text_ = "InkScreen-AP";
-    std::string password_text_ = "12345678";
+    std::string password_text_;
     std::string url_text_ = "http://192.168.4.1";
     std::string hint_text_;
     bool local_network_ = false;
