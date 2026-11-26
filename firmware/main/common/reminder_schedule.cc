@@ -1,5 +1,7 @@
 #include "reminder_schedule.h"
 
+#include "time_zone.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -10,7 +12,8 @@ int64_t StartEpoch(const planner::Task& task) {
     if (!planner::ValidDate(task.date) || task.minutes < 0 || task.minutes >= 1440) return 0;
     using namespace std::chrono;
     auto ymd = year{task.date / 10000} / unsigned(task.date / 100 % 100) / unsigned(task.date % 100);
-    return duration_cast<seconds>(sys_days{ymd}.time_since_epoch()).count() + task.minutes * 60 - 8 * 3600;
+    return duration_cast<seconds>(sys_days{ymd}.time_since_epoch()).count() + task.minutes * 60 -
+           int64_t(time_zone::OffsetMinutes()) * 60;
 }
 
 bool IsDue(const planner::Task& task, int64_t now) {

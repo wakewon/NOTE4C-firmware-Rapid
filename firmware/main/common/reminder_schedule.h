@@ -4,7 +4,7 @@
 #include <string>
 
 namespace reminder {
-// NOTE4C uses a fixed UTC+8 civil clock throughout the planner.
+// Planner dates are local civil dates in the one fixed offset of time_zone.
 constexpr int kHorizon = 24 * 3600;
 constexpr int kGrace = 10 * 60;
 constexpr int kCacheRetry = 6 * 3600;

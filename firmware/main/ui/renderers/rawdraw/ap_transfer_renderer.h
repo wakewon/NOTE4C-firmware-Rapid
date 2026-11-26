@@ -12,6 +12,7 @@
 #define RAWDRAW_AP_TRANSFER_RENDERER_H
 
 #include "page_renderer.h"
+#include "planner_view.h"
 #include "rawdraw/style.h"
 #include <mutex>
 #include <string>
@@ -40,6 +41,7 @@ public:
     // Status updates
     enum TransferState {
         kWaitingForConnection,  // AP started, waiting for client
+        kConnecting,            // joining the home Wi-Fi before LAN management
         kClientConnected,       // Client connected to AP
         kUploading,             // Image being uploaded
         kProcessing,            // Browser-side image conversion / upload
@@ -65,10 +67,16 @@ public:
 
     // Exit callback
     void SetExitCallback(std::function<void()> callback);
+    void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
+    PersistentDisplayDependencies GetPersistentDisplayDependencies() const override {
+        return PersistentDisplayDependency::Battery | PersistentDisplayDependency::Alerts;
+    }
 
 private:
     void RenderInstructions(uint8_t* fb, int width, int height);
     void RenderStatus(uint8_t* fb, int width, int height);
+    static std::string FitText(const std::string& text, int max_width);
+    DeviceIndicators indicators_;
 
     // State. state_ and status_message_ are guarded by state_mutex_.
     mutable std::mutex state_mutex_;
@@ -83,7 +91,7 @@ private:
     std::string url_text_ = "http://192.168.4.1";
     std::string hint_text_;
     bool local_network_ = false;
-    std::string exit_hint_text_ = "长按 BOOT 退出";
+    std::string exit_hint_text_ = "长按上 退出";
     std::function<void()> exit_callback_;
 
     // Fonts

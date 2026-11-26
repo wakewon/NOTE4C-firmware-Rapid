@@ -1,4 +1,5 @@
 #include "common/reminder_cache.h"
+#include "common/time_zone.h"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -28,6 +29,16 @@ int main() {
     assert(CacheName(night) != CacheName(point) && CacheName(point) != CacheName(overlap));
     auto edit = point; edit.title = "新标题"; assert(CacheName(edit) != CacheName(point));
     edit = point; edit.date = 20270102; assert(CacheName(edit) != CacheName(point));
+    // The same civil minute is a later instant further west.
+    time_zone::Apply(5 * 60 + 30);
+    assert(StartEpoch(night) == start + 150 * 60 && CacheName(night) == CacheName(night));
+    time_zone::Apply(-3 * 60 - 30);
+    assert(StartEpoch(night) == start + (8 * 60 + 210) * 60);
+    assert(time_zone::Label(330) == "UTC+05:30" && time_zone::Label(-210) == "UTC-03:30" &&
+           time_zone::Label(0) == "UTC+00:00");
+    assert(!time_zone::ValidOffset(-13 * 60) && !time_zone::ValidOffset(481) && time_zone::ValidOffset(345));
+    time_zone::Apply(time_zone::kDefaultOffsetMinutes);
+    assert(StartEpoch(night) == start);
     for (int n = -32768; n <= 32767; n+=97)
         assert(std::abs(DecodeSample(EncodeSample(n))-n) < 1200);
     assert(DecodeSample(EncodeSample(0)) == 0);

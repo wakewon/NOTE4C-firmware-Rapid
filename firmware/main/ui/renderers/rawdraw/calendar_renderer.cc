@@ -25,11 +25,31 @@ void CalendarRenderer::Init(int width, int height) {
 }
 
 bool CalendarRenderer::ReturnToToday() {
-    const bool changed = browse_date_ != 0 || selected_id_ != 0 || save_failed_;
+    const bool changed = browse_date_ != 0 || selected_id_ != 0 || save_failed_ || !result_notice_.empty();
     browse_date_ = 0;
     selected_id_ = 0;
     save_failed_ = false;
+    result_notice_.clear();
+    result_moved_view_ = false;
     return changed;
+}
+
+void CalendarRenderer::ShowResult(int date, const std::string& notice, bool is_error) {
+    if (date >= 0) {
+        const int today = Today();
+        browse_date_ = planner::ValidDate(date) && date != today ? date : 0;
+        selected_id_ = 0;
+        result_moved_view_ = browse_date_ != 0;
+    }
+    save_failed_ = false;
+    result_notice_ = notice;
+    result_is_error_ = is_error;
+}
+
+void CalendarRenderer::ClearResult() {
+    result_notice_.clear();
+    if (result_moved_view_) browse_date_ = 0;
+    result_moved_view_ = false;
 }
 
 bool CalendarRenderer::TasksChanged() const {
@@ -54,13 +74,15 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
         ++row;
     }
     if (cursor < 0) selected_id_ = 0;
-    DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor,
-                read_failed_ ? "无法读取待办" : save_failed_ ? "保存失败" : "");
+    const bool failure = read_failed_ || save_failed_;
+    const std::string notice = read_failed_ ? "无法读取待办" : save_failed_ ? "保存失败" : result_notice_;
+    DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor, notice,
+                failure || result_is_error_, indicators_);
     needs_full_refresh_ = false;
 }
 
 PersistentDisplayDependencies CalendarRenderer::GetPersistentDisplayDependencies() const {
-    return PersistentDependencyMask(PersistentDisplayDependency::PageDate);
+    return PersistentDisplayDependency::PageDate | PersistentDisplayDependency::Alerts;
 }
 
 bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
@@ -68,12 +90,22 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
     const int date = browse_date_ ? browse_date_ : today;
     const auto key = event.type;
     save_failed_ = false;
+    // A result message lasts until the next key, which then also acts.
+    const bool cleared_notice = !result_notice_.empty();
+    result_notice_.clear();
+    result_moved_view_ = false;
+    // Right after a voice memo moved the view to another day, 长按上 is the
+    // way home rather than the start of a selection there.
+    if (key == ButtonEvent::kUpLongPress && cleared_notice && browse_date_) {
+        ReturnToToday();
+        return true;
+    }
     if (key == ButtonEvent::kUpLongPress && (selected_id_ || view_ != PlannerView::Day)) {
         if (selected_id_) {
             selected_id_ = 0;
             return true;
         }
-        return ReturnToToday();
+        return ReturnToToday() || cleared_notice;
     }
 
     // Use the task ID that was on glass, even if a concurrent web edit
@@ -83,7 +115,7 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
         if (read_failed_) return true;
         const auto day = planner::TasksOnDate(tasks_, date);
         if (key == ButtonEvent::kUpLongPress) {
-            if (day.empty()) return ReturnToToday();
+            if (day.empty()) return ReturnToToday() || cleared_notice;
             selected_id_ = day.front()->id;
             return true;
         }
@@ -98,7 +130,7 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
         } else if (key == ButtonEvent::kDownClick) {
             selected_id_ = (item + 1 == day.end() ? day.front() : *(item + 1))->id;
         } else {
-            return false;
+            return cleared_notice;
         }
         return true;
     }
@@ -109,11 +141,11 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
         Settings("display", true).SetInt("planner_view", static_cast<int>(view_));
         return true;
     }
-    if (!date || (key != ButtonEvent::kUpClick && key != ButtonEvent::kDownClick)) return false;
+    if (!date || (key != ButtonEvent::kUpClick && key != ButtonEvent::kDownClick)) return cleared_notice;
     const int step = key == ButtonEvent::kUpClick ? -1 : 1;
     const int next = view_ == PlannerView::Month ? planner::AddMonths(date, step) :
                      planner::AddDays(date, view_ == PlannerView::Week ? step * 7 : step);
-    if (!next) return false;
+    if (!next) return cleared_notice;
     browse_date_ = next == today ? 0 : next;
     return true;
 }

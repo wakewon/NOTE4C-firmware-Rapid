@@ -55,6 +55,7 @@ class Mock(BaseHTTPRequestHandler):
                 text = {
                     "overnight": "明晚十点到后天早上六点值班，凌晨两点巡检。",
                     "soon": "两分钟后做语音联调自检。",
+                    "done": "第一项已经做完了。",
                 }.get(scenario, "明天下午三点做语音联调自检。")
                 self.json({"request_id": "local-mock", "text": text,
                            "duration_ms": len(samples) * 1000 // 32000})
@@ -74,6 +75,11 @@ class Mock(BaseHTTPRequestHandler):
                 answer = {"status": "ready", "items": [item]}
                 if scenario == "clarify":
                     answer = {"status": "clarify"}
+                elif scenario == "done":
+                    # Completes the first unfinished item listed for the day,
+                    # or asks again when the device listed none.
+                    listed = "当日未完成事项：1." in q["messages"][0]["content"]
+                    answer = {"status": "done", "done": [1]} if listed else {"status": "clarify"}
                 elif scenario == "invalid":
                     item["date"] = "2026-02-30"
                 elif scenario == "overnight":
@@ -123,7 +129,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1",help="Computer's reachable LAN IPv4 address")
     parser.add_argument("--port", type=int, default=18787)
-    parser.add_argument("--scenarios", nargs="+", choices=("ready", "invalid", "clarify", "overnight", "soon", "wrapped", "ambiguous"), default=["ready"])
+    parser.add_argument("--scenarios", nargs="+", choices=("ready", "invalid", "clarify", "overnight", "soon", "wrapped", "ambiguous", "done"), default=["ready"])
     args = parser.parse_args()
     with ScenarioServer((args.bind, args.port), Mock) as server:
         server.turn = 0

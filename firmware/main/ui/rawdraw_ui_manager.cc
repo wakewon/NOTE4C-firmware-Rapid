@@ -8,6 +8,7 @@
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "common/photo_storage.h"
 #include "common/reminders.h"
+#include "common/voice_memos.h"
 #include "rawdraw/style.h"
 #include "rawdraw/planner_font.h"
 #include "rawdraw/rawdraw.h"
@@ -40,6 +41,19 @@ static constexpr bool kEnableMinuteClockRefresh = false;
 // The render task holds the framebuffer mutex only for a dirty-rect merge or a
 // 30 KB snapshot, never across a waveform. Anything longer is a wedged task.
 static constexpr uint32_t kFramebufferLockTimeoutMs = 500;
+// How long a planner result line stays after the waveform that showed it. It
+// is drawn with the 30 s recovery, so taking it down comes first and *is* the
+// recovery.
+static constexpr int64_t kTransientHoldUs = 10LL * 1000 * 1000;
+
+// What the screen shows of the battery: 10 % steps. Each visible change is a
+// waveform, and a slow colour panel has no use for 76 % against 75 %. Never 0
+// while there is charge; protection works on the raw reading elsewhere.
+static int BatteryStep(int level) {
+    if (level < 0) return -1;
+    if (level == 0) return 0;
+    return std::clamp((level + 5) / 10 * 10, 10, 100);
+}
 
 namespace ui {
 
@@ -511,19 +525,18 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
     // The overlay belongs to the page it was opened over.
     quick_switch_open_ = false;
 
+    if (page == RawDrawPageId::VoiceMemos) {
+        voice_return_page_ = current_page_ == RawDrawPageId::Calendar || current_page_ == RawDrawPageId::Gallery
+            ? current_page_ : home_page_;
+    }
+
     // Initialize the new page renderer
     InitRenderer(page);
 
-    // Entering a menu from a photo page is drawn with the full-colour
-    // waveform, a deliberate exception for the look of the menus: a fast
-    // takeover of a whole photo leaves the menu in the paler fast yellow with
-    // a ghost of the photo until the idle recovery. From the native frame the
-    // driver plans every fast update, so navigation only redraws what changed.
-    // AP transfer and the Wi-Fi portal are not menus: their status changes
-    // within seconds of opening, so they open with the fast takeover and the
-    // update follows as one fast waveform.
-    const bool entering_menu = !IsInteractivePage(current_page_) && IsInteractivePage(page) &&
-                               page != RawDrawPageId::APTransfer;
+    // Every page switch is a fast waveform, menus included. Settings used to
+    // open with a full-colour refresh for the look of the native yellow, and
+    // the ~20 s it took was what one noticed about it. The fast takeover shows
+    // it in seconds; the idle recovery paints the native colours afterwards.
 
     // Switch current page
     SetCurrentPageId(page);
@@ -557,9 +570,8 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
         if (mutex) xSemaphoreGive(mutex);
 
         if (!TryDisplayCurrentPhotoRaw4Color()) {
-            const RefreshIntent intent = entering_menu ? RefreshIntent::FullColor :
-                page == RawDrawPageId::Calendar ? RefreshIntent::FastBwQuality :
-                                                 RefreshIntent::FastBwDeferredInteraction;
+            const RefreshIntent intent = page == RawDrawPageId::Calendar ? RefreshIntent::FastBwQuality
+                                                                         : RefreshIntent::FastBwDeferredInteraction;
             TriggerRefresh(intent);
         }
     }
@@ -643,7 +655,13 @@ bool RawDrawUiManager::HasGlobalChrome() const {
     const bool ebook_portrait_reader =
         current_page_ == RawDrawPageId::Ebook &&
         ebook_renderer_ && ebook_renderer_->IsPortraitReader();
-    return current_page_ != RawDrawPageId::Calendar && current_page_ != RawDrawPageId::VoiceMemos && !gallery_fullscreen && !ebook_portrait_reader;
+    // Every page reachable from the desktop menu draws its own header, with
+    // the battery and alerts in the same place on each. The status bar is
+    // left to pages nothing opens any more.
+    (void)gallery_fullscreen;
+    return current_page_ != RawDrawPageId::Calendar && current_page_ != RawDrawPageId::VoiceMemos &&
+           current_page_ != RawDrawPageId::Settings && current_page_ != RawDrawPageId::Gallery &&
+           current_page_ != RawDrawPageId::APTransfer && !ebook_portrait_reader;
 }
 
 PersistentDisplayContract RawDrawUiManager::GetCurrentPersistentDisplayContract() const {
@@ -688,10 +706,12 @@ PersistentDisplaySnapshot RawDrawUiManager::CapturePersistentSnapshot() const {
     snapshot.date_key = CurrentLocalDateKey();
     snapshot.minute_key = CurrentLocalMinuteKey();
     std::lock_guard<std::mutex> lock(ui_state_mutex_);
-    snapshot.battery_level = status_bar_data_.battery_level;
+    snapshot.battery_level = BatteryStep(status_bar_data_.battery_level);
     snapshot.wifi_connected = status_bar_data_.wifi_connected;
     snapshot.server_connected = status_bar_data_.server_connected;
     snapshot.battery_charging = status_bar_data_.battery_charging;
+    snapshot.alerts = (status_bar_data_.battery_alert ? kAlertBatteryLow : 0) |
+                      (status_bar_data_.network_alert ? kAlertNetwork : 0);
     return snapshot;
 }
 
@@ -737,6 +757,10 @@ rawdraw::PersistentDisplayDependencies RawDrawUiManager::GetPersistentChanges() 
         changed |= rawdraw::PersistentDependencyMask(
             rawdraw::PersistentDisplayDependency::Battery);
     }
+    if (current.alerts != displayed.alerts) {
+        changed |= rawdraw::PersistentDependencyMask(
+            rawdraw::PersistentDisplayDependency::Alerts);
+    }
     if (current.date_key != displayed.date_key) {
         changed |= rawdraw::PersistentDependencyMask(
             rawdraw::PersistentDisplayDependency::Date);
@@ -764,6 +788,7 @@ const char* RawDrawUiManager::DescribePersistentDependencies(
         {rawdraw::PersistentDisplayDependency::Date, "date"},
         {rawdraw::PersistentDisplayDependency::Time, "time"},
         {rawdraw::PersistentDisplayDependency::PageDate, "page_date"},
+        {rawdraw::PersistentDisplayDependency::Alerts, "alerts"},
     };
     size_t used = 0;
     for (const auto& entry : kEntries) {
@@ -990,11 +1015,15 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
         management_started_lan_ = false;
     }
 
+    // Already on the page (it was waiting for Wi-Fi): the new content is a
+    // page update, drawn like any other on this page -- fast, colour later.
+    const bool repaint = current_page_ == RawDrawPageId::APTransfer;
     if (use_lan) {
         const bool was_running = IsLanHttpServerRunning();
         ap_transfer_renderer_->SetInstructionContent("网页管理", wifi.GetSsid(), "",
-            "http://" + station_ip + "/", "相册传图  /  日程待办", "长按 BOOT 返回", true);
+            "http://" + station_ip + "/", "相册传图  /  日程待办", "长按上 返回", true);
         SwitchPage(RawDrawPageId::APTransfer);
+        if (repaint) RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
         if (!ap_transfer_server_->StartLan(station_ip)) {
             ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kError, "局域网服务启动失败");
             RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
@@ -1004,7 +1033,21 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
     } else {
         if (!IsApTransferModeRunning()) ap_transfer_renderer_->UseDefaultTransferInstructions();
         SwitchPage(RawDrawPageId::APTransfer);
+        if (repaint) RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
         ap_transfer_server_->Start();
+    }
+}
+
+void RawDrawUiManager::ShowWebManagementConnecting() {
+    if (!ap_transfer_renderer_) return;
+    ap_transfer_renderer_->SetInstructionContent("网页管理", WifiManager::GetInstance().GetSsid(), "", "", "",
+                                                 "长按上 返回", true);
+    ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kConnecting,
+                                    "连上后显示局域网地址，连不上改用热点");
+    if (current_page_ == RawDrawPageId::APTransfer) {
+        RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+    } else {
+        SwitchPage(RawDrawPageId::APTransfer);
     }
 }
 
@@ -1036,7 +1079,7 @@ void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
                                                      password,
                                                      url.empty() ? "http://192.168.4.1" : url,
                                                      "连接热点后打开页面配置 WiFi",
-                                                     "长按 BOOT 退出");
+                                                     "长按上 退出");
         ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kWaitingForConnection,
                                         "192.168.4.1");
     }
@@ -1094,8 +1137,11 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
             }
             return true;
         }
-        reminder::DismissNotice();
-        if (event.type == rawdraw::ButtonEvent::kBootClick) return true;
+        reminder::DismissNotice(true);
+        // BOOT and 长按上 only put the notice away; other keys also act on
+        // the page beneath it.
+        if (event.type == rawdraw::ButtonEvent::kBootClick ||
+            event.type == rawdraw::ButtonEvent::kUpLongPress) return true;
     }
     const bool navigation_click = IsNavigationClick(event);
     const bool queue_input_during_refresh = lcd_ && lcd_->AllowsInputDuringRefresh();
@@ -1107,7 +1153,11 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
 
     if (HandleDesktopMenuInput(event)) return true;
 
-    if (event.type == rawdraw::ButtonEvent::kBootLongPress && current_page_ == RawDrawPageId::APTransfer) {
+    // 长按上 leaves a service page like any other page; BOOT long press is the
+    // older gesture and still works.
+    if ((event.type == rawdraw::ButtonEvent::kBootLongPress ||
+         event.type == rawdraw::ButtonEvent::kUpLongPress) &&
+        current_page_ == RawDrawPageId::APTransfer) {
         StopApTransferMode();
         return true;
     }
@@ -1126,6 +1176,26 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     // Route event to active page renderer
     const auto previous_page = current_page_;
     bool handled = renderer->HandleInput(event);
+    if (current_page_ == RawDrawPageId::VoiceMemos) {
+        int date = 0;
+        switch (memo_renderer_->TakeExit(&date)) {
+            case rawdraw::VoiceMemoRenderer::Exit::Back:
+                SwitchPage(voice_return_page_);
+                return true;
+            case rawdraw::VoiceMemoRenderer::Exit::Planner:
+                SwitchToPlannerAt(date, {}, false);
+                return true;
+            case rawdraw::VoiceMemoRenderer::Exit::None:
+                break;
+        }
+    }
+    // The gallery has no level to back out of: 长按上 returns to the planner
+    // when that is the standby desktop, as from any other page's top level.
+    if (!handled && event.type == rawdraw::ButtonEvent::kUpLongPress &&
+        current_page_ == RawDrawPageId::Gallery && home_page_ != RawDrawPageId::Gallery) {
+        SwitchPage(home_page_);
+        return true;
+    }
     // A Settings action may have already rendered a new page or the menu.
     if (current_page_ != previous_page || quick_switch_open_) return true;
 
@@ -1181,6 +1251,15 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
     }
     framebuffer_date_key_ = CurrentLocalDateKey();
     std::lock_guard<std::mutex> lock(ui_state_mutex_);
+    const rawdraw::DeviceIndicators indicators{BatteryStep(status_bar_data_.battery_level),
+                                               status_bar_data_.battery_charging,
+                                               status_bar_data_.battery_alert,
+                                               status_bar_data_.network_alert};
+    calendar_renderer_->SetIndicators(indicators);
+    memo_renderer_->SetIndicators(indicators);
+    settings_renderer_->SetIndicators(indicators);
+    photo_gallery_renderer_->SetIndicators(indicators);
+    ap_transfer_renderer_->SetIndicators(indicators);
     if (!reminder_lines_.empty()) {
         const auto* font = &planner_pixel_16;
         rawdraw::Clear(fb, width, height);
@@ -1212,15 +1291,17 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
             line_width += advance;
         }
         rawdraw::DrawText(fb, width, 20, y, begin, font, rawdraw::BLACK, height);
-        rawdraw::DrawRect(fb, width, {0, height-30, width, 30}, rawdraw::BLACK);
-        const char* footer = reminder_lines_.size() > 1 ? "上下切换提醒     BOOT 收起" : "BOOT 收起";
-        rawdraw::DrawText(fb, width, 14, height-22, footer, font, rawdraw::YELLOW, height);
+        if (reminder_lines_.size() > 1) {
+            rawdraw::DrawFooterHints(fb, width, height, {{"上下", "切换提醒"}, {"BOOT", "收起"}, {"长按上", "收起"}});
+        } else {
+            rawdraw::DrawFooterHints(fb, width, height, {{"BOOT", "收起"}, {"长按上", "收起"}});
+        }
         framebuffer_holds_page_ = true;
         return;
     }
     if (quick_switch_open_) {
         rawdraw::DrawDesktopMenu(fb, width, height, desktop_cursor_, home_page_ == RawDrawPageId::Calendar,
-                                 IsHttpServerRunning(), desktop_save_failed_);
+                                 IsHttpServerRunning(), desktop_save_failed_, indicators);
         framebuffer_holds_page_ = true;
         return;
     }
@@ -1387,7 +1468,7 @@ void RawDrawUiManager::DrawStatusBar(uint8_t* fb, int width, int height) {
         const int battery_w = status_bar_data_.battery_vertical ? 9 : 26;
         const int battery_x = width - padding - battery_slot_w + (battery_slot_w - battery_w);
         const int battery_y = center_y - battery_h / 2;
-        DrawBatteryIcon(fb, width, battery_x, battery_y, status_bar_data_.battery_level,
+        DrawBatteryIcon(fb, width, battery_x, battery_y, BatteryStep(status_bar_data_.battery_level),
                         status_bar_data_.battery_vertical, bar_ink, alert_ink);
         right_x = battery_x - 8;
     }
@@ -1720,9 +1801,26 @@ bool RawDrawUiManager::ReturnToHomeForSleep() {
     const bool dismiss_menu = quick_switch_open_;
     quick_switch_open_ = false;
     if (current_page_ == home_page_) {
-        const bool reset = home_page_ == RawDrawPageId::Calendar &&
-            (calendar_renderer_->ReturnToToday() || calendar_renderer_->TasksChanged());
-        if (!dismiss_menu && !reset) return false;
+        if (home_page_ == RawDrawPageId::Calendar) {
+            // A wake that never drew the planner leaves the retained frame
+            // alone. Its renderer has not read the store, so its revision lags
+            // the reminder module's read on every timer wake, and taking that
+            // for a change repainted the planner in full colour before each
+            // sleep (and, on an early wake, just before the reminder itself).
+            const bool moved = calendar_renderer_->ReturnToToday();
+            const bool edited = current_state_matches_display_ && calendar_renderer_->TasksChanged();
+            if (!dismiss_menu && !moved && !edited) return false;
+            if (!RenderActivePageToFramebuffer()) return false;
+            if (!dismiss_menu && !lcd_->FramebufferDiffersFromLastRefresh()) {
+                // Only the revision moved (a delivered reminder's flag): any
+                // colour debt is settled by the sleep path itself.
+                RecordCurrentFrameAsDisplayed();
+                return false;
+            }
+            TriggerRefresh(RefreshIntent::FullColor);
+            return true;
+        }
+        if (!dismiss_menu) return false;
     } else {
         SetCurrentPageWithoutRender(home_page_);
         if (page_switch_cb_) page_switch_cb_(home_page_);
@@ -1731,14 +1829,19 @@ bool RawDrawUiManager::ReturnToHomeForSleep() {
     return true;
 }
 
-void RawDrawUiManager::SetReminderNotice(const std::vector<std::string>& lines) {
+void RawDrawUiManager::SetReminderNotice(const std::vector<std::string>& lines, bool by_key) {
     {
         std::lock_guard lock(ui_state_mutex_);
         if (lines.empty() && reminder_lines_.empty()) return;
         reminder_lines_ = lines;
         reminder_index_ = 0;
     }
-    RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+    // Shown with the 30 s recovery, so the timed dismissal (16 s) comes first
+    // and pays that recovery with the page underneath: on a reminder wake that
+    // is the inverse/restore pair and one colour waveform, where it used to
+    // be a pair, a fast dismissal and then the colour waveform.
+    if (!lines.empty() || by_key) RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+    else EndTransientRefresh();
 }
 
 bool RawDrawUiManager::ShowLowBatteryNotice(int battery_level) {
@@ -1748,43 +1851,36 @@ bool RawDrawUiManager::ShowLowBatteryNotice(int battery_level) {
         ESP_LOGW(kTag, "Framebuffer busy; low-battery notice not drawn");
         return false;
     }
-    const auto& theme = rawdraw::ThemeManager::Get();
-    const rawdraw::Color ink = theme.ColorFor(rawdraw::ThemeToken::TextPrimary);
-    const rawdraw::Color secondary = theme.ColorFor(rawdraw::ThemeToken::TextSecondary);
-    const rawdraw::Color danger = theme.Style(rawdraw::ThemeToken::Danger).border;
-    rawdraw::Clear(fb, width_, height_);
+    using rawdraw::BLACK;
+    using rawdraw::RED;
+    using rawdraw::WHITE;
+    using rawdraw::YELLOW;
+    const lv_font_t* font = &planner_pixel_16;
+    auto fill = [&](int x, int y, int w, int h, rawdraw::Color c) { rawdraw::DrawRect(fb, width_, {x, y, w, h}, c); };
+    auto text = [&](int x, int y, const char* value, rawdraw::Color c) {
+        rawdraw::DrawText(fb, width_, x, y, value, font, c, height_);
+    };
+    auto centered = [&](int y, const char* value, rawdraw::Color c) {
+        text((width_ - rawdraw::MeasureTextWidth(value, font)) / 2, y, value, c);
+    };
+    rawdraw::SetFramebufferHeightHint(height_);
+    memset(fb, 0x55, (width_ + 3) / 4 * height_);
 
-    // A battery outline with an almost empty red cell, then two lines of text.
-    const int body_w = 120;
-    const int body_h = 56;
-    const int body_x = (width_ - body_w) / 2 - 4;
-    const int body_y = 62;
-    rawdraw::DrawRectBorder(fb, width_, {body_x, body_y, body_w, body_h}, 3, ink);
-    rawdraw::DrawRect(fb, width_, {body_x + body_w, body_y + 16, 8, body_h - 32}, ink);
-    rawdraw::DrawRect(fb, width_, {body_x + 7, body_y + 7, 14, body_h - 14}, danger);
-
-    const lv_font_t* title_font = &SourceHanSansSC_Medium_slim;
-    const lv_font_t* body_font = &SourceHanSansSC_Regular_slim;
+    // The planner family's look: a black header, a large pixel battery with a
+    // red sliver of charge, and a black footer saying what brings it back.
+    fill(0, 0, width_, 40, BLACK);
     char title[32];
-    if (battery_level >= 0) {
-        snprintf(title, sizeof(title), "电量不足 %d%%", battery_level);
-    } else {
-        snprintf(title, sizeof(title), "电量不足");
-    }
-    const char* line1 = "请连接充电器";
-    const char* line2 = home_page_ == RawDrawPageId::Calendar ? "充电后恢复日程" : "充电后恢复相册轮播";
-    const int title_w = rawdraw::MeasureTextWidth(title, title_font);
-    rawdraw::DrawText(fb, width_, (width_ - title_w) / 2,
-                      rawdraw::InkCenteredTextTopYInBox(title_font, title, 146, 28, 0),
-                      title, title_font, danger, height_);
-    const int line1_w = rawdraw::MeasureTextWidth(line1, body_font);
-    rawdraw::DrawText(fb, width_, (width_ - line1_w) / 2,
-                      rawdraw::InkCenteredTextTopYInBox(body_font, line1, 186, 24, 0),
-                      line1, body_font, ink, height_);
-    const int line2_w = rawdraw::MeasureTextWidth(line2, body_font);
-    rawdraw::DrawText(fb, width_, (width_ - line2_w) / 2,
-                      rawdraw::InkCenteredTextTopYInBox(body_font, line2, 214, 24, 0),
-                      line2, body_font, secondary, height_);
+    if (battery_level >= 0) snprintf(title, sizeof(title), "电量不足  %d%%", battery_level);
+    else snprintf(title, sizeof(title), "电量不足");
+    text(16, 12, title, WHITE);
+    const int bx = 104, by = 70, bw = 176, bh = 84;
+    rawdraw::DrawRectBorder(fb, width_, {bx, by, bw, bh}, 6, BLACK);
+    fill(bx + bw, by + 24, 12, bh - 48, BLACK);
+    fill(bx + 12, by + 12, 20, bh - 24, RED);
+    centered(180, "请连接充电器", BLACK);
+    centered(206, home_page_ == RawDrawPageId::Calendar ? "充电后恢复日程" : "充电后恢复相册轮播", BLACK);
+    fill(0, rawdraw::kFooterTop, width_, height_ - rawdraw::kFooterTop, BLACK);
+    centered(rawdraw::kFooterTop + 6, "接上充电器或按键即可唤醒", YELLOW);
     lcd_->UnlockFramebuffer();
 
     // The glass no longer shows the page state, and nothing on it depends on
@@ -1811,14 +1907,16 @@ bool RawDrawUiManager::UpdateStatusBar(const RawDrawStatusBarData& data) {
     const bool changed = status_bar_data_.wifi_connected != data.wifi_connected ||
                          status_bar_data_.server_connected != data.server_connected ||
                          status_bar_data_.bluetooth_enabled != data.bluetooth_enabled ||
-                         status_bar_data_.battery_level != data.battery_level ||
+                         BatteryStep(status_bar_data_.battery_level) != BatteryStep(data.battery_level) ||
                          status_bar_data_.battery_charging != data.battery_charging ||
                          status_bar_data_.battery_vertical != data.battery_vertical ||
                          status_bar_data_.page_title != data.page_title ||
                          status_bar_data_.central_text != data.central_text ||
                          status_bar_data_.date_format != data.date_format ||
                          status_bar_data_.server_date != data.server_date ||
-                         status_bar_data_.server_weekday != data.server_weekday;
+                         status_bar_data_.server_weekday != data.server_weekday ||
+                         status_bar_data_.battery_alert != data.battery_alert ||
+                         status_bar_data_.network_alert != data.network_alert;
     if (!data.page_title.empty()) {
         status_bar_data_.page_title = data.page_title;
     }
@@ -1832,6 +1930,8 @@ bool RawDrawUiManager::UpdateStatusBar(const RawDrawStatusBarData& data) {
     status_bar_data_.date_format = data.date_format;
     status_bar_data_.server_date = data.server_date;
     status_bar_data_.server_weekday = data.server_weekday;
+    status_bar_data_.battery_alert = data.battery_alert;
+    status_bar_data_.network_alert = data.network_alert;
     if (changed) {
         ESP_LOGI(kTag, "statusbar update wifi=%d server=%d bt=%d battery=%d vertical=%d title='%s' central='%s'",
                  status_bar_data_.wifi_connected ? 1 : 0,
@@ -1887,7 +1987,73 @@ void RawDrawUiManager::OnTransientRefreshTimer(void* arg) {
     }
 }
 
+void RawDrawUiManager::PumpVoiceResult() {
+    const bool busy = voice::MemoWorkerBusy();
+    const bool finished = voice_worker_was_busy_ && !busy;
+    voice_worker_was_busy_ = busy;
+    if (!finished || quick_switch_open_ || !reminder_lines_.empty()) return;
+    const auto state = voice::GetMemoState();
+    const bool success = state.last_saved_memo != 0 && !state.added.empty();
+    const int date = success && !state.completed ? state.added.front().date : 0;
+    if (current_page_ == RawDrawPageId::VoiceMemos) {
+        // Spoken on the planner and waited for: the planner, showing the day
+        // the memo changed, is the confirmation. A failure stays here, where
+        // the memo can be retried.
+        if (success && voice_return_page_ == RawDrawPageId::Calendar) {
+            SwitchToPlannerAt(date, state.notice, false);
+        }
+    } else if (current_page_ == RawDrawPageId::Calendar && !state.notice.empty()) {
+        // Left the voice page while it worked: report on the planner instead.
+        if (success) calendar_renderer_->ShowResult(date, state.notice, false);
+        else calendar_renderer_->ShowResult(-1, "语音：" + state.notice, true);
+        RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+        transient_pending_ = true;
+        transient_end_us_ = 0;
+    }
+}
+
+void RawDrawUiManager::SwitchToPlannerAt(int date, const std::string& notice, bool is_error) {
+    SetCurrentPageWithoutRender(RawDrawPageId::Calendar);
+    calendar_renderer_->ShowResult(date, notice, is_error);
+    if (page_switch_cb_) page_switch_cb_(RawDrawPageId::Calendar);
+    RefreshActivePage(notice.empty() ? RefreshIntent::FastBwQuality
+                                     : RefreshIntent::FastBwDeferredInteraction);
+    transient_pending_ = !notice.empty();
+    transient_end_us_ = 0;
+}
+
+void RawDrawUiManager::EndTransientRefresh() {
+    // The fast waveform that showed the message left a colour recovery owed;
+    // paying it now with the message gone is one waveform instead of two.
+    // Without that debt (the message was drawn in full colour), a fast
+    // waveform removes it.
+    const bool recovery_owed = lcd_ && lcd_->NeedsFullColorRecovery();
+    RefreshActivePage(recovery_owed ? RefreshIntent::FullColor : RefreshIntent::FastBwQuality);
+}
+
+void RawDrawUiManager::PumpTransient() {
+    if (!transient_pending_) return;
+    if (current_page_ != RawDrawPageId::Calendar || quick_switch_open_ ||
+        !reminder_lines_.empty() || !calendar_renderer_->HasResult()) {
+        // A key, a page change or an overlay already took it off the glass.
+        transient_pending_ = false;
+        return;
+    }
+    if (!lcd_ || lcd_->IsRefreshPending()) return;
+    const int64_t now = esp_timer_get_time();
+    if (transient_end_us_ == 0) {
+        transient_end_us_ = now + kTransientHoldUs;
+        return;
+    }
+    if (now < transient_end_us_) return;
+    transient_pending_ = false;
+    calendar_renderer_->ClearResult();
+    EndTransientRefresh();
+}
+
 void RawDrawUiManager::PumpClockRefresh() {
+    PumpVoiceResult();
+    PumpTransient();
     bool gallery_page_changed = false;
     // An upload or deletion over HTTP changes the visible gallery while
     // someone is using the web page: show it now, recover the colours after.
@@ -1933,9 +2099,16 @@ void RawDrawUiManager::PumpClockRefresh() {
             NotifySlideshowDwellReset();
         }
     }
-    const bool voice_changed = current_page_ == RawDrawPageId::VoiceMemos && !quick_switch_open_ &&
+    // Both wait while an overlay is up or a waveform is still running: a
+    // delivered reminder bumps the planner's revision in the same tick that
+    // queues its notice, and comparing against the frame before that notice
+    // re-requested the refresh with the 10 s recovery, which then ran before
+    // the notice's own dismissal. They are picked up on a later tick.
+    const bool page_settled = !quick_switch_open_ && reminder_lines_.empty() &&
+                              lcd_ && !lcd_->IsRefreshPending();
+    const bool voice_changed = page_settled && current_page_ == RawDrawPageId::VoiceMemos &&
                                memo_renderer_->Changed();
-    const bool planner_changed = current_page_ == RawDrawPageId::Calendar &&
+    const bool planner_changed = page_settled && current_page_ == RawDrawPageId::Calendar &&
         current_state_matches_display_ && calendar_renderer_->TasksChanged();
     const bool page_pending =
         active_page_refresh_pending_.exchange(false, std::memory_order_acq_rel);
@@ -1964,9 +2137,15 @@ void RawDrawUiManager::PumpClockRefresh() {
         RefreshActivePage(intent);
     } else if ((planner_changed || voice_changed) && RenderActivePageToFramebuffer()) {
         // A phone may have edited a different week or month. Only power the
-        // panel when the visible pixels actually changed.
-        if (lcd_->FramebufferDiffersFromLastRefresh()) TriggerRefresh(RefreshIntent::FastBwQuality);
-        else RecordCurrentFrameAsDisplayed();
+        // panel when the visible pixels actually changed. Voice progress
+        // takes the 30 s recovery: a memo's steps span more than 10 s, and a
+        // quality recovery then ran a 23 s colour waveform in the middle.
+        if (lcd_->FramebufferDiffersFromLastRefresh()) {
+            TriggerRefresh(voice_changed ? RefreshIntent::FastBwDeferredInteraction
+                                         : RefreshIntent::FastBwQuality);
+        } else {
+            RecordCurrentFrameAsDisplayed();
+        }
     }
 
     if (!kEnableMinuteClockRefresh) {

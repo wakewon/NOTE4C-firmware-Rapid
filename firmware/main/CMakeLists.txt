@@ -65,6 +65,7 @@ set(SOURCES
     "common/voice_provider.cc"
     "common/voice_contract.cc"
     "common/voice_settings.cc"
+    "common/time_zone.cc"
     "common/photo_storage.cc"
     "common/photo_downloader.cc"
     "common/storage_manager.cc"

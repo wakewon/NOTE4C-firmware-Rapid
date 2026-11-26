@@ -93,14 +93,17 @@ bool Connected(const ProviderConfig& config) {
     if (config.allow_lan_mock || WifiManager::GetInstance().IsConnected()) return true;
     SetActivity(Activity::Connecting);
     if (!Application::GetInstance().RequestVoiceConnection()) return false;
-    for (int i = 0; i < 40; ++i) {
+    // Normally already joined during the recording. Wait out most of the
+    // application's 35 s attempt rather than give up at 10 s on a slow DHCP.
+    for (int i = 0; i < 120; ++i) {
         vTaskDelay(pdMS_TO_TICKS(250));
         if (WifiManager::GetInstance().IsConnected()) return true;
     }
     return false;
 }
 
-std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::Task>& added) {
+std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::Task>& added,
+                    bool& completed) {
     // If power was lost between committing the tasks and unlinking the
     // request, cleanup on retry needs neither network access nor another model call.
     std::vector<planner::Task> tasks;
@@ -136,15 +139,34 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
         time_t recorded = memo.created;
         const int date = LocalDate(recorded);
         if (!date || !localtime_r(&recorded, &local)) return "录音时未校时，可查看文字后手动添加";
-        tasks.clear();
-        if (!ExtractTasks(config, memo.transcript, date, tasks, error, local.tm_hour * 60 + local.tm_min))
+        // The model may also be told that something on this day is done. It
+        // sees the day's unfinished items, numbered, and may only name those.
+        std::vector<planner::Task> open;
+        for (const auto* task : planner::TasksOnDate(tasks, date)) {
+            if (!task->done && open.size() < kMaxListedTasks) open.push_back(*task);
+        }
+        Intent intent;
+        if (!ExtractIntent(config, memo.transcript, date, local.tm_hour * 60 + local.tm_min, open, intent, error))
             return error.empty() ? "时间不明确，请重新录制或手动添加" : error;
-        const auto result = planner::AddMemoTasks(memo.id, tasks);
-        if (result != planner::Result::Saved)
-            return result == planner::Result::Full ? "日程已满，清理后重试" : "事项写入失败，请重试";
-        saved_notice = tasks.size() == 1 ? "已加入日程 · " + tasks.front().title
-                                      : "已加入日程 · 共 " + std::to_string(tasks.size()) + " 项";
-        added = std::move(tasks);
+        if (!intent.complete.empty()) {
+            const auto result = planner::CompleteTasks(intent.complete);
+            if (result == planner::Result::Missing || result == planner::Result::Conflict)
+                return "待办已在别处修改，请重试";
+            if (result != planner::Result::Saved) return "待办保存失败，请重试";
+            saved_notice = intent.complete.size() == 1
+                ? "已完成 · " + intent.complete.front().title
+                : "已完成 " + std::to_string(intent.complete.size()) + " 项待办";
+            added = std::move(intent.complete);
+            for (auto& task : added) task.done = true;
+            completed = true;
+        } else {
+            const auto result = planner::AddMemoTasks(memo.id, intent.add);
+            if (result != planner::Result::Saved)
+                return result == planner::Result::Full ? "日程已满，清理后重试" : "事项写入失败，请重试";
+            saved_notice = intent.add.size() == 1 ? "已加入日程 · " + intent.add.front().title
+                                                  : "已加入日程 · 共 " + std::to_string(intent.add.size()) + " 项";
+            added = std::move(intent.add);
+        }
     }
     return store::Remove(memo) ? "" : "事项已保存，暂存清理待重试";
 }
@@ -167,6 +189,12 @@ void Work(void*) {
 
         std::string error;
         if (recording) {
+            // Join Wi-Fi while the person speaks: the transcription needs it
+            // the moment the key is released, and a connection takes ~5 s.
+            ProviderConfig config;
+            std::string config_error;
+            if (LoadProviderConfig(config, config_error) && !WifiManager::GetInstance().IsConnected())
+                Application::GetInstance().RequestVoiceConnection();
             error = Record(memo);
             ReleaseMicrophone();  // Also release if setup failed before opening the codec.
             if (error.empty()) {
@@ -178,7 +206,8 @@ void Work(void*) {
         }
         std::string saved_notice;
         std::vector<planner::Task> added;
-        if (error.empty()) error = Process(memo, saved_notice, added);
+        bool completed = false;
+        if (error.empty()) error = Process(memo, saved_notice, added, completed);
         std::lock_guard lock(mutex);
         auto item = Find(memo.id);
         if (item != state.memos.end()) {
@@ -191,6 +220,7 @@ void Work(void*) {
         }
         if (!added.empty()) {
             state.added = std::move(added);
+            state.completed = completed;
             state.last_saved_memo = memo.id;
         }
         state.activity = Activity::Idle;
@@ -225,6 +255,7 @@ bool Start(bool recording, uint32_t id) {
     state.active_id = id;
     state.last_saved_memo = 0;
     state.added.clear();
+    state.completed = false;
     busy.store(true);
     Notice("");
     if (xTaskCreate(Work, "voice_memo", 12 * 1024, nullptr, 4, nullptr) == pdPASS) return true;
@@ -240,6 +271,7 @@ bool Start(bool recording, uint32_t id) {
 MemoState GetMemoState() { std::lock_guard lock(mutex); Load(); return state; }
 uint32_t MemoRevision() { return revision.load(); }
 bool MemoBusy() { return busy.load() || reminder_audio.load(); }
+bool MemoWorkerBusy() { return busy.load(); }
 bool RecordingAudioActive() { return recording_audio.load(); }
 bool AudioInUse() { return recording_audio.load() || reminder_audio.load(); }
 bool StartRecording() { return Start(true, 0); }

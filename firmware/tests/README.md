@@ -100,6 +100,7 @@ capacity, corruption and G.711 audio checks in a private temporary directory.
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
   -DREMINDER_DIRECTORY='"."' -I main tests/reminder_test.cc \
   main/common/reminder_schedule.cc main/common/reminder_cache.cc main/common/planner.cc \
+  main/common/time_zone.cc \
   -o /tmp/note4c_reminder_test
 /tmp/note4c_reminder_test
 ```
@@ -111,7 +112,8 @@ From `firmware/`, run the deadline, PCM companding and flash-cache checks.
 ```sh
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
   -DREMINDER_DIRECTORY='"."' -I main tests/reminder_test.cc main/common/planner.cc \
-  main/common/reminder_schedule.cc main/common/reminder_cache.cc -o /tmp/note4c_reminder_test
+  main/common/reminder_schedule.cc main/common/reminder_cache.cc main/common/time_zone.cc \
+  -o /tmp/note4c_reminder_test
 /tmp/note4c_reminder_test
 ```
 

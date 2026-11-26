@@ -168,7 +168,41 @@ void Check(const Paper& p, int x, int y, bool done, Color ink = BLACK, Color pap
     }
 }
 
-void Header(const Paper& p, PlannerView view, int date) {
+// A battery outline 23 px wide including its tip, 12 px tall.
+void BatteryGlyph(const Paper& p, int x, int y, Color outline, int fill_px, Color fill) {
+    DrawRectBorder(p.fb, p.w, {x, y, 20, 12}, 2, outline);
+    p.Fill(x + 20, y + 3, 3, 6, outline);
+    if (fill_px > 0) p.Fill(x + 3, y + 3, std::min(fill_px, 14), 6, fill);
+}
+
+// Yellow chips, legible in both refreshes: the fast waveform turns the red
+// marks black, which still reads as an empty cell and a struck-out signal.
+constexpr int kBatteryChipW = 34;
+constexpr int kNetworkChipW = 30;
+constexpr int kChipGap = 4;
+
+void BatteryAlertChip(const Paper& p, int x, int top) {
+    p.Fill(x, top, kBatteryChipW, 24, YELLOW);
+    BatteryGlyph(p, x + 5, top + 6, RED, 0, RED);
+}
+
+void NetworkAlertChip(const Paper& p, int x, int top) {
+    p.Fill(x, top, kNetworkChipW, 24, YELLOW);
+    for (int i = 0; i < 4; ++i) {
+        const int bar = 4 + 3 * i;
+        DrawRectBorder(p.fb, p.w, {x + 5 + i * 5, top + 19 - bar, 3, bar}, 1, BLACK);
+    }
+    for (int t = 0; t < 2; ++t) DrawLine(p.fb, p.w, {x + 4, top + 4 + t}, {x + 25, top + 19 + t}, RED);
+}
+
+int AlertsWidth(const DeviceIndicators& d) {
+    int width = 0;
+    if (d.battery_alert) width += kBatteryChipW;
+    if (d.network_alert) width += (width ? kChipGap : 0) + kNetworkChipW;
+    return width;
+}
+
+void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& indicators) {
     p.Fill(0, 0, p.w, 40, BLACK);
     // A two-ring tear-off sheet, drawn on the physical pixel grid.
     p.Fill(15, 12, 22, 20, YELLOW);
@@ -181,6 +215,9 @@ void Header(const Paper& p, PlannerView view, int date) {
         p.Fill(151, 12, 1, 16, WHITE);
         p.Text(162, 12, std::to_string(date / 10000), kBody, YELLOW);
     }
+
+    // Between the year and the view tabs; empty while battery and Wi-Fi are fine.
+    DrawHeaderAlerts(p.fb, p.w, p.h, 236, 8, indicators);
 
     constexpr const char* labels[] = {"日", "周", "月"};
     for (int i = 0; i < 3; ++i) {
@@ -199,25 +236,31 @@ void KeyHint(const Paper& p, int x, const char* key, const char* action) {
 }
 
 void Footer(const Paper& p, PlannerView view, bool has_tasks, int selection,
-            bool has_date, const std::string& notice) {
-    p.Fill(0, kFooterY, p.w, p.h - kFooterY, BLACK);
+            bool has_date, const std::string& notice, bool notice_is_error) {
     if (!notice.empty()) {
-        p.Fill(13, kFooterY + 5, 19, 18, RED);
-        p.Text(18, kFooterY + 6, "!", kBody, WHITE);
+        p.Fill(0, kFooterY, p.w, p.h - kFooterY, BLACK);
+        if (notice_is_error) {
+            p.Fill(13, kFooterY + 5, 19, 18, RED);
+            p.Text(18, kFooterY + 6, "!", kBody, WHITE);
+        } else {
+            p.Fill(13, kFooterY + 5, 19, 18, YELLOW);
+            Check(p, 16, kFooterY + 8, true, BLACK, YELLOW);
+        }
         p.Text(40, kFooterY + 6, Fit(notice, 345), kBody, WHITE);
         return;
     }
     if (!has_date) {
-        KeyHint(p, 14, "长按 BOOT", "录音");
-        KeyHint(p, 209, "长按下", "菜单");
+        DrawFooterHints(p.fb, p.w, p.h, {{"按住 BOOT", "说话"}, {"长按下", "菜单"}});
         return;
     }
     const bool editing = selection >= 0;
     const char* period = view == PlannerView::Day ? "翻日" : (view == PlannerView::Week ? "翻周" : "翻月");
-    KeyHint(p, 10, "上下", editing ? "选项" : period);
-    KeyHint(p, 97, "BOOT", editing ? "勾选" : "视图");
-    KeyHint(p, 184, "长按上", editing ? "退出" : (has_tasks && view == PlannerView::Day ? "勾选" : "今天"));
-    KeyHint(p, 288, "长按下", "菜单");
+    // 长按上 backs out of whatever is open; on a day with items and nothing
+    // to back out of, it starts choosing one.
+    DrawFooterHints(p.fb, p.w, p.h, {{"上下", editing ? "选项" : period},
+                                     {"BOOT", editing ? "勾选" : "视图"},
+                                     {"长按上", editing ? "返回" : (has_tasks && view == PlannerView::Day ? "选择" : "今天")},
+                                     {"长按下", "菜单"}});
 }
 
 void Totals(const Paper& p, const Entries& entries, int x, int y, int width) {
@@ -476,22 +519,79 @@ void ClockSetup(const Paper& p) {
     DrawCircle(p.fb, p.w, {69, 134}, 4, RED);
     p.Fill(148, 48, 244, 34, YELLOW);
     p.Text(160, 57, "等待校时");
-    p.Text(152, 115, "长按下键，选择网页管理。");
-    p.Text(152, 145, "用手机连接设备，");
-    p.Text(152, 171, "为日程簿校准日期。");
+    p.Text(152, 115, "联网后自动校准时间。");
+    p.Text(152, 145, "长按下键打开菜单，");
+    p.Text(152, 171, "在设置中开启 Wi-Fi。");
 }
 
 }  // namespace
 
+void DrawFooterHints(uint8_t* fb, int width, int height, const KeyHints& hints) {
+    const Paper p{fb, width, height};
+    p.Fill(0, kFooterY, width, height - kFooterY, BLACK);
+    std::vector<int> widths;
+    int total = 0;
+    for (const auto& [key, action] : hints) {
+        widths.push_back(MeasureTextWidth(key.c_str(), kBody) + 13 +
+                         MeasureTextWidth(action.c_str(), kBody));
+        total += widths.back();
+    }
+    const int count = static_cast<int>(hints.size());
+    const int gap = count > 1 ? std::clamp((width - 20 - total) / (count - 1), 8, 40) : 0;
+    int x = 10;
+    for (int i = 0; i < count; ++i) {
+        KeyHint(p, x, hints[i].first.c_str(), hints[i].second.c_str());
+        x += widths[i] + gap;
+    }
+}
+
+int DrawHeaderStatus(uint8_t* fb, int width, int height, int right, int top,
+                     const DeviceIndicators& d) {
+    const Paper p{fb, width, height};
+    int x = right;
+    if (d.battery_level >= 0) {
+        if (d.battery_alert) {
+            x -= kBatteryChipW;
+            BatteryAlertChip(p, x, top);
+        } else {
+            x -= 23;
+            const int level = std::clamp(d.battery_level, 0, 100);
+            BatteryGlyph(p, x, top + 6, WHITE, std::max(level * 14 / 100, level ? 1 : 0), YELLOW);
+        }
+        const std::string label = (d.charging ? "充电 " : "") + std::to_string(d.battery_level) + "%";
+        x -= MeasureTextWidth(label.c_str(), kBody) + 5;
+        p.Text(x, top + 4, label, kBody, WHITE);
+    }
+    if (d.network_alert) {
+        x -= kNetworkChipW + 8;
+        NetworkAlertChip(p, x, top);
+    }
+    return x;
+}
+
+void DrawHeaderAlerts(uint8_t* fb, int width, int height, int center_x, int top,
+                      const DeviceIndicators& d) {
+    const int total = AlertsWidth(d);
+    if (!total) return;
+    const Paper p{fb, width, height};
+    int x = center_x - total / 2;
+    if (d.battery_alert) {
+        BatteryAlertChip(p, x, top);
+        x += kBatteryChipW + kChipGap;
+    }
+    if (d.network_alert) NetworkAlertChip(p, x, top);
+}
+
 void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
                  int today, const Tasks& tasks, int selected_task,
-                 const std::string& notice) {
+                 const std::string& notice, bool notice_is_error,
+                 const DeviceIndicators& indicators) {
     if (!fb || width != 400 || height != 300) return;
     const Paper p{fb, width, height};
     SetFramebufferHeightHint(height);
     std::memset(fb, 0x55, (width + 3) / 4 * height);
     const bool valid = planner::ValidDate(date);
-    Header(p, view, valid ? date : 0);
+    Header(p, view, valid ? date : 0, indicators);
     const Entries day = Between(tasks, date, date);
     if (!valid) {
         ClockSetup(p);
@@ -508,11 +608,12 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
             break;
         }
     }
-    Footer(p, view, day.Count() != 0, selected_task, valid, notice);
+    Footer(p, view, day.Count() != 0, selected_task, valid, notice, notice_is_error);
 }
 
 void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
-                     bool planner_home, bool web_running, bool save_failed) {
+                     bool planner_home, bool web_running, bool save_failed,
+                     const DeviceIndicators& indicators) {
     if (!fb || width != 400 || height != 300) return;
     const Paper p{fb, width, height};
     SetFramebufferHeightHint(height);
@@ -521,10 +622,12 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
     p.Fill(15, 12, 25, 24, YELLOW);
     for (int y : {18, 23, 28}) p.Fill(20, y, 15, 2, BLACK);
     p.Text(53, 17, "桌面菜单", kBody, WHITE);
-    p.Right(384, 17, planner_home ? "待机显示  日程簿" : "待机显示  相册", YELLOW);
+    const char* standby = planner_home ? "待机显示  日程簿" : "待机显示  相册";
+    p.Right(384, 17, standby, YELLOW);
+    DrawHeaderStatus(fb, width, height, 384 - MeasureTextWidth(standby, kBody) - 14, 12, indicators);
 
     constexpr const char* labels[] = {"日程簿", "相册", "网页管理", "设置", "语音备忘"};
-    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与设备", "按住 BOOT 录音"};
+    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与提醒", "按住 BOOT 说话"};
     for (int i = 0; i < kDesktopMenuCount; ++i) {
         const auto item = static_cast<DesktopMenuItem>(i);
         const int y = 52 + i * 44;
@@ -550,9 +653,7 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
         p.Text(14, kFooterY + 6, "桌面未保存，短按 BOOT 重试", kBody, YELLOW);
         return;
     }
-    KeyHint(p, 14, "上下", "选择");
-    KeyHint(p, 128, "BOOT", "打开");
-    KeyHint(p, 255, "长按下", "返回");
+    DrawFooterHints(fb, width, height, {{"上下", "选择"}, {"BOOT", "打开"}, {"长按上", "返回"}});
 }
 
 }  // namespace rawdraw

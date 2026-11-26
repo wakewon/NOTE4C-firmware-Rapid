@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -371,8 +372,9 @@ bool ParseTranscript(const std::string& body, std::string& transcript) {
     return true;
 }
 
-bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tasks, std::string& error) {
-    tasks.clear();
+bool ParseIntentResponse(const std::string& body, const std::vector<planner::Task>& listed, Intent& intent,
+                         std::string& error) {
+    intent = {};
     error = "事项格式有误，请重试";
     const auto outer = Object(body);
     const auto* choices = Field(outer.get(), "choices");
@@ -389,8 +391,33 @@ bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tas
     const auto inner = AssistantObject(String(Field(msg, "content")));
     const auto status = String(Field(inner.get(), "status"));
     if (status == "clarify" && cJSON_GetArraySize(inner.get()) == 1) {
-        error = "请说明事项和具体日期时间";
+        error = listed.empty() ? "请说明事项和具体日期时间" : "请说明要添加的事项，或要完成哪一项";
         return false;
+    }
+    if (status == "done") {
+        // Numbers refer to the list sent with this request, nothing else.
+        const auto* done = Field(inner.get(), "done");
+        const int count = cJSON_GetArraySize(done);
+        if (listed.empty()) {
+            error = "当天没有未完成的待办";
+            return false;
+        }
+        if (cJSON_GetArraySize(inner.get()) != 2 || !cJSON_IsArray(done) || count < 1 ||
+            count > static_cast<int>(listed.size()))
+            return false;
+        std::vector<planner::Task> picked;
+        for (const auto* item = done->child; item; item = item->next) {
+            if (!cJSON_IsNumber(item) || std::floor(item->valuedouble) != item->valuedouble ||
+                item->valuedouble < 1 || item->valuedouble > static_cast<double>(listed.size()))
+                return false;
+            const auto& task = listed[static_cast<size_t>(item->valuedouble) - 1];
+            if (std::any_of(picked.begin(), picked.end(), [&](const planner::Task& t) { return t.id == task.id; }))
+                return false;
+            picked.push_back(task);
+        }
+        intent.complete = std::move(picked);
+        error.clear();
+        return true;
     }
     if (status != "ready") return false;
     const auto* items = Field(inner.get(), "items");
@@ -410,8 +437,16 @@ bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tas
         if (duplicate) return false;
         parsed.push_back(std::move(task));
     }
-    tasks = std::move(parsed);
+    intent.add = std::move(parsed);
     error.clear();
+    return true;
+}
+
+bool ParseTasksResponse(const std::string& body, std::vector<planner::Task>& tasks, std::string& error) {
+    tasks.clear();
+    Intent intent;
+    if (!ParseIntentResponse(body, {}, intent, error)) return false;
+    tasks = std::move(intent.add);
     return true;
 }
 }  // namespace contract

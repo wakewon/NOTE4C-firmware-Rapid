@@ -16,6 +16,7 @@
 
 #include "common/photo_storage.h"
 #include "page_renderer.h"
+#include "planner_view.h"
 #include "rawdraw/style.h"
 #include <vector>
 #include <string>
@@ -58,8 +59,17 @@ public:
     uint32_t GetCurrentPhotoSize() const { return current_photo_size_; }
     int GetCurrentPhotoWidth() const { return current_photo_width_; }
     int GetCurrentPhotoHeight() const { return current_photo_height_; }
+    void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
+    // The browse view shows the battery and the alerts; a fullscreen photo
+    // shows nothing but the photo.
+    PersistentDisplayDependencies GetPersistentDisplayDependencies() const override {
+        return mode_ == kFullscreenMode
+            ? PersistentDependencyMask(PersistentDisplayDependency::None)
+            : PersistentDisplayDependency::Battery | PersistentDisplayDependency::Alerts;
+    }
 
 private:
+    DeviceIndicators indicators_;
     struct PhotoEntry {
         char id[16];
         char title[64];

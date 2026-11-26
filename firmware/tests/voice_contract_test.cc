@@ -142,6 +142,38 @@ void TestIntervalWithNestedPoint() {
     }
 }
 
+// "done" names tasks by their 1-based position in the list sent with the
+// request, never anything else, and never together with new items.
+void TestCompletion() {
+    std::vector<planner::Task> listed{{11, 20261126, 540, "买菜"}, {12, 20261126, -1, "交报告"},
+                                      {13, 20261126, 1080, "跑步"}};
+    voice::Intent intent;
+    std::string error;
+    assert(voice::contract::ParseIntentResponse(Reply(R"({"status":"done","done":[3,1]})"), listed, intent, error));
+    assert(error.empty() && intent.add.empty() && intent.complete.size() == 2);
+    assert(intent.complete[0].id == 13 && intent.complete[1].id == 11 && intent.complete[1].title == "买菜");
+    for (const auto& inner : {R"({"status":"done","done":[]})", R"({"status":"done","done":[4]})",
+                              R"({"status":"done","done":[0]})", R"({"status":"done","done":[1.5]})",
+                              R"({"status":"done","done":["1"]})", R"({"status":"done","done":[2,2]})",
+                              R"({"status":"done","done":1})", R"({"status":"done"})",
+                              R"({"status":"done","done":[1],"items":[]})",
+                              R"({"status":"done","done":[1,2,3,1]})"}) {
+        assert(!voice::contract::ParseIntentResponse(Reply(inner), listed, intent, error));
+        assert(!error.empty() && intent.add.empty() && intent.complete.empty());
+    }
+    // Without a list there is nothing to complete, and the additions-only
+    // parser refuses a completion outright.
+    assert(!voice::contract::ParseIntentResponse(Reply(R"({"status":"done","done":[1]})"), {}, intent, error));
+    assert(error == "当天没有未完成的待办");
+    std::vector<planner::Task> tasks;
+    assert(!voice::contract::ParseTasksResponse(Reply(R"({"status":"done","done":[1]})"), tasks, error));
+    const std::string add = R"({"status":"ready","items":[{"date":"2026-11-27","time":null,"title":"取快递","end_date":null,"end_time":null}]})";
+    assert(voice::contract::ParseIntentResponse(Reply(add), listed, intent, error));
+    assert(intent.complete.empty() && intent.add.size() == 1 && intent.add[0].minutes == -1);
+    assert(!voice::contract::ParseIntentResponse(Reply(R"({"status":"clarify"})"), listed, intent, error));
+    assert(error == "请说明要添加的事项，或要完成哪一项");
+}
+
 void TestTranscriptAndWav() {
     std::string txt;
     assert(voice::contract::ParseTranscript(R"({"text":"明天取快递","duration_ms":5100})", txt));
@@ -224,6 +256,7 @@ void TestSpeechChunks() {
 }  // namespace
 
 int main() {
+    TestCompletion();
     TestTasks();
     TestModelResponseFormatting();
     TestIntervalWithNestedPoint();

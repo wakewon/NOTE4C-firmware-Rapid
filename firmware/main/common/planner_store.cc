@@ -275,6 +275,26 @@ Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks) {
     return Install(next);
 }
 
+Result CompleteTasks(const std::vector<Task>& expected) {
+    if (expected.empty() || expected.size() > kMaxTasks) return Result::Invalid;
+    std::lock_guard lock(mutex);
+    if (!Load()) return Result::StorageError;
+    Snapshot next = current;
+    bool changed = false;
+    for (const auto& want : expected) {
+        auto it = std::find_if(next.tasks.begin(), next.tasks.end(),
+            [&](const Task& t) { return t.id == want.id; });
+        if (it == next.tasks.end()) return Result::Missing;
+        if (!SameReminder(*it, want)) return Result::Conflict;
+        changed |= !it->done;
+        it->done = true;
+    }
+    if (!changed) return Result::Saved;
+    if (current.revision == UINT32_MAX) return Result::StorageError;
+    ++next.revision;
+    return Install(next);
+}
+
 Result MarkReminded(const Task& expected) {
     std::lock_guard lock(mutex);
     if (!Load()) return Result::StorageError;

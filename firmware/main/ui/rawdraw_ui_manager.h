@@ -96,6 +96,15 @@ struct RawDrawStatusBarData {
     std::string date_format;      // "" = default (M月D日), "iso" = yyyy-mm-dd, "hidden" = hide date
     std::string server_date;      // date from WSS (yyyy-mm-dd), fallback for RTC
     std::string server_weekday;   // weekday from WSS (周一~周日)
+    // Decided by the application: low battery (with hysteresis, never on
+    // external power) and a failed connection while Wi-Fi is switched on.
+    bool battery_alert = false;
+    bool network_alert = false;
+};
+
+enum PersistentAlert : uint8_t {
+    kAlertBatteryLow = 1u << 0,
+    kAlertNetwork = 1u << 1,
 };
 
 /**
@@ -133,6 +142,7 @@ struct PersistentDisplaySnapshot {
     bool wifi_connected = false;
     bool server_connected = false;
     bool battery_charging = false;
+    uint8_t alerts = 0;  // PersistentAlert bits; fits the former padding byte
 };
 
 struct PersistentDisplayMetadata {
@@ -242,6 +252,8 @@ public:
     }
     void StartApTransferMode(bool force_hotspot = false);
     void StopApTransferMode(bool return_home = true);
+    // The web-management page while Wi-Fi is being joined for it.
+    void ShowWebManagementConnecting();
     bool StopWebServiceSession(uint32_t session);
     void ShowWifiConfigPage(const std::string& ssid,
                             const std::string& password,
@@ -308,6 +320,7 @@ public:
         std::lock_guard<std::mutex> lock(ui_state_mutex_);
         return status_bar_data_;
     }
+    uint8_t CurrentAlerts() const { return CapturePersistentSnapshot().alerts; }
 
     // ============================================================
     // Page data update methods
@@ -471,7 +484,9 @@ public:
     // queues its full-colour refresh. The page state is left untouched, so a
     // later wake can rebuild the gallery from the retained selection.
     bool ShowLowBatteryNotice(int battery_level);
-    void SetReminderNotice(const std::vector<std::string>& lines);
+    // Empty lines clear it: with a fast refresh after a key (by_key), else in
+    // the colour refresh the page owes (see EndTransientRefresh()).
+    void SetReminderNotice(const std::vector<std::string>& lines, bool by_key = false);
     bool PrepareGalleryInteractiveWakeFrame(
         int retained_index, bool retained_fullscreen,
         const rawdraw::ButtonEvent& wake_event);
@@ -630,6 +645,22 @@ private:
     void QueueGalleryStorageSync(const char* preferred_photo_id = nullptr);
     void DrawGlobalPageFrame(uint8_t* fb, int width, int height);
     bool HandleDesktopMenuInput(const rawdraw::ButtonEvent& event);
+    // The voice page returns to the page it was opened from (the planner or
+    // the photo it covered); from anywhere else, to the standby desktop.
+    RawDrawPageId voice_return_page_ = RawDrawPageId::Calendar;
+    bool voice_worker_was_busy_ = false;
+    void PumpVoiceResult();
+    // The planner's result line is a transient: shown with a fast waveform,
+    // removed kTransientHoldUs after that waveform finished, by the colour
+    // refresh the page owes anyway (it replaces the idle recovery), so the
+    // message costs no waveform of its own. A key press removes it earlier
+    // with the key's own fast refresh.
+    bool transient_pending_ = false;
+    int64_t transient_end_us_ = 0;  // 0 until the waveform showing it ends
+    void PumpTransient();
+    void EndTransientRefresh();
+    // date: the day to show (0 = today, negative = keep the current view).
+    void SwitchToPlannerAt(int date, const std::string& notice, bool is_error);
     void RefreshRect(const rawdraw::Rect& rect,
                      RefreshIntent intent = RefreshIntent::FullColor);
     void MarkAllRenderersFullRefresh();

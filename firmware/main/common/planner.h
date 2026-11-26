@@ -47,6 +47,11 @@ enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
 // changes on another phone or the device itself.
 Result ChangeTask(Operation operation, const Task& task, uint32_t expected_revision);
 Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks);
+// Marks every listed task done in one commit, or none. Each entry must still
+// exist with the same title and schedule: a voice command names the tasks it
+// was shown, and an edit in between must not complete a different item.
+// Already-completed entries are accepted, so a replayed command is harmless.
+Result CompleteTasks(const std::vector<Task>& expected);
 // Persist delivery only for this exact reminder. Edits or completion during
 // playback must not acknowledge a replacement. Repeating a delivery is idempotent.
 Result MarkReminded(const Task& expected);

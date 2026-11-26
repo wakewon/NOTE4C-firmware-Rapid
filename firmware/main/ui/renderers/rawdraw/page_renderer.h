@@ -22,6 +22,10 @@ enum class PersistentDisplayDependency : uint32_t {
     Date = 1U << 3,
     Time = 1U << 4,
     PageDate = 1U << 5,
+    // The low-battery and network-failure marks. Pages without a status bar
+    // show them only when something is wrong, so a change of the battery
+    // percentage alone does not redraw them.
+    Alerts = 1U << 6,
 };
 
 using PersistentDisplayDependencies = uint32_t;

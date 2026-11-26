@@ -21,10 +21,13 @@ struct MemoState {
     std::string notice;
     uint32_t last_saved_memo = 0;
     std::vector<planner::Task> added;  // Most recent committed batch shown on the screen.
+    bool completed = false;            // `added` lists tasks this memo marked done.
 };
 MemoState GetMemoState();
 uint32_t MemoRevision();
 bool MemoBusy();
+// Only the recording/transcription worker, not a reminder on the speaker.
+bool MemoWorkerBusy();
 bool AudioInUse();
 bool RecordingAudioActive();
 bool StartRecording();

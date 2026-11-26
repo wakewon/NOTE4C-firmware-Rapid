@@ -10,6 +10,7 @@
 #define RAWDRAW_SETTINGS_RENDERER_H
 
 #include "page_renderer.h"
+#include "planner_view.h"
 #include "rawdraw/style.h"
 #include "rawdraw/theme.h"
 #include <vector>
@@ -59,9 +60,12 @@ public:
     void Render(uint8_t* fb, int width, int height) override;
     bool HandleInput(const ButtonEvent& event) override;
     PersistentDisplayDependencies GetPersistentDisplayDependencies() const override {
-        return PersistentDisplayDependency::Wifi |
-               PersistentDisplayDependency::Server;
+        // The header shows the battery and the alerts; rows show Wi-Fi and
+        // the LAN service.
+        return PersistentDisplayDependency::Wifi | PersistentDisplayDependency::Server |
+               PersistentDisplayDependency::Battery | PersistentDisplayDependency::Alerts;
     }
+    void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
 
     // Data interface
     void SetItems(const std::vector<SettingsItemDef>& items);
@@ -297,7 +301,8 @@ private:
     // Option rows that fit between the tab strip and the key hints (44 px
     // each). Keep this as the only scroll-window threshold so future settings
     // rows can be added without hunting through the renderer.
-    static constexpr int kVisibleOptionCount = 4;
+    static constexpr int kVisibleOptionCount = 5;
+    DeviceIndicators indicators_;
 };
 
 }  // namespace rawdraw

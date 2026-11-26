@@ -16,6 +16,7 @@
 namespace ui {
 class RawDrawUiManager;
 enum class RawDrawPageId;
+struct RawDrawStatusBarData;
 }
 
 enum class NetworkEvent;
@@ -63,7 +64,6 @@ public:
     // something visible changed -- refreshes the page with the fast path.
     void UpdateStatusBarForUi(bool request_refresh = true);
     void OnSntpSynchronized();
-    bool RequestPlannerClock(int64_t epoch_seconds);
     bool RequestVoiceConnection();
 
     // Cross-task request surface. Every one of these may be called from an
@@ -74,6 +74,9 @@ public:
     void RequestWebServiceClose(uint32_t session, bool disable_wifi, bool sleep);
     void RequestWifiDisabled(const char* reason);
     void RequestManualSleep(bool disable_wifi = false);
+    // Fixed UTC offset in minutes. The time itself only ever comes from SNTP
+    // (and the RTC that keeps it across power cycles).
+    bool RequestTimeZoneChange(int offset_minutes);
 
     enum class ButtonAction : uint8_t {
         UpClick,
@@ -140,6 +143,8 @@ private:
     // -1 means "no request". Written by cross-task requesters, consumed once
     // by the app task.
     std::atomic<int> requested_slideshow_interval_{-1};
+    static constexpr int kNoTimeZoneRequest = -100000;
+    std::atomic<int> requested_time_zone_{kNoTimeZoneRequest};
     bool planner_home_ = true;
     int slideshow_interval_minutes_ = 0;
     int network_sync_interval_minutes_ = 0;
@@ -163,6 +168,26 @@ private:
     // Too many consecutive unexpected resets: paint nothing, start no radio.
     bool quiet_recovery_ = false;
     int battery_level_at_boot_ = -1;
+    // Header marks on the pages without a status bar. The battery one has
+    // hysteresis so a reading that wobbles at the threshold does not redraw
+    // the planner on every wake; the network one is retained across sleep
+    // (s_retained_schedule.network_failed).
+    bool battery_alert_ = false;
+    bool network_session_connected_ = false;
+    // Wi-Fi is joined on demand. These open what asked for it once the
+    // connection is up (or, for web management, the hotspot if it is not).
+    bool web_management_waiting_wifi_ = false;
+    bool lan_service_waiting_wifi_ = false;
+    void OpenServicesWaitingForWifi(bool interactive);
+    // Wi-Fi linger: see PumpNetworkLinger().
+    int64_t network_release_at_us_ = 0;
+    int64_t network_linger_us_ = 20LL * 1000 * 1000;
+    int64_t sntp_wait_started_us_ = 0;
+    bool NetworkInUse(int64_t now_us) const;
+    void PumpNetworkLinger(int64_t now_us);
+    bool VoiceProviderReady() const;
+    void ApplyAlerts(ui::RawDrawStatusBarData& data, int level, bool charging, bool discharging);
+    void SetNetworkFailed(bool failed);
 
     // Power management. awake_lock_ forbids auto light sleep and is held at
     // all times except inside the low-power wait window: a scheduled wake on
@@ -195,6 +220,7 @@ private:
     void ResetNetworkSyncDeadline();
     void NormalizeScheduleDeadlines();
     void ApplySlideshowInterval(int minutes);
+    void ApplyTimeZone(int offset_minutes);
     bool IsSlideshowDue() const;
     int SecondsUntilSlideshow() const;
     int SecondsUntilNetworkSync() const;
@@ -214,6 +240,8 @@ private:
     void NoteButtonActivity();
     int64_t InteractiveWindowUs() const;
     void EnterWifiConfigMode();
+    // Leaves the Wi-Fi config hotspot for the desktop; false if it is not up.
+    bool ExitWifiConfigPortal(const char* trigger);
     bool ActivateDesktopItem(ui::RawDrawPageId page);
     void OnUpClick();
     void OnDownClick();

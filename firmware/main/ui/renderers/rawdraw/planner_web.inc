@@ -15,8 +15,8 @@ form{margin:22px 0 18px;padding:18px;background:#fffdf8;border:1px solid #d2cabd
 label{display:block;margin:10px 0 0;font-size:14px;font-weight:600}
 .dates{align-items:end;flex-wrap:wrap}.dates label{flex:1;min-width:140px}
 [hidden]{display:none!important}
-input,button{font:inherit;color:inherit}
-input:not([type=checkbox]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
+input,button,select{font:inherit;color:inherit}
+select,input:not([type=checkbox]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
 button{background:#fffdf8;border:1px solid #a99f90;border-radius:3px;padding:6px 12px;cursor:pointer}
 button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color:#9d2923}
 .actions{margin-top:14px}.summary span,small,time{color:#60584e;font-size:14px}
@@ -24,6 +24,7 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 .item{flex:1;min-width:0}.item strong{display:block;overflow-wrap:anywhere}
 .done strong{color:#6f685f;text-decoration:line-through}.task button{padding:4px 8px;font-size:14px}
 #status{min-height:1.5em;color:#852820;font-size:14px}footer{margin-top:25px;border-top:1px solid #d2cabd;padding-top:12px}
+#clock-state{margin:6px 0;font-variant-numeric:tabular-nums}
 </style></head><body><main>
 <header><h1>日程手册</h1><nav aria-label="设备管理"><a href="/">设备首页</a><a href="/gallery">相册传图</a></nav></header>
 <form id="editor"><h2 id="form-title">添加事项</h2>
@@ -36,11 +37,17 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 <div class="actions"><button id="save" class="primary" type="submit" disabled>保存事项</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
 <div class="summary"><h2>全部事项</h2><button id="reload">刷新</button></div>
 <p id="status" role="status" aria-live="polite"></p><div id="tasks"></div>
-<footer><button id="clock">用手机校时</button> <small>设备使用 UTC+8</small></footer>
+<footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
+<label>时区<select id="zone"></select></label>
+<div class="actions"><button id="save-zone" type="button">保存时区</button></div>
+<small>设备联网后自动校准时间，无需手动设置。时区为固定偏移，不随夏令时切换。</small></footer>
 </main><script>
 'use strict';
 const el=id=>document.getElementById(id);
-let revision=null, editId=0, editRevision=0, editDone=false, busy=false, draftChanged=false;
+let revision=null, editId=0, editRevision=0, editDone=false, busy=false, draftChanged=false, offset=480;
+const ZONES={'-720':'','-660':'','-600':'夏威夷','-570':'','-540':'阿拉斯加','-480':'洛杉矶 冬令','-420':'丹佛 冬令','-360':'芝加哥 冬令','-300':'纽约 冬令','-240':'纽约 夏令','-210':'','-180':'圣保罗','-120':'','-60':'','0':'伦敦 冬令','60':'巴黎 冬令','120':'巴黎 夏令','180':'莫斯科','210':'德黑兰','240':'迪拜','270':'喀布尔','300':'卡拉奇','330':'印度','345':'加德满都','360':'达卡','390':'仰光','420':'曼谷 雅加达','480':'北京 台北 新加坡','525':'','540':'东京 首尔','570':'阿德莱德','600':'悉尼 标准','630':'','660':'','720':'奥克兰 标准','765':'','780':'','840':''};
+function zoneLabel(m){const a=Math.abs(m);return 'UTC'+(m<0?'-':'+')+String(Math.floor(a/60)).padStart(2,'0')+':'+String(a%60).padStart(2,'0')}
+function localNow(){return new Date(Date.now()+offset*60000)}
 function dateText(date){
   const s=String(date).padStart(8,'0');
   return s.slice(0,4)+'-'+s.slice(4,6)+'-'+s.slice(6);
@@ -59,7 +66,7 @@ function updateInterval(){
 }
 function resetEditor(){
   draftChanged=false;editId=0;el('form-title').textContent='添加事项';el('title').value='';el('time').value='';
-  el('date').value=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  el('date').value=localNow().toISOString().slice(0,10);
   el('interval').checked=false;el('end-date').value='';el('end-time').value='';updateInterval();
   el('cancel').hidden=true;
 }
@@ -98,11 +105,13 @@ async function load(){
   const res=await fetch('/api/tasks',{cache:'no-store'});
   if(!res.ok)throw Error('读取失败，请检查设备连接后刷新。');
   const data=await res.json();revision=data.revision;
+  if(data.utc_offset!==offset){offset=data.utc_offset;if(!editId&&!draftChanged)resetEditor()}
+  showClock(data.epoch);
   render(data.tasks);el('save').disabled=false;
   return data.tasks;
 }
 async function mutate(command){
-  if(busy || (command.op!=='clock' && revision===null))return;
+  if(busy || (command.op!=='timezone' && revision===null))return;
   busy=true;el('status').textContent='正在提交…';
   const writingDraft=command.op==='add'||command.op==='edit';
   const fields=['title','date','time','interval','end-date','end-time','save','cancel'];
@@ -122,7 +131,7 @@ async function mutate(command){
       throw Error('列表已有更改，请核对最新内容后再提交。');
     }
     if(!res.ok){const e=await res.json();throw Error(e.error||'保存失败')}
-    if(command.op==='clock'){el('status').textContent='校时已提交';return}
+    if(command.op==='timezone'){el('status').textContent='时区已保存';setTimeout(reload,800);return}
     if(command.op==='add'||command.op==='edit'||(command.op==='remove' && command.id===editId))resetEditor();
     await load();el('status').textContent='已保存';
   }catch(err){el('status').textContent=err.message}
@@ -155,6 +164,15 @@ async function reload(){
   finally{busy=false}
 }
 el('reload').onclick=reload;
-el('clock').onclick=()=>mutate({op:'clock',epoch:Math.floor(Date.now()/1000)});
+function showClock(epoch){
+  el('zone').value=String(offset);
+  el('clock-state').textContent=epoch?'设备时间 '+new Date((epoch+offset*60)*1000).toISOString().slice(0,16).replace('T',' ')+'（'+zoneLabel(offset)+'）':'设备尚未联网校时：请在设备设置中开启 Wi-Fi。';
+}
+for(const [m,place] of Object.entries(ZONES).sort((a,b)=>a[0]-b[0])){
+  const option=document.createElement('option');option.value=m;
+  option.textContent=zoneLabel(Number(m))+(place?'  '+place:'');el('zone').append(option);
+}
+el('zone').value=String(offset);
+el('save-zone').onclick=()=>mutate({op:'timezone',utc_offset:Number(el('zone').value)});
 resetEditor();reload();
 </script></body></html>)PLANNER"

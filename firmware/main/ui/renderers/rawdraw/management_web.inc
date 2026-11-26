@@ -11,6 +11,6 @@ a:focus-visible{outline:3px solid #ae3129}a:last-child{border-left-color:#b78018
 <header><h1>NOTE4C 设备管理</h1></header>
 <nav aria-label="管理功能">
 <a href="/gallery"><h2>相册传图</h2><small>上传照片、调整顺序、在墨水屏上展示</small><span aria-hidden="true">→</span></a>
-<a href="/planner"><h2>日程待办</h2><small>编辑日期和时间、勾选完成、用手机校时</small><span aria-hidden="true">→</span></a>
+<a href="/planner"><h2>日程待办</h2><small>编辑日期和时间、勾选完成、设置时区</small><span aria-hidden="true">→</span></a>
 <a href="/voice"><h2>语音服务</h2><small>通过设备热点配置语音识别、朗读与待办模型</small><span aria-hidden="true">→</span></a>
 </nav></main></body></html>)WEB"

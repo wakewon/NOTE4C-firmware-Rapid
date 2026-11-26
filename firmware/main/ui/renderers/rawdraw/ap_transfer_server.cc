@@ -7,6 +7,7 @@
 #include "application.h"
 #include "common/photo_storage.h"
 #include "common/planner.h"
+#include "common/time_zone.h"
 #include "common/voice_settings.h"
 #include "settings.h"
 #include "wifi_manager.h"
@@ -794,8 +795,13 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         if (!planner::ReadTasks(tasks, &revision)) {
             return reply("503 Service Unavailable", R"({"error":"无法读取设备存储"})");
         }
-        char prefix[64];
-        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"tasks\":[", static_cast<unsigned long>(revision));
+        // The page shows the device clock and its zone. The epoch is 0 until
+        // SNTP (or the RTC) has supplied a plausible time.
+        const time_t now = time(nullptr);
+        const long long epoch = now >= 1577836800 ? static_cast<long long>(now) : 0;
+        char prefix[112];
+        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"tasks\":[",
+                 static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch);
         std::string response(prefix);
         char fields[150];
         char escaped[2 * planner::kMaxTitleBytes + 8];
@@ -834,14 +840,13 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         return true;
     };
 
-    if (strcmp(op->valuestring, "clock") == 0) {
-        int64_t epoch;
-        // Match the application clock validity window (UTC+8, 2020–2099).
-        if (!integer("epoch", 1577808000, 4102415999, epoch)) {
-            return reply("400 Bad Request", R"({"error":"日期超出设备时钟范围"})");
-        }
-        if (!Application::GetInstance().RequestPlannerClock(epoch)) {
-            return reply("503 Service Unavailable", R"({"error":"暂时无法校时"})");
+    // The time itself comes only from SNTP once Wi-Fi is up; the page may
+    // choose the fixed offset it is shown in.
+    if (strcmp(op->valuestring, "timezone") == 0) {
+        int64_t offset;
+        if (!integer("utc_offset", -12 * 60, 14 * 60, offset) ||
+            !Application::GetInstance().RequestTimeZoneChange(static_cast<int>(offset))) {
+            return reply("400 Bad Request", R"({"error":"时区无效"})");
         }
         return reply("202 Accepted", R"({"success":true})");
     }

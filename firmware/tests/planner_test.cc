@@ -1,5 +1,6 @@
 #include "common/planner.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -155,12 +156,38 @@ static void TestIntervalsAndDelivery() {
     assert(chdir("..") == 0);
 }
 
+// A spoken "done" names tasks it was shown. It completes all of them in one
+// commit, or none if any of them changed in between.
+static void TestVoiceCompletion() {
+    assert(std::filesystem::create_directory("complete") && chdir("complete") == 0);
+    assert(ChangeTask(Operation::Add, {0, 20261126, 9 * 60, "买菜"}, 0) == Result::Saved);
+    assert(ChangeTask(Operation::Add, {0, 20261126, -1, "交报告"}, 1) == Result::Saved);
+    assert(ChangeTask(Operation::Add, {0, 20261126, 18 * 60, "跑步"}, 2) == Result::Saved);
+    std::vector<Task> tasks;
+    assert(ReadTasks(tasks) && tasks.size() == 3);
+    const Task report = tasks[0], shopping = tasks[1], running = tasks[2];
+    assert(report.title == "交报告" && shopping.title == "买菜");
+    assert(CompleteTasks({}) == Result::Invalid);
+    Task renamed = running;
+    renamed.title = "散步";
+    assert(CompleteTasks({shopping, renamed}) == Result::Conflict && Revision() == 3);
+    Task gone = running;
+    gone.id = 99;
+    assert(CompleteTasks({shopping, gone}) == Result::Missing && Revision() == 3);
+    assert(ReadTasks(tasks) && std::none_of(tasks.begin(), tasks.end(), [](const Task& t) { return t.done; }));
+    assert(CompleteTasks({shopping, report}) == Result::Saved && Revision() == 4);
+    assert(CompleteTasks({shopping, report}) == Result::Saved && Revision() == 4);
+    assert(ReadTasks(tasks) && tasks[0].done && tasks[1].done && !tasks[2].done);
+    assert(chdir("..") == 0);
+}
+
 int main() {
     TestDatesAndText();
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
     TestVoiceMigration();
     Reboot(TestIntervalsAndDelivery);
+    Reboot(TestVoiceCompletion);
     Reboot([] {
         assert(chdir("intervals") == 0);
         std::vector<Task> tasks;

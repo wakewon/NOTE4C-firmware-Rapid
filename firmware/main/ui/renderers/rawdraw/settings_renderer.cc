@@ -18,6 +18,7 @@
  */
 
 #include "settings_renderer.h"
+#include "rawdraw/planner_font.h"
 #include "rawdraw/layout_utils.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/style.h"
@@ -26,6 +27,7 @@
 #include <esp_timer.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <string>
 
@@ -59,9 +61,6 @@ constexpr int kListTop = kTabRuleY + 7;
 constexpr int kRowH = 44;
 constexpr int kRowRadius = 10;
 constexpr int kInfoRowH = 30;
-constexpr int kFooterH = 24;
-constexpr int kToggleW = 40;
-constexpr int kToggleH = 22;
 constexpr int kVolumeDialogClearPad = 0;    // Clear mask tightly follows dialog border
 constexpr int kAboutRowHeight = 24;         // About dialog info row height
 constexpr int kAboutRowGap = 8;             // About dialog row spacing
@@ -164,49 +163,11 @@ void DrawIconCentered(uint8_t* fb, int width, int x, int center_y, const char* i
              &fa_settings_16, color);
 }
 
-// Every other pixel: a separator that reads as a hairline rather than a rule.
-void DrawDottedHLine(uint8_t* fb, int width, int y, int x1, int x2, Color color) {
-    for (int x = x1; x <= x2; x += 2) {
-        set_pixel(fb, width, x, y, color);
-    }
-}
-
-// Toggle switch. ON fills the track with the accent; on a selected (ink) row
-// the track keeps a paper-coloured outline so it stays readable when the fast
-// refresh draws the accent as black on the black row.
-void DrawToggle(uint8_t* fb, int width, int height, int x, int center_y, bool on,
-                Color ink, Color row_bg, Color accent) {
-    const Rect track{x, center_y - kToggleH / 2, kToggleW, kToggleH};
-    const int radius = kToggleH / 2;
-    const int knob_r = radius - 4;
-    if (on) {
-        DrawRoundRect(fb, width, height, track, radius, accent,
-                      row_bg == PaperColor() ? accent : ink, 2);
-        DrawCircle(fb, width, {track.x + track.w - radius, center_y}, knob_r,
-                   row_bg == PaperColor() ? row_bg : ink);
-    } else {
-        DrawRoundRect(fb, width, height, track, radius, row_bg, ink, 2);
-        DrawCircle(fb, width, {track.x + radius, center_y}, knob_r, ink);
-    }
-}
-
 // Two-pixel chevron, 5 px wide and 9 px tall, with its tip at (x + 4, cy).
 void DrawChevronMark(uint8_t* fb, int width, int x, int center_y, Color color) {
     for (int t = 0; t < 2; ++t) {
         DrawLine(fb, width, {x + t, center_y - 4}, {x + 4 + t, center_y}, color);
         DrawLine(fb, width, {x + 4 + t, center_y}, {x + t, center_y + 4}, color);
-    }
-}
-
-void DrawKeyHints(uint8_t* fb, int width, int height, const lv_font_t* font,
-                  const char* left, const char* right, Color ink) {
-    const int top = height - kFooterH - 2;
-    DrawDottedHLine(fb, width, top, kPageMarginX + 4, width - kPageMarginX - 4, ink);
-    const int y = InkCenteredTextTopYInBox(font, left, top + 1, kFooterH, 0);
-    DrawText(fb, width, kPageMarginX + 4, y, left, font, ink, height);
-    if (right && right[0]) {
-        const int rw = MeasureTextWidth(right, font);
-        DrawText(fb, width, width - kPageMarginX - 4 - rw, y, right, font, ink, height);
     }
 }
 
@@ -390,57 +351,93 @@ void SettingsRenderer::UpdateVolumeValue(int delta, bool commit) {
     needs_full_refresh_ = true;
 }
 
+// Drawn like the planner and the desktop menu: a black header with the
+// battery, a yellow band of section tabs, menu rows with a red cursor, and the
+// shared key-hint footer. Every colour is chosen so the fast refresh (red to
+// black, white to yellow) still reads: the cursor row turns black with yellow
+// text, which is exactly how the desktop menu looks between recoveries.
+namespace {
+const lv_font_t* const kPixelFont = &planner_pixel_16;
+constexpr int kHeaderH = 40;
+constexpr int kTabsTop = 44;
+constexpr int kTabsH = 30;
+constexpr int kRowsTop = 78;
+constexpr int kRowPitch = 38;
+constexpr int kInfoPitch = 31;
+
+// The header mark, drawn on the pixel grid like the planner's tear-off sheet
+// and the menu's bars: a 20 px gear with eight separate teeth on a 26 px
+// yellow chip. Bit 19 of each row is the leftmost pixel.
+constexpr uint32_t kGear[20] = {
+    0x00000, 0x00f00, 0x08f10, 0x1cf38, 0x3ef7c, 0x1fff8, 0x0fff0, 0x079e0, 0x7f0fe, 0x7e07e,
+    0x7e07e, 0x7f0fe, 0x079e0, 0x0fff0, 0x1fff8, 0x3ef7c, 0x1cf38, 0x08f10, 0x00f00, 0x00000,
+};
+
+void GearMark(uint8_t* fb, int width, int x, int y) {
+    DrawRect(fb, width, {x, y, 26, 26}, YELLOW);
+    for (int row = 0; row < 20; ++row) {
+        for (int col = 0; col < 20; ++col) {
+            if (kGear[row] & (1u << (19 - col))) set_pixel(fb, width, x + 3 + col, y + 3 + row, BLACK);
+        }
+    }
+}
+
+void PixText(uint8_t* fb, int width, int height, int x, int y, const std::string& text, Color color) {
+    DrawText(fb, width, x, y, text.c_str(), kPixelFont, color, height);
+}
+int PixWidth(const std::string& text) { return MeasureTextWidth(text.c_str(), kPixelFont); }
+
+// A row of the desktop menu: a yellow (or, under the cursor, black) key
+// block on the left, label, and a value on the right.
+void MenuRow(uint8_t* fb, int width, int height, int y, int pitch, bool selected) {
+    DrawRect(fb, width, {8, y, 384, pitch - 2}, selected ? RED : WHITE);
+    DrawRect(fb, width, {8, y, 22, pitch - 2}, selected ? BLACK : YELLOW);
+    if (selected) {
+        PixText(fb, width, height, 15, y + (pitch - 2 - 16) / 2, ">", YELLOW);
+    } else {
+        DrawRect(fb, width, {30, y + pitch - 3, 362, 1}, BLACK);
+    }
+}
+}  // namespace
+
 void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
     if (!fb) return;
 
     EnsureSelectionVisible();
-    const auto& theme = ThemeManager::Get();
-    const PaintStyle bg_style = theme.Style(ThemeToken::BackgroundPrimary);
-    const PaintStyle selected_style = theme.Component(ComponentRole::SettingsSelected);
-    const Color ink = theme.Style(ThemeToken::TextPrimary).fg;
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
-    const int body_top = Style::kStatusBarHeight;
+    SetFramebufferHeightHint(height);
+    memset(fb, 0x55, (width + 3) / 4 * height);
 
-    DrawStyledRect(fb, width, {0, body_top, width, height - body_top}, bg_style);
+    // Header.
+    DrawRect(fb, width, {0, 0, width, kHeaderH}, BLACK);
+    GearMark(fb, width, 12, 7);
+    PixText(fb, width, height, 48, 12, "系统设置", WHITE);
+    DrawHeaderStatus(fb, width, height, 390, 8, indicators_);
 
     std::vector<int> section_indices;
     for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
         if (items_[i].type == SettingsItemType::Section) section_indices.push_back(i);
     }
     if (section_indices.empty()) section_indices.push_back(-1);
-
     int current_section_pos = 0;
     for (int i = 0; i < static_cast<int>(section_indices.size()); ++i) {
         if (section_indices[i] <= selected_index_) current_section_pos = i;
     }
-    auto section_label = [&](int pos) -> const char* {
-        return section_indices[pos] >= 0 ? items_[section_indices[pos]].label.c_str() : "系统";
+    auto section_label = [&](int pos) -> std::string {
+        return section_indices[pos] >= 0 ? items_[section_indices[pos]].label : "系统";
     };
-    const char* current_section = section_label(current_section_pos);
 
-    // --- Tab strip: icon + label per section, the current one underlined in
-    // the accent. The underline turns black in the fast preview, which still
-    // marks the tab; there is no filled tab, so the strip stays light.
+    // Section tabs: the current one is a black chip, like the planner's views.
     const int tab_count = static_cast<int>(section_indices.size());
-    const int strip_w = width - kPageMarginX * 2;
-    const int tab_w = strip_w / std::max(1, tab_count);
-    const int tab_center_y = kTabTop + kTabH / 2 - 1;
+    DrawRect(fb, width, {0, kTabsTop, width, kTabsH}, YELLOW);
+    const int tab_w = 384 / std::max(1, tab_count);
     for (int i = 0; i < tab_count; ++i) {
-        const char* label = section_label(i);
-        const char* icon = SettingsIconFor(label);
-        const int icon_w = MeasureTextWidth(icon, &fa_settings_16);
-        const int label_w = MeasureTextWidth(label, font_);
-        const int content_w = icon_w + 6 + label_w;
-        const int tab_x = kPageMarginX + i * tab_w;
-        const int cx = tab_x + (tab_w - content_w) / 2;
-        DrawIconCentered(fb, width, cx, tab_center_y, icon, ink);
-        DrawText(fb, width, cx + icon_w + 6,
-                 InkCenteredTextTopY(font_, label, tab_center_y, 0), label, font_, ink);
-        if (i == current_section_pos) {
-            DrawRect(fb, width, {cx - 4, kTabRuleY - 3, content_w + 8, 4}, accent);
-        }
+        const std::string label = section_label(i);
+        const int x = 8 + i * tab_w;
+        const bool active = i == current_section_pos;
+        if (active) DrawRect(fb, width, {x + 2, kTabsTop + 3, tab_w - 4, kTabsH - 6}, BLACK);
+        PixText(fb, width, height, x + (tab_w - PixWidth(label)) / 2, kTabsTop + 7, label,
+                active ? YELLOW : BLACK);
     }
-    DrawHLine(fb, width, kTabRuleY, kPageMarginX, width - kPageMarginX - 1, ink);
 
     const int section_start = section_indices[current_section_pos] + 1;
     const int section_end = (current_section_pos + 1 < tab_count)
@@ -451,12 +448,8 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
         if (items_[i].type != SettingsItemType::Section) option_indices.push_back(i);
     }
 
-    const int list_bottom = height - kFooterH - 6;
-    const bool about_section = std::string(current_section) == "关于";
-    if (about_section) {
+    if (section_label(current_section_pos) == "关于") {
         const std::string version = firmware_version_.empty() ? "未知" : firmware_version_;
-        const std::string serial = mac_address_.empty() ? "未读取" : mac_address_;
-        int y = kListTop;
         struct InfoRow {
             const char* label;
             std::string value;
@@ -466,41 +459,23 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
             {"型号", "Youn-Beta1.0"},
             {"固件版本", version},
             {"硬件版本", chip_model_.empty() ? "ESP32-S3" : chip_model_},
-            {"序列号", serial},
+            {"序列号", mac_address_.empty() ? "未读取" : mac_address_},
             {"官方网站", "blog.lazyyoun.xyz"},
         };
-        // The section's one selectable item (固件) is shown as the cursor on
-        // its info row; without it the page had no visible focus at all, and
-        // the next DOWN seemed to jump straight from 网络 back to 系统.
+        // The section's one selectable item (固件) is the cursor on its row.
         const bool firmware_selected = selected_index_ >= 0 &&
                                        selected_index_ < static_cast<int>(items_.size()) &&
                                        items_[selected_index_].label == "固件";
-        bool previous_selected = true;
+        int y = kRowsTop;
         for (const auto& row : rows) {
-            if (y + kInfoRowH > list_bottom) break;
             const bool selected = firmware_selected && std::string(row.label) == "固件版本";
-            if (!previous_selected && !selected) {
-                DrawDottedHLine(fb, width, y, kPageMarginX + 4, width - kPageMarginX - 4, ink);
-            }
-            previous_selected = selected;
-            const Color fg = ink;
-            if (selected) {
-                DrawRoundRectBorder(fb, width, height, {kPageMarginX, y + 1,
-                                    width - kPageMarginX * 2, kInfoRowH - 2}, kRowRadius, 2, ink);
-                DrawRect(fb, width, {kPageMarginX + 6, y + kInfoRowH / 2 - 6, 3, 12},
-                         selected_style.border);
-            }
-            const int text_x = kPageMarginX + (selected ? 16 : 4);
-            const int value_right = width - kPageMarginX - (selected ? 14 : 4);
-            const int center_y = y + kInfoRowH / 2;
-            DrawText(fb, width, text_x,
-                     InkCenteredTextTopY(font_, row.label, center_y, 0), row.label, font_, fg);
-            const std::string value = FitTextToWidth(row.value, value_font_, width / 2);
-            const int value_w = MeasureTextWidth(value.c_str(), value_font_);
-            DrawText(fb, width, value_right - value_w,
-                     InkCenteredTextTopY(value_font_, value.c_str(), center_y, 0),
-                     value.c_str(), value_font_, fg);
-            y += kInfoRowH;
+            MenuRow(fb, width, height, y, kInfoPitch, selected);
+            const Color ink = selected ? WHITE : BLACK;
+            const int text_y = y + (kInfoPitch - 2 - 16) / 2;
+            PixText(fb, width, height, 39, text_y, row.label, ink);
+            const std::string value = FitTextToWidth(row.value, kPixelFont, 230);
+            PixText(fb, width, height, 382 - PixWidth(value), text_y, value, ink);
+            y += kInfoPitch;
         }
     } else {
         int selected_pos = 0;
@@ -510,80 +485,38 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
         const int total = static_cast<int>(option_indices.size());
         const int visible_count = std::min(kVisibleOptionCount, total);
         int window_start = std::max(0, selected_pos - visible_count / 2);
-        if (window_start + visible_count > total) {
-            window_start = std::max(0, total - visible_count);
-        }
-        int y = kListTop;
+        if (window_start + visible_count > total) window_start = std::max(0, total - visible_count);
         for (int i = 0; i < visible_count; ++i) {
             const int item_index = option_indices[window_start + i];
-            const bool selected = item_index == selected_index_;
-            const bool next_selected = (i + 1 < visible_count) &&
-                                       option_indices[window_start + i + 1] == selected_index_;
-            RenderItem(fb, width, y, kPageMarginX, item_index, selected, kRowH);
-            // Separators only between two unselected rows: the cursor pill
-            // carries its own edge.
-            if (i + 1 < visible_count && !selected && !next_selected) {
-                DrawDottedHLine(fb, width, y + kRowH, kPageMarginX + 42,
-                                width - kPageMarginX - 4, ink);
-            }
-            y += kRowH;
+            RenderItem(fb, width, kRowsTop + i * kRowPitch, 0, item_index,
+                       item_index == selected_index_, kRowPitch);
         }
-
         if (total > visible_count) {
-            const int track_x = width - 5;
-            const int track_h = kRowH * visible_count - 8;
+            const int track_h = kRowPitch * visible_count - 2;
             const int thumb_h = std::max(12, track_h * visible_count / total);
             const int max_start = std::max(1, total - visible_count);
-            const int thumb_y = kListTop + 4 + (track_h - thumb_h) * window_start / max_start;
-            DrawRect(fb, width, {track_x - 1, thumb_y, 3, thumb_h}, selected_style.bg);
+            const int thumb_y = kRowsTop + (track_h - thumb_h) * window_start / max_start;
+            DrawRect(fb, width, {395, kRowsTop, 1, track_h}, BLACK);
+            DrawRect(fb, width, {394, thumb_y, 3, thumb_h}, BLACK);
         }
     }
 
-    char page_counter[24];
-    snprintf(page_counter, sizeof(page_counter), "%d/%d", current_section_pos + 1, tab_count);
-    DrawKeyHints(fb, width, height, font_, "上下选择  BOOT确认  长按上返回  长按下菜单",
-                 page_counter, ink);
+    DrawFooterHints(fb, width, height, {{"上下", "选择"}, {"BOOT", "确认"}, {"长按上", "返回"}, {"长按下", "菜单"}});
 
     const int64_t now = esp_timer_get_time();
-
-    // === About dialog overlay (if active) ===
-    if (showing_about_dialog_) {
-        RenderAboutDialog(fb, width, height);
-    }
-    if (showing_volume_dialog_) {
-        RenderVolumeDialog(fb, width, height);
-    }
-    if (showing_storage_dialog_) {
-        RenderStorageDialog(fb, width, height);
-    }
-    if (showing_server_dialog_) {
-        RenderServerDialog(fb, width, height);
-    }
-    if (showing_server_list_dialog_) {
-        RenderServerListDialog(fb, width, height);
-    }
-    if (showing_theme_dialog_) {
-        RenderThemeDialog(fb, width, height);
-    }
+    if (showing_about_dialog_) RenderAboutDialog(fb, width, height);
+    if (showing_volume_dialog_) RenderVolumeDialog(fb, width, height);
+    if (showing_storage_dialog_) RenderStorageDialog(fb, width, height);
+    if (showing_server_dialog_) RenderServerDialog(fb, width, height);
+    if (showing_server_list_dialog_) RenderServerListDialog(fb, width, height);
+    if (showing_theme_dialog_) RenderThemeDialog(fb, width, height);
     if (showing_ota_dialog_) {
         RenderOtaDialog(fb, width, height);
-        if (showing_ota_confirm_dialog_) {
-            RenderOtaConfirmDialog(fb, width, height);
-        }
+        if (showing_ota_confirm_dialog_) RenderOtaConfirmDialog(fb, width, height);
     }
-    // === Debug info hint (transient overlay, 3s auto-dismiss) ===
     if (showing_debug_info_ && now < debug_hint_until_us_) {
-        const int hint_y = Style::kStatusBarHeight + 2;
-        const int hint_h = font_->line_height + Style::kSpacingXS * 2;
-        const char* hint_text = "调试信息已显示";
-        int hint_w = MeasureTextWidth(hint_text, font_);
-        int hint_x = (width - hint_w) / 2;
-
-        const PaintStyle hint_style = ThemeManager::Get().Style(ThemeToken::Badge);
-        DrawStyledRoundRect(fb, width, height,
-                            {hint_x - Style::kSpacingSM, hint_y, hint_w + Style::kSpacingSM * 2, hint_h},
-                            Style::kBorderRadiusSM, hint_style);
-        DrawText(fb, width, hint_x, hint_y + Style::kSpacingXS, hint_text, font_, hint_style.fg, height);
+        DrawRect(fb, width, {120, kTabsTop, 160, kTabsH}, BLACK);
+        PixText(fb, width, height, 136, kTabsTop + 7, "调试信息已显示", YELLOW);
     } else if (showing_debug_info_) {
         showing_debug_info_ = false;
         needs_full_refresh_ = true;
@@ -593,72 +526,49 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
 }
 
 void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
-                                   int content_left, int index, bool selected,
+                                   int /*content_left*/, int index, bool selected,
                                    int row_h) {
     const SettingsItemDef& item = items_[index];
-    const auto& theme = ThemeManager::Get();
-    const PaintStyle selected_style = theme.Component(ComponentRole::SettingsSelected);
-    const Color paper = PaperColor();
-    const Color accent = TokenInkOnPaper(ThemeToken::Accent);
-    // The cursor is an ink outline with a short accent stripe; the row keeps
-    // its paper background. A solid ink pill was tried first: every cursor
-    // move then turned a whole row from black back to yellow, and the fast
-    // waveform's paler yellow left a clearly visible block behind. An outline
-    // only toggles a few hundred pixels per move.
-    const Color row_bg = paper;
-    const Color fg = theme.Style(ThemeToken::TextPrimary).fg;
-    const int left = content_left;
-    const int right = width - content_left;
-    const int center_y = y + row_h / 2;
-
-    if (selected) {
-        DrawRoundRectBorder(fb, width, height_, {left, y + 2, right - left, row_h - 4},
-                            kRowRadius, 2, fg);
-        DrawRect(fb, width, {left + 6, center_y - 8, 3, 16}, selected_style.border);
-    }
-
-    const int icon_x = left + 16;
-    DrawIconCentered(fb, width, icon_x, center_y, SettingsIconFor(item.label), fg);
-    const int label_x = icon_x + 26;
-    int value_right = right - 14;
+    MenuRow(fb, width, height_, y, row_h, selected);
+    const Color ink = selected ? WHITE : BLACK;
+    const int text_y = y + (row_h - 2 - 16) / 2;
+    const int center_y = y + (row_h - 2) / 2;
+    int right = 382;
 
     if (item.type == SettingsItemType::Checkbox) {
-        const int toggle_x = value_right - kToggleW;
-        DrawToggle(fb, width, height_, toggle_x, center_y, item.checked, fg, row_bg, accent);
-        value_right = toggle_x - 10;
+        // A switch chip: black with yellow "开" when on, an outline when off.
+        const Rect chip{right - 36, center_y - 10, 36, 20};
+        if (item.checked) {
+            DrawRect(fb, width, chip, BLACK);
+            if (selected) DrawRectBorder(fb, width, chip, 1, YELLOW);
+            PixText(fb, width, height_, chip.x + 10, chip.y + 2, "开", YELLOW);
+        } else {
+            DrawRectBorder(fb, width, chip, 2, ink);
+            PixText(fb, width, height_, chip.x + 10, chip.y + 2, "关", ink);
+        }
+        right = chip.x - 10;
     } else if (item.type == SettingsItemType::Action && !IsDangerAction(item.label)) {
-        // Something BOOT changes: a chevron after the current value.
-        DrawChevronMark(fb, width, value_right - 5, center_y, accent);
-        value_right -= 14;
+        DrawChevronMark(fb, width, right - 5, center_y, selected ? YELLOW : BLACK);
+        right -= 14;
     }
 
-    const int label_w = MeasureTextWidth(item.label.c_str(), font_);
-    const int value_max_w = std::max(0, value_right - (label_x + label_w + 12));
+    const int label_w = PixWidth(item.label);
     std::string value = item.value;
     if (item.type == SettingsItemType::Action && value.empty()) value = "执行";
-    value = FitTextToWidth(value, value_font_, value_max_w);
+    value = FitTextToWidth(value, kPixelFont, std::max(0, right - (39 + label_w + 12)));
     if (!value.empty()) {
-        const int value_w = MeasureTextWidth(value.c_str(), value_font_);
+        const int value_w = PixWidth(value);
         if (item.type == SettingsItemType::Action && IsDangerAction(item.label)) {
-            // Destructive actions read as a button: an accent chip.
-            const int chip_h = 24;
-            const Rect chip{value_right - value_w - 20, center_y - chip_h / 2, value_w + 20, chip_h};
-            DrawRoundRect(fb, width, height_, chip, chip_h / 2, accent, accent, 1);
-            DrawText(fb, width, chip.x + 10,
-                     InkCenteredTextTopY(value_font_, value.c_str(), center_y, 0),
-                     value.c_str(), value_font_, paper);
+            // Restart reads as a button: a chip that stays visible on the cursor.
+            const Rect chip{right - value_w - 16, center_y - 11, value_w + 16, 22};
+            DrawRect(fb, width, chip, selected ? BLACK : RED);
+            PixText(fb, width, height_, chip.x + 8, chip.y + 3, value, selected ? YELLOW : WHITE);
         } else {
-            DrawText(fb, width, value_right - value_w,
-                     InkCenteredTextTopY(value_font_, value.c_str(), center_y, 0),
-                     value.c_str(), value_font_, fg);
+            PixText(fb, width, height_, right - value_w, text_y, value, ink);
         }
     }
-
-    const std::string label = FitTextToWidth(item.label, font_, std::max(0, value_right - label_x));
-    if (!label.empty()) {
-        DrawText(fb, width, label_x, InkCenteredTextTopY(font_, label.c_str(), center_y, 0),
-                 label.c_str(), font_, fg);
-    }
+    const std::string label = FitTextToWidth(item.label, kPixelFont, std::max(0, right - 39));
+    PixText(fb, width, height_, 39, text_y, label, ink);
 }
 
 void SettingsRenderer::DrawChevron(uint8_t* fb, int width, int x, int y,
@@ -1013,10 +923,9 @@ bool SettingsRenderer::UpdateItem(int index, const std::string& value) {
         const bool changed = items_[index].value != value;
         items_[index].value = value;
         needs_full_refresh_ = true;
-        // RenderItem() draws the ON/OFF switch for a checkbox row, never its
-        // value text. Reporting such a change as dirty ordered a FAST_BW
-        // refresh plus its 30 s colour recovery for pixels that did not move.
-        return changed && items_[index].type != SettingsItemType::Checkbox;
+        // Checkbox rows show their value next to the switch (Wi-Fi 已连接,
+        // the LAN address), so a changed value is a changed frame.
+        return changed;
     }
     return false;
 }
