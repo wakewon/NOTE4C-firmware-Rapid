@@ -12,7 +12,7 @@
 namespace rawdraw {
 namespace {
 using Activity = voice::Activity;
-constexpr int kLinesPerPage = 7;
+constexpr int kLinesPerPage = 8;
 
 struct Canvas {
     uint8_t* fb;
@@ -108,10 +108,6 @@ void Row(const Canvas& c, int y, int h, const std::string& label, const std::str
     c.Text(39, baseline, label, focus ? WHITE : BLACK);
     c.Right(382, baseline, detail, focus ? WHITE : BLACK);
     if (!focus) c.Fill(30, y + h - 3, 362, 1, BLACK);
-}
-
-void Footer(const Canvas& c, const KeyHints& hints) {
-    DrawFooterHints(c.fb, c.w, c.h, hints);
 }
 
 void Band(const Canvas& c, const std::string& label, const std::string& meta = {}) {
@@ -312,16 +308,14 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         const std::string message = notice ? state_.notice : fallback;
         if (message.empty()) return;
         const auto lines = Lines(message, 376);
-        c.Fill(8, 232, 384, 37, notice ? YELLOW : WHITE);
-        c.Text(14, 235, lines[0]);
-        if (lines.size() > 1) c.Text(14, 252, lines.size() == 2 ? lines[1] : FirstLine(lines[1] + "…", 376));
+        c.Fill(8, 256, 384, 37, notice ? YELLOW : WHITE);
+        c.Text(14, 259, lines[0]);
+        if (lines.size() > 1) c.Text(14, 276, lines.size() == 2 ? lines[1] : FirstLine(lines[1] + "…", 376));
     };
     if (state_.activity != Activity::Idle) {
         Band(c, "当前操作", state_.activity == Activity::Recording ? "本机录音" : "");
         Transport(c, state_.activity);
         show_notice("");
-        if (state_.activity == Activity::Recording) Footer(c, {{"按住 BOOT", "说话"}, {"松开", "提交"}});
-        else Footer(c, {{"长按上", "返回，稍后看结果"}, {"长按下", "菜单"}});
         return;
     }
     if (screen_ == Screen::Saved && !state_.added.empty()) {
@@ -334,7 +328,6 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
             c.Text(22, y + 4, FirstLine(item.title, 360));
             c.Text(22, y + 24, (item.done ? "已勾选  " : "") + When(item));
         }
-        Footer(c, {{"BOOT", "看日程"}, {"长按上", "返回"}, {"按住 BOOT", "再说"}});
         return;
     }
     if (screen_ == Screen::List || !memo) {
@@ -353,13 +346,11 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
             for (int i = start; i < std::min<int>(start + 3, state_.memos.size()); ++i) {
                 const auto& row = state_.memos[i];
                 const bool text = !row.transcript.empty();
-                Row(c, 124 + 35 * (i - start), 34, text ? FirstLine(row.transcript, 232) : Recorded(row),
+                Row(c, 124 + 42 * (i - start), 41, text ? FirstLine(row.transcript, 232) : Recorded(row),
                     text ? "已转写" : "待转写", i == index);
             }
             show_notice("选择暂存，可重试或删除。");
         }
-        if (state_.memos.empty()) Footer(c, {{"按住 BOOT", "说话"}, {"长按上", "返回"}, {"长按下", "菜单"}});
-        else Footer(c, {{"上下", "选择"}, {"BOOT", "打开"}, {"长按上", "返回"}, {"长按下", "菜单"}});
     } else if (screen_ == Screen::Actions) {
         const auto actions = Actions();
         action_index_ = std::clamp(action_index_, 0, int(actions.size()) - 1);
@@ -371,7 +362,6 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
             Row(c, 78 + (i - start) * 37, 36, ActionLabel(action), online ? "联网" : "", i == action_index_);
         }
         show_notice("时间不明确时可重新录制，或在网页手动添加。");
-        Footer(c, {{"上下", "选择"}, {"BOOT", "执行"}, {"长按上", "返回"}});
     } else if (screen_ == Screen::Transcript) {
         const auto lines = Lines(memo->transcript, 374);
         const int pages = (int(lines.size()) + kLinesPerPage - 1) / kLinesPerPage;
@@ -379,7 +369,6 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         Band(c, "转写全文", std::to_string(text_page_ + 1) + " / " + std::to_string(pages));
         for (int i = text_page_ * kLinesPerPage; i < std::min<int>((text_page_ + 1) * kLinesPerPage, lines.size()); ++i)
             c.Text(12, 86 + (i % kLinesPerPage) * 25, lines[i]);
-        Footer(c, {{"上下", "翻页"}, {"BOOT", "返回"}, {"长按上", "返回"}});
     } else {
         Band(c, "删除备忘", "不可撤销");
         c.Fill(9, 89, 5, 98, RED);
@@ -387,7 +376,6 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         c.Text(28, 130, "删除这条待处理的语音或文字？");
         if (!state_.notice.empty()) c.Text(18, 192, FirstLine(state_.notice, 366));
         Choice(c, confirm_, "删除暂存");
-        Footer(c, {{"上下", "选择"}, {"BOOT", "确认"}, {"长按上", "返回"}});
     }
 }
 

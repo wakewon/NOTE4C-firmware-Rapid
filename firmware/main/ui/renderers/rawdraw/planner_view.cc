@@ -1,4 +1,6 @@
+#include <tuple>
 #include "planner_view.h"
+#include "common/almanac.h"
 
 #include "rawdraw/components/calendar.h"
 #include "rawdraw/rawdraw.h"
@@ -62,6 +64,7 @@ std::string MonthDay(int date) {
 }
 
 std::string When(const planner::Task& task, int viewed_day) {
+    if (task.minutes < 0) return task.kind == planner::ItemKind::Holiday ? "节假日" : "全天";
     if (!task.end_date) return TimeLabel(task.minutes);
     if (task.date == task.end_date) return TimeLabel(task.minutes) + "–" + TimeLabel(task.end_minutes);
     if (viewed_day == task.date) return TimeLabel(task.minutes) + " 起 · 跨天";
@@ -116,10 +119,10 @@ void LargeNumerals(const Paper& p, int x, int y, int value, int scale, Color ink
     }
 }
 
-// A 2× impression of three native 16-pixel CJK glyphs is the masthead.
-void Wordmark(const Paper& p) {
+// Draw the original 16 px glyphs on a 24 px grid. Shared cell boundaries
+// keep even the one-pixel strokes in 簿 visible.
+void Wordmark(const Paper& p, const char* label) {
     int x = 46;
-    const char* label = "日程簿";
     while (*label) {
         lv_font_glyph_dsc_t glyph{};
         if (!lv_font_get_glyph_dsc(kBody, &glyph, utf8_next(&label), 0)) continue;
@@ -129,11 +132,13 @@ void Wordmark(const Paper& p) {
             for (int row = 0; row < glyph.box_h; ++row) {
                 for (int col = 0; col < glyph.box_w; ++col) {
                     const int bit = row * row_bits + col;
-                    if (bitmap[bit / 8] & (0x80 >> (bit % 8))) p.Fill(x + col * 2, 4 + row * 2, 2, 2, WHITE);
+                    if (!(bitmap[bit / 8] & (0x80 >> (bit % 8)))) continue;
+                    const int dx = col * 3 / 2, dy = row * 3 / 2;
+                    p.Fill(x + dx, 8 + dy, (col + 1) * 3 / 2 - dx, (row + 1) * 3 / 2 - dy, WHITE);
                 }
             }
         }
-        x += glyph.adv_w * 2;
+        x += glyph.adv_w * 3 / 2;
         lv_font_glyph_release_draw_data(&glyph);
     }
 }
@@ -142,8 +147,11 @@ struct Entries {
     std::vector<const planner::Task*> items;
 
     int Count() const { return static_cast<int>(items.size()); }
+    int TodoCount() const {
+        return std::count_if(items.begin(), items.end(), [](const auto* t) {return t->kind == planner::ItemKind::Todo || t->kind == planner::ItemKind::Checklist;});
+    }
     int Open() const {
-        return std::count_if(items.begin(), items.end(), [](const auto* task) { return !task->done; });
+        return std::count_if(items.begin(), items.end(), [](const auto* task) { return (task->kind == planner::ItemKind::Todo || task->kind == planner::ItemKind::Checklist) && !task->done; });
     }
 };
 
@@ -166,6 +174,14 @@ void Check(const Paper& p, int x, int y, bool done, Color ink = BLACK, Color pap
         DrawLine(p.fb, p.w, {x + 2, y + 5 + i}, {x + 5, y + 8 + i}, paper);
         DrawLine(p.fb, p.w, {x + 5, y + 8 + i}, {x + 10, y + 3 + i}, paper);
     }
+}
+
+void ItemMark(const Paper& p, int x, int y, const planner::Task& item, Color ink, Color paper) {
+    if (item.kind == planner::ItemKind::Todo || item.kind == planner::ItemKind::Checklist) { Check(p, x, y, item.done, ink, paper); return; }
+    DrawRectBorder(p.fb, p.w, {x, y+2, 13, 11}, 1, ink);
+    p.Fill(x, y+2, 13, 3, ink);
+    p.Fill(x+3, y, 2, 3, ink);
+    p.Fill(x+8, y, 2, 3, ink);
 }
 
 // A battery outline 23 px wide including its tip, 12 px tall.
@@ -202,7 +218,7 @@ int AlertsWidth(const DeviceIndicators& d) {
     return width;
 }
 
-void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& indicators) {
+void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& indicators, bool browsing_dates) {
     p.Fill(0, 0, p.w, 40, BLACK);
     // A two-ring tear-off sheet, drawn on the physical pixel grid.
     p.Fill(15, 12, 22, 20, YELLOW);
@@ -210,10 +226,10 @@ void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& 
     p.Fill(19, 8, 3, 6, WHITE);
     p.Fill(29, 8, 3, 6, WHITE);
     p.Fill(20, 22, 11, 3, BLACK);
-    Wordmark(p);
+    Wordmark(p, browsing_dates ? "翻日期" : "日程簿");
     if (date) {
-        p.Fill(151, 12, 1, 16, WHITE);
-        p.Text(162, 12, std::to_string(date / 10000), kBody, YELLOW);
+        p.Fill(128, 12, 1, 16, WHITE);
+        p.Text(139, 12, std::to_string(date / 10000), kBody, YELLOW);
     }
 
     // Between the year and the view tabs; empty while battery and Wi-Fi are fine.
@@ -235,11 +251,10 @@ void KeyHint(const Paper& p, int x, const char* key, const char* action) {
     p.Text(x + key_width + 5, kFooterY + 6, action, kBody, WHITE);
 }
 
-void Footer(const Paper& p, PlannerView view, bool has_tasks, int selection,
-            bool has_date, const std::string& notice, bool notice_is_error) {
+void Notice(const Paper& p, const std::string& notice, bool is_error) {
     if (!notice.empty()) {
         p.Fill(0, kFooterY, p.w, p.h - kFooterY, BLACK);
-        if (notice_is_error) {
+        if (is_error) {
             p.Fill(13, kFooterY + 5, 19, 18, RED);
             p.Text(18, kFooterY + 6, "!", kBody, WHITE);
         } else {
@@ -247,20 +262,7 @@ void Footer(const Paper& p, PlannerView view, bool has_tasks, int selection,
             Check(p, 16, kFooterY + 8, true, BLACK, YELLOW);
         }
         p.Text(40, kFooterY + 6, Fit(notice, 345), kBody, WHITE);
-        return;
     }
-    if (!has_date) {
-        DrawFooterHints(p.fb, p.w, p.h, {{"按住 BOOT", "说话"}, {"长按下", "菜单"}});
-        return;
-    }
-    const bool editing = selection >= 0;
-    const char* period = view == PlannerView::Day ? "翻日" : (view == PlannerView::Week ? "翻周" : "翻月");
-    // 长按上 backs out of whatever is open; on a day with items and nothing
-    // to back out of, it starts choosing one.
-    DrawFooterHints(p.fb, p.w, p.h, {{"上下", editing ? "选项" : period},
-                                     {"BOOT", editing ? "勾选" : "视图"},
-                                     {"长按上", editing ? "返回" : (has_tasks && view == PlannerView::Day ? "选择" : "今天")},
-                                     {"长按下", "菜单"}});
 }
 
 void Totals(const Paper& p, const Entries& entries, int x, int y, int width) {
@@ -271,7 +273,7 @@ void Totals(const Paper& p, const Entries& entries, int x, int y, int width) {
     p.Text(x + 8, y + 9, "待办");
     p.Right(x + half - 8, y + 9, std::to_string(pending));
     p.Text(x + half + 8, y + 9, "完成");
-    p.Right(x + width - 8, y + 9, std::to_string(entries.Count() - pending));
+    p.Right(x + width - 8, y + 9, std::to_string(entries.TodoCount() - pending));
 }
 
 void SheetIllustration(const Paper& p, int x, int y) {
@@ -288,99 +290,139 @@ void SheetIllustration(const Paper& p, int x, int y) {
     p.Fill(x + 6, y + 33, 34, 2, BLACK);
 }
 
-void Day(const Paper& p, int date, int today, const Entries& day, const Tasks& tasks,
-         int selection) {
-    constexpr int list_x = 148;
-    constexpr int right = 392;
-    const int current = std::clamp(selection, -1, day.Count() - 1);
-    const int month = date / 100 % 100;
-    const int number = date % 100;
-    const int completed = day.Count() - day.Open();
-    p.Fill(kMargin, 48, 128, 216, RED);
-    p.Text(18, 57, std::to_string(month) + " 月", kBody, WHITE);
+bool InDayBoard(const planner::Task& item) {
+    return item.minutes < 0 &&
+           (item.kind == planner::ItemKind::Calendar || item.kind == planner::ItemKind::Holiday);
+}
+
+void Day(const Paper& p, int date, int today, const Entries& entries, const Tasks& tasks, int selection,
+         int bottom, const BoardFrame& frame) {
+    constexpr int x = 148, right = 392;
+    Entries list, board;
+    int pick = -1, focused_board = -1;
+    for (int i = 0; i < entries.Count(); ++i) {
+        const auto* item = entries.items[i];
+        const bool info = InDayBoard(*item);
+        auto& group = info ? board : list;
+        if (i == selection) (info ? focused_board : pick) = group.Count();
+        group.items.push_back(item);
+    }
+    const auto info = DescribePlannerDay(date);
+    const auto official = almanac::Lookup(date);
+    const int total = list.TodoCount(), completed = total - list.Open();
+    constexpr int card_w = 128;
+    const int progress_y = bottom - 34;
+    const int context_y = progress_y - (official.leave.empty() ? 45 : 63);
+    const int weekday_y = context_y - 23;
+    p.Fill(kMargin, 48, card_w, context_y - 48, RED);
+    p.Text(18, 56, std::to_string(date / 100 % 100) + " 月", kBody, WHITE);
     if (date == today) {
         p.Fill(84, 52, 44, 23, BLACK);
         p.Text(90, 55, "今天", kBody, YELLOW);
     }
-    LargeNumerals(p, 24, 85, number, 5, WHITE);
-    p.Fill(16, 165, 112, 28, YELLOW);
-    p.Text(20, 171, std::string("星期") + kWeekdays[planner::Weekday(date)]);
-    if (const char* term = Calendar::GetSolarTerm(date / 10000, month, number)) {
-        p.Text(95, 172, term);
-    }
-    const auto lunar = Calendar::ToLunarDate(date / 10000, month, number);
-    if (lunar.lunar_year) {
-        const std::string label = std::string(lunar.is_leap_month ? "闰" : "")
-            + Calendar::GetLunarMonthName(lunar.lunar_month) + Calendar::GetLunarDayName(lunar.lunar_day);
-        p.Text(19, 201, label, kBody, WHITE);
-    }
-    p.Fill(kMargin, 228, 128, 36, BLACK);
-    p.Text(18, 231, "完成", kBody, WHITE);
-    p.Right(126, 231, std::to_string(completed) + "/" + std::to_string(day.Count()), YELLOW);
-    DrawRectBorder(p.fb, p.w, {18, 251, 108, 6}, 1, WHITE);
-    if (completed) p.Fill(20, 253, 104 * completed / day.Count(), 2, YELLOW);
+    const int scale = std::clamp((weekday_y - 81) / 14, 4, 6);
+    const int digit_y = 78 + (weekday_y - 78 - 14 * scale) / 2;
+    LargeNumerals(p, kMargin + (card_w - 19 * scale) / 2, digit_y, date % 100, scale, WHITE);
+    p.Text(48, weekday_y, std::string("星期") + kWeekdays[planner::Weekday(date)], kBody, WHITE);
+    p.Fill(kMargin, context_y, card_w, progress_y - context_y, YELLOW);
+    auto context_line = [&](int y, const std::string& text) {
+        const auto label = Fit(text, card_w - 8);
+        p.Text(kMargin + (card_w - MeasureTextWidth(label.c_str(), kBody)) / 2, y, label);
+    };
+    context_line(context_y + 4, info.lunar);
+    context_line(context_y + 23, info.seasonal);
+    if (!official.leave.empty()) context_line(context_y + 42, official.leave);
+    p.Fill(kMargin, progress_y, card_w, 34, BLACK);
+    p.Text(18, progress_y + 3, "完成", kBody, WHITE);
+    p.Right(126, progress_y + 3, std::to_string(completed) + "/" + std::to_string(total), YELLOW);
+    DrawRectBorder(p.fb, p.w, {18, progress_y + 22, 108, 6}, 1, WHITE);
+    if (completed) p.Fill(20, progress_y + 24, 104 * completed / total, 2, YELLOW);
 
-    p.Fill(list_x, 48, right - list_x, 34, YELLOW);
-    p.Fill(list_x + 8, 55, 4, 20, BLACK);
-    p.Text(list_x + 19, 57, current >= 0 ? "任务详情" : "当日清单");
-    const auto quantity = current >= 0 ? std::to_string(current + 1) + "/" + std::to_string(day.Count())
-                                       : std::to_string(day.Count()) + " 项";
-    p.Right(right - 8, 58, quantity);
-    if (current >= 0) {
-        const auto& task = *day.items[current];
-        Check(p, list_x + 4, 101, task.done);
-        p.Text(list_x + 25, 99, task.done ? "已完成" : "待办");
-        p.Right(right - 6, 99, task.end_date ? "时段日程" : TimeLabel(task.minutes));
-        p.Rule(list_x + 2, right - 3, 123);
-        const char* cursor = task.title.c_str();
-        const bool crosses_year = task.end_date && task.date / 10000 != task.end_date / 10000;
-        if (crosses_year) {
-            p.Text(list_x + 4, 128, "从 " + std::to_string(task.date / 10000) + "." +
-                   MonthDay(task.date) + " " + TimeLabel(task.minutes));
-            p.Text(list_x + 4, 147, "至 " + std::to_string(task.end_date / 10000) + "." +
-                   MonthDay(task.end_date) + " " + TimeLabel(task.end_minutes));
-        } else if (task.end_date) {
-            p.Text(list_x + 4, 130, MonthDay(task.date) + " " + TimeLabel(task.minutes) +
-                   "–" + MonthDay(task.end_date) + " " + TimeLabel(task.end_minutes));
-        }
-        const int title_y = crosses_year ? 172 : (task.end_date ? 154 : 136);
-        for (int y = title_y; *cursor; y += crosses_year ? 18 : 22) {
-            const char* end = LineEnd(cursor, right - list_x - 10);
-            p.Text(list_x + 4, y, std::string(cursor, end));
-            cursor = end;
-        }
-        return;
+    const int count = list.Count();
+    p.Fill(x, 48, right - x, 34, YELLOW);
+    p.Fill(x + 8, 55, 3, 20, BLACK);
+    p.Text(x + 18, 57, "当日清单");
+    p.Right(right - 8, 57, pick < 0 ? std::to_string(count) + " 项"
+                                    : std::to_string(pick + 1) + "/" + std::to_string(count));
+    constexpr int top = 86, row_h = 34, title_x = x + 23;
+    constexpr int title_w = right - title_x - 5;
+    const int board_y = bottom - 68;
+    const int space = board_y - 4 - top;
+    if (!count) {
+        SheetIllustration(p, x + 7, top + 15);
+        p.Text(x + 81, top + 21, "当天无待办");
+        p.Text(x + 81, top + 45, "按住 BOOT 说话");
     }
-    if (!day.Count()) {
-        SheetIllustration(p, list_x + 7, 102);
-        p.Text(list_x + 80, 117, "当天无待办");
-        const auto next = std::find_if(tasks.begin(), tasks.end(), [date](const auto& task) {
-            return task.date > date && !task.done;
-        });
-        p.Rule(list_x, right - 1, 176);
-        if (next != tasks.end()) {
-            p.Text(list_x + 4, 190, "下一项  " + std::to_string(next->date / 10000) + "/"
-                    + TwoDigits(next->date / 100 % 100) + "/" + TwoDigits(next->date % 100));
-            p.Text(list_x + 4, 219, Fit(next->title, right - list_x - 8));
-        } else {
-            p.Text(list_x + 4, 191, "按住 BOOT 说出安排");
-            p.Text(list_x + 4, 218, "松开后整理为事项");
+    // Reserve room for the whole selected title before choosing its neighbours.
+    int focus_lines = 1;
+    if (pick >= 0) {
+        const char* cursor = list.items[pick]->title.c_str();
+        while (*cursor) {
+            cursor = LineEnd(cursor, title_w);
+            if (*cursor) ++focus_lines;
         }
-        return;
     }
-    for (int i = 0; i < std::min(5, day.Count()); ++i) {
-        const auto& task = *day.items[i];
-        const int y = 87 + i * 35;
-        Check(p, list_x + 3, y + 2, task.done);
-        p.Text(list_x + 23, y, When(task, date));
-        p.Text(list_x + 23, y + 16, Fit(task.title, right - list_x - 26));
+    const int extra_lines = std::min(focus_lines - 1, (space - row_h) / 16);
+    const int visible = std::max(1, (space - 16 * extra_lines) / row_h);
+    const int first = std::clamp(pick - visible / 2, 0, std::max(0, count - visible));
+    int y = top;
+    for (int i = first; i < std::min(count, first + visible); ++i) {
+        const auto& item = *list.items[i];
+        const bool focus = i == pick;
+        const int lines = focus ? 1 + extra_lines : 1;
+        const int h = row_h + 16 * (lines - 1);
+        const Color paper = focus ? BLACK : WHITE;
+        const Color ink = focus ? WHITE : BLACK;
+        if (focus) p.Fill(x, y, right - x, h, paper);
+        ItemMark(p, x + 4, y + 2, item, ink, paper);
+        p.Text(title_x, y, When(item, date), kBody, focus ? YELLOW : BLACK);
+        const char* title = item.title.c_str();
+        for (int n = 0; n < lines; ++n) {
+            const char* end = LineEnd(title, title_w);
+            p.Text(title_x, y + 16 * (n + 1), n + 1 == lines ? Fit(title, title_w) : std::string(title, end), kBody, ink);
+            title = end;
+        }
+        y += h;
     }
+
+    const bool live = !frame.live.text.empty();
+    const int available = board.Count() + int(live);
+    int index = bulletin::Index(frame.now, available, frame.live,frame.offset_minutes);
+    if (focused_board >= 0 && frame.manual_focus) index = focused_board + int(live);
+    const bool show_live = live && index == 0;
+    p.Fill(x, board_y, right - x, 22, BLACK);
+    p.Text(x + 6, board_y + 3, show_live ? "实时资讯" : "全天与资讯", kBody, YELLOW);
+    if (available > 1) p.Right(right - 6, board_y + 3, std::to_string(index + 1) + "/" + std::to_string(available), WHITE);
+    std::string title;
+    bool holiday = false;
+    if (show_live)
+        title = frame.live.text;
+    else if (available) {
+        const auto& item = *board.items[index - int(live)];
+        title = item.title;
+        holiday = item.kind == planner::ItemKind::Holiday;
+    } else {
+        auto next = tasks.end();
+        for (auto it = tasks.begin(); it != tasks.end(); ++it)
+            if (it->date > date && !it->done &&
+                (next == tasks.end() ||
+                 std::tie(it->date, it->minutes) < std::tie(next->date, next->minutes)))
+                next = it;
+        title = next == tasks.end() ? "暂无全天事项" : MonthDay(next->date) + "  " + next->title;
+    }
+    const int text_x = x + (holiday ? 42 : 6);
+    if (holiday) p.Text(x + 5, board_y + 30, "节日", kBody, RED);
+    if (focused_board >= 0 && frame.manual_focus && !show_live) p.Fill(x, board_y + 28, 3, 20, RED);
+    const char* line = title.c_str();
+    const char* end = LineEnd(line, right - text_x);
+    p.Text(text_x, board_y + 30, std::string(line, end));
+    if (*end) p.Text(text_x, board_y + 48, Fit(end, right - text_x));
 }
 
 // The weekly row has room for one interval and one reminder inside it.
 std::pair<const planner::Task*, const planner::Task*> OverlapOnDay(const Entries& day, int date) {
     for (const auto* span : day.items) {
-        if (!span->end_date || span->done) continue;
+        if (span->minutes < 0 || !span->end_date || span->done) continue;
         for (const auto* point : day.items) {
             if (point->done || point->end_date || point->minutes < 0) continue;
             if ((span->date < date || point->minutes >= span->minutes) &&
@@ -390,7 +432,7 @@ std::pair<const planner::Task*, const planner::Task*> OverlapOnDay(const Entries
     return {};
 }
 
-void Week(const Paper& p, int date, int today, const Tasks& tasks) {
+void Week(const Paper& p, int date, int today, const Tasks& tasks, int bottom, const planner::Task* focus) {
     const int monday = planner::MondayOfWeek(date);
     const int week_end = planner::AddDays(monday, 6);
     const int sunday = week_end ? week_end : 99991231;
@@ -408,7 +450,7 @@ void Week(const Paper& p, int date, int today, const Tasks& tasks) {
 
     constexpr int top = 89;
     constexpr int col = 112;
-    constexpr int row_h = 25;
+    const int row_h = (bottom - top) / 7;
     p.Fill(kMargin, top, col - kMargin, row_h * 7, YELLOW);
     for (int index = 0; index < 7; ++index) {
         const int d = planner::AddDays(monday, index);
@@ -440,7 +482,7 @@ void Week(const Paper& p, int date, int today, const Tasks& tasks) {
             } else {
                 auto first_open = std::find_if(day.items.begin(), day.items.end(), [](const auto* t) { return !t->done; });
                 auto task = first_open == day.items.end() ? day.items.front() : *first_open;
-                Check(p, col + 8, y + 6, task->done, ink, paper);
+                ItemMark(p, col + 8, y + 6, *task, ink, paper);
                 const auto when = When(*task, d);
                 p.Text(col + 28, y + 5, when, kBody, ink);
                 const int extra = day.Count() - 1;
@@ -451,11 +493,13 @@ void Week(const Paper& p, int date, int today, const Tasks& tasks) {
                 if (extra) p.Right(387, y + 5, count, ink);
             }
         }
+        if (focus && d == std::max(monday, focus->date))
+            DrawRectBorder(p.fb, p.w, {kMargin, y, col - kMargin, row_h}, 2, ink);
         if (index != 6) p.Rule(kMargin, 391, y + row_h - 1);
     }
 }
 
-void Month(const Paper& p, int date, int today, const Tasks& tasks) {
+void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, const planner::Task* focus) {
     const int month = date / 100 % 100;
     const int first = date - date % 100 + 1;
     const int offset = planner::Weekday(first);
@@ -469,7 +513,6 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks) {
     constexpr int grid_w = 384;
     constexpr int header = 88;
     constexpr int top = 111;
-    constexpr int bottom = 264;
     for (int col = 0; col < 7; ++col) {
         const int left = kMargin + col * grid_w / 7;
         const int width = (col + 1) * grid_w / 7 - col * grid_w / 7;
@@ -490,15 +533,20 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks) {
         const bool is_today = d == today;
         const Color ink = is_today ? WHITE : BLACK;
         if (is_today) p.Fill(x, y, width, height, RED);
+        if (focus && d == std::max(first, focus->date)) {
+            DrawRectBorder(p.fb, p.w, {x, y, width, height}, 2, ink);
+        }
         const int label_y = y + (height - 16) / 2;
         p.Text(x + 6, label_y, std::to_string(number), kBody, ink);
+        if (day.Count() > day.TodoCount())
+            p.Fill(x+6, y+height-5, 12, 2, is_today ? YELLOW : RED);
         const int pending = day.Open();
         if (pending) {
             const std::string count = std::to_string(pending);
             const int count_x = x + width - 4 - MeasureTextWidth(count.c_str(), kBody);
             p.Fill(count_x - 6, label_y + 6, 4, 4, is_today ? YELLOW : RED);
             p.Text(count_x, label_y, count, kBody, ink);
-        } else if (day.Count()) {
+        } else if (day.TodoCount()) {
             Check(p, x + width - 18, label_y + 2, true, ink, is_today ? RED : (col >= 5 ? YELLOW : WHITE));
         }
     }
@@ -582,34 +630,162 @@ void DrawHeaderAlerts(uint8_t* fb, int width, int height, int center_x, int top,
     if (d.network_alert) NetworkAlertChip(p, x, top);
 }
 
+PlannerDayInfo DescribePlannerDay(int date) {
+    PlannerDayInfo info;
+    if (!planner::ValidDate(date)) return info;
+    const int year = date / 10000, month = date / 100 % 100, day = date % 100;
+    const auto lunar = Calendar::ToLunarDate(year, month, day);
+    if (lunar.lunar_year) {
+        info.lunar = std::string(lunar.is_leap_month ? "闰" : "")
+            + Calendar::GetLunarMonthName(lunar.lunar_month) + Calendar::GetLunarDayName(lunar.lunar_day);
+    }
+    const auto published=almanac::Lookup(date);
+    if (!published.lunar.empty()) info.lunar=published.lunar;
+    // Festival names are civil/lunar dates, not a claim about official leave
+    // or compensatory working days, which require a current holiday calendar.
+    if (month == 1 && day == 1) info.seasonal = "元旦";
+    else if (month == 5 && day == 1) info.seasonal = "劳动节";
+    else if (month == 10 && day == 1) info.seasonal = "国庆节";
+    else if (lunar.lunar_year && !lunar.is_leap_month) {
+        const int festival = lunar.lunar_month * 100 + lunar.lunar_day;
+        switch (festival) {
+        case 101: info.seasonal = "春节"; break;
+        case 115: info.seasonal = "元宵节"; break;
+        case 505: info.seasonal = "端午节"; break;
+        case 707: info.seasonal = "七夕"; break;
+        case 815: info.seasonal = "中秋节"; break;
+        case 909: info.seasonal = "重阳节"; break;
+        case 1208: info.seasonal = "腊八节"; break;
+        }
+        if (lunar.lunar_month == 12 && lunar.lunar_day >= 29) {
+            const int next = planner::AddDays(date, 1);
+            const auto following = Calendar::ToLunarDate(next / 10000, next / 100 % 100, next % 100);
+            if (following.lunar_month == 1 && following.lunar_day == 1) info.seasonal = "除夕";
+        }
+    }
+    auto solar=[&](int d) -> std::string {
+        const auto data=d==date?published:almanac::Lookup(d);
+        if (data.published_terms) return data.term;
+        const char* term=Calendar::GetSolarTerm(d/10000,d/100%100,d%100);return term?term:"";
+    };
+    if (auto term=solar(date); !term.empty()) {
+        if (!info.seasonal.empty()) info.seasonal += " · ";
+        info.seasonal += term;
+    }
+    info.occasion = !info.seasonal.empty();
+    if (!info.occasion) {
+        for (int ahead = 1; ahead <= 21; ++ahead) {
+            const int next = planner::AddDays(date, ahead);
+            if (!next) break;
+            if (auto term=solar(next); !term.empty()) {
+                info.seasonal = std::string(term) + " " + std::to_string(ahead) + "天后";
+                break;
+            }
+        }
+    }
+    return info;
+}
+
+std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date, const Tasks& tasks) {
+    if (!planner::ValidDate(date)) return {};
+    if (view == PlannerView::Day) {
+        auto rows=planner::TasksOnDate(tasks,date);
+        std::stable_partition(rows.begin(),rows.end(),[](const auto* item){return !InDayBoard(*item);});
+        return rows;
+    }
+    if (view == PlannerView::Week) {
+        const int first = planner::MondayOfWeek(date);
+        const int last = planner::AddDays(first, 6);
+        return Between(tasks, first, last ? last : 99991231).items;
+    }
+    const int first = date - date % 100 + 1;
+    return Between(tasks, first, first + planner::DaysInMonth(date / 10000, date / 100 % 100) - 1).items;
+}
+
 void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
                  int today, const Tasks& tasks, int selected_task,
                  const std::string& notice, bool notice_is_error,
-                 const DeviceIndicators& indicators) {
+                 const DeviceIndicators& indicators, bool browsing_dates,const BoardFrame& board) {
     if (!fb || width != 400 || height != 300) return;
     const Paper p{fb, width, height};
     SetFramebufferHeightHint(height);
     std::memset(fb, 0x55, (width + 3) / 4 * height);
     const bool valid = planner::ValidDate(date);
-    Header(p, view, valid ? date : 0, indicators);
-    const Entries day = Between(tasks, date, date);
+    int bottom = (notice.empty() ? height : kFooterY) - 6;
+    Header(p, view, valid ? date : 0, indicators, browsing_dates);
+    const Entries period{PlannerPeriodTasks(view, date, tasks)};
+    const auto* focus = selected_task >= 0 && selected_task < period.Count() ? period.items[selected_task] : nullptr;
+    if (view != PlannerView::Day && focus) {
+        p.Fill(kMargin, bottom - 26, 384, 26, BLACK);
+        ItemMark(p, 14, bottom - 20, *focus, WHITE, BLACK);
+        const auto label = MonthDay(focus->date) + " " + TimeLabel(focus->minutes) + " ";
+        const int title_x = 36 + MeasureTextWidth(label.c_str(), kBody);
+        const auto pos = std::to_string(selected_task + 1) + "/" + std::to_string(period.Count());
+        p.Text(36, bottom - 21, label, kBody, YELLOW);
+        p.Text(title_x, bottom - 21, Fit(focus->title, 380 - title_x - MeasureTextWidth(pos.c_str(), kBody)), kBody, WHITE);
+        p.Right(386, bottom - 21, pos, YELLOW);
+        bottom -= 30;
+    }
     if (!valid) {
         ClockSetup(p);
     } else {
         switch (view) {
         case PlannerView::Day:
-            Day(p, date, today, day, tasks, selected_task);
+            Day(p, date, today, period, tasks, selected_task, bottom, board);
             break;
         case PlannerView::Week:
-            Week(p, date, today, tasks);
+            Week(p, date, today, tasks, bottom, focus);
             break;
         case PlannerView::Month:
-            Month(p, date, today, tasks);
+            Month(p, date, today, tasks, bottom, focus);
             break;
         }
     }
-    Footer(p, view, day.Count() != 0, selected_task, valid, notice, notice_is_error);
+    Notice(p, notice, notice_is_error);
 }
+
+namespace {
+void ModeIcon(const Paper& p, DesktopMenuItem item, int x, int y, Color ink, Color paper) {
+    auto box = [&](int dx, int dy, int w, int h) { DrawRectBorder(p.fb, p.w, {x + dx, y + dy, w, h}, 2, ink); };
+    switch (item) {
+        case DesktopMenuItem::Planner:
+            box(2, 4, 26, 23);
+            p.Fill(x + 2, y + 10, 26, 2, ink);
+            for (int dx : {8, 20}) p.Fill(x + dx, y + 1, 3, 6, ink);
+            for (int dx : {7, 14, 21}) p.Fill(x + dx, y + 16, 3, 4, ink);
+            break;
+        case DesktopMenuItem::Gallery:
+            box(0, 2, 30, 25);
+            DrawCircle(p.fb, p.w, {x + 21, y + 9}, 3, ink);
+            for (int i = 0; i < 14; ++i) p.Fill(x + 3 + i, y + 21 - std::min(i, 13 - i), 2, 3, ink);
+            break;
+        case DesktopMenuItem::Web:
+            box(0, 3, 30, 23);
+            p.Fill(x + 1, y + 9, 28, 2, ink);
+            p.Fill(x + 5, y + 6, 3, 1, ink);
+            p.Fill(x + 10, y + 6, 3, 1, ink);
+            break;
+        case DesktopMenuItem::Settings:
+            for (int i = 0; i < 3; ++i) {
+                const int yy = y + 5 + i * 9;
+                p.Fill(x, yy, 29, 2, ink);
+                p.Fill(x + (i == 1 ? 18 : 6), yy - 3, 6, 8, ink);
+                p.Fill(x + (i == 1 ? 20 : 8), yy - 1, 2, 4, paper);
+            }
+            break;
+        case DesktopMenuItem::Voice:
+            for (int i = 0; i < 5; ++i) {
+                constexpr int bars[] = {8, 18, 28, 14, 8};
+                p.Fill(x + 1 + i * 6, y + (28 - bars[i]) / 2, 3, bars[i], ink);
+            }
+            break;
+        case DesktopMenuItem::Help:
+            DrawCircleBorder(p.fb, p.w, {x + 14, y + 14}, 13, 2, ink);
+            p.Text(x + 11, y + 6, "?", kBody, ink);
+            break;
+    }
+}
+}  // namespace
 
 void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
                      bool planner_home, bool web_running, bool save_failed,
@@ -626,27 +802,29 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
     p.Right(384, 17, standby, YELLOW);
     DrawHeaderStatus(fb, width, height, 384 - MeasureTextWidth(standby, kBody) - 14, 12, indicators);
 
-    constexpr const char* labels[] = {"日程簿", "相册", "网页管理", "设置", "语音备忘"};
-    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与提醒", "按住 BOOT 说话"};
+    constexpr const char* labels[] = {"日程簿", "相册", "网页管理", "设置", "语音备忘", "按键帮助"};
+    constexpr const char* details[] = {"日 / 周 / 月", "照片与轮播", "日程与照片", "网络与提醒", "按住 BOOT 说话", "操作说明"};
+    static_assert(std::size(labels) == kDesktopMenuCount && std::size(details) == kDesktopMenuCount);
     for (int i = 0; i < kDesktopMenuCount; ++i) {
         const auto item = static_cast<DesktopMenuItem>(i);
-        const int y = 52 + i * 44;
+        const int y = 52 + i * 36;
         const bool selected = item == cursor;
-        const Color ink = selected ? WHITE : BLACK;
-        p.Fill(8, y, 384, 40, selected ? RED : WHITE);
-        p.Fill(8, y, 42, 40, selected ? BLACK : YELLOW);
+        const Color ink = BLACK;
+        p.Fill(8, y, 42, 34, selected ? BLACK : YELLOW);
+        ModeIcon(p, item, 14, y + 3, selected ? YELLOW : BLACK, selected ? BLACK : YELLOW);
         if (selected) {
-            for (int j = 0; j < 8; ++j) p.Fill(23 + j, y + 10 + j, 2, 19 - j * 2, YELLOW);
+            DrawRectBorder(fb, width, {50, y, 342, 34}, 2, BLACK);
+            p.Fill(50, y, 5, 34, RED);
         }
         const bool home = item == (planner_home ? DesktopMenuItem::Planner : DesktopMenuItem::Gallery);
-        p.Text(62, y + 12, labels[i], kBody, ink);
+        p.Text(62, y + 9, labels[i], kBody, ink);
         if (home || (item == DesktopMenuItem::Web && web_running)) {
             const char* state = home ? "待机桌面" : "服务已开";
-            p.Fill(142, y + 7, 76, 26, selected ? YELLOW : BLACK);
-            p.Text(148, y + 12, state, kBody, selected ? BLACK : WHITE);
+            p.Fill(142, y + 6, 76, 22, BLACK);
+            p.Text(148, y + 9, state, kBody, YELLOW);
         }
-        p.Right(382, y + 12, details[i], ink);
-        if (!selected) p.Rule(52, 391, y + 39);
+        p.Right(382, y + 9, details[i], ink);
+        if (!selected) p.Rule(52, 391, y + 33);
     }
     p.Fill(0, kFooterY, width, height - kFooterY, BLACK);
     if (save_failed) {
@@ -654,6 +832,37 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
         return;
     }
     DrawFooterHints(fb, width, height, {{"上下", "选择"}, {"BOOT", "打开"}, {"长按上", "返回"}});
+}
+
+void DrawKeyHelp(uint8_t* fb, int width, int height, int page, const DeviceIndicators& indicators) {
+    struct HelpPage {
+        const char* title;
+        const char* lines[6];
+    };
+    static constexpr HelpPage pages[] = {
+        {"日程簿", {"上下键选择本日、本周或本月的事项", "短按 BOOT 勾选待办，网页可编辑日历",
+                    "双击 BOOT 切换到翻日期，再双击退出", "翻日期时上下键翻日、周或月",
+                    "翻日期时短按 BOOT 切换日、周、月", "停用 20 秒回到选待办；长按上回今天"}},
+        {"设置与桌面", {"设置页上下键切换标签", "短按 BOOT 进入该标签的选项",
+                        "上下键选一项，短按 BOOT 执行", "长按上键逐级返回",
+                        "长按下键打开桌面菜单", "同时长按上下键进入 Wi-Fi 配网"}},
+        {"语音、相册与提醒", {"日程、相册、语音页可按住 BOOT 录音", "开始提示后说话，松手结束，最长 30 秒",
+                              "提醒静音时看指示灯开始或结束", "相册上下键翻图，短按 BOOT 切全屏",
+                              "到期提醒用上下键切换，按 BOOT 收起", "网页管理可修改事项标题和时间"}},
+    };
+    static_assert(std::size(pages) == kHelpPageCount);
+    const auto& help = pages[page];
+    const Paper p{fb, width, height};
+    SetFramebufferHeightHint(height);
+    std::memset(fb, 0x55, (width + 3) / 4 * height);
+    p.Fill(0, 0, width, 40, BLACK);
+    p.Text(14, 12, "按键帮助", kBody, WHITE);
+    DrawHeaderStatus(fb, width, height, width - 10, 8, indicators);
+    p.Fill(8, 48, width - 16, 30, YELLOW);
+    p.Text(18, 55, help.title);
+    p.Right(width - 18, 55, std::to_string(page + 1) + " / " + std::to_string(kHelpPageCount));
+    for (int i = 0; i < 6; ++i) p.Text(16, 90 + 29 * i, help.lines[i]);
+    DrawFooterHints(fb, width, height, {{"上下", "翻页"}, {"BOOT", "返回菜单"}});
 }
 
 }  // namespace rawdraw

@@ -14,12 +14,19 @@ local_assets/
 
 # Local env and secrets
 .env
-.env.local
-.env.*.local
+.env.*
 !.env.example
 *.pem
 *.key
 *.crt
+
+# Per-device calendar data, OAuth sessions and partition backups
+msal_token_cache.json
+outlook-[ab].dat
+planner-[ab].idx
+planner-new.idx
+*.ics
+nvs_backup/
 
 # OS/editor noise
 .DS_Store

@@ -113,7 +113,8 @@ int64_t MsUntilNextMinuteBoundary() {
 bool IsNavigationClick(const rawdraw::ButtonEvent& event) {
     return event.type == rawdraw::ButtonEvent::kUpClick ||
            event.type == rawdraw::ButtonEvent::kDownClick ||
-           event.type == rawdraw::ButtonEvent::kBootClick;
+           event.type == rawdraw::ButtonEvent::kBootClick ||
+           event.type == rawdraw::ButtonEvent::kBootDoubleClick;
 }
 
 void DrawBatteryIcon(uint8_t* fb, int width, int x, int y, int level, bool vertical,
@@ -533,11 +534,6 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
     // Initialize the new page renderer
     InitRenderer(page);
 
-    // Every page switch is a fast waveform, menus included. Settings used to
-    // open with a full-colour refresh for the look of the native yellow, and
-    // the ~20 s it took was what one noticed about it. The fast takeover shows
-    // it in seconds; the idle recovery paints the native colours afterwards.
-
     // Switch current page
     SetCurrentPageId(page);
     if (page == RawDrawPageId::Gallery) {
@@ -570,8 +566,9 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
         if (mutex) xSemaphoreGive(mutex);
 
         if (!TryDisplayCurrentPhotoRaw4Color()) {
-            const RefreshIntent intent = page == RawDrawPageId::Calendar ? RefreshIntent::FastBwQuality
-                                                                         : RefreshIntent::FastBwDeferredInteraction;
+            auto intent = RefreshIntent::FastBwDeferredInteraction;
+            if (page == RawDrawPageId::Calendar) intent = RefreshIntent::FastBwQuality;
+            if (page == RawDrawPageId::Settings) intent = RefreshIntent::FastBwMenuEntry;
             TriggerRefresh(intent);
         }
     }
@@ -721,6 +718,8 @@ void RawDrawUiManager::RecordCurrentFrameAsDisplayed() {
     // A render may straddle midnight. Timestamp its pixels with the date
     // sampled before drawing, so rollover gets a chance to reconcile them.
     displayed_metadata_.snapshot.date_key = framebuffer_date_key_;
+    if(current_page_==RawDrawPageId::Calendar)
+        displayed_metadata_.snapshot.board_deadline=calendar_renderer_->BoardDeadline();
     current_state_matches_display_ = true;
 }
 
@@ -814,7 +813,12 @@ bool RawDrawUiManager::RenderActivePageToFramebuffer() {
     // holds this mutex for short bursts, so a timeout means it is wedged --
     // and blocking there would trade a clean deep sleep for a stalled main
     // task and a runtime-guard restart.
+    menu_frame_active_.store((quick_switch_open_ || current_page_ == RawDrawPageId::Settings) &&
+                             reminder_lines_.empty(), std::memory_order_release);
     if (!lcd_->LockFramebuffer(kFramebufferLockTimeoutMs)) {
+        if (quick_switch_open_ || current_page_ == RawDrawPageId::Settings) {
+            RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
+        }
         ESP_LOGW(kTag, "Framebuffer busy for %ums; active page not re-rendered",
                  static_cast<unsigned>(kFramebufferLockTimeoutMs));
         return false;
@@ -932,6 +936,7 @@ void RawDrawUiManager::RefreshActivePage(RefreshIntent intent) {
     if (!RenderActivePageToFramebuffer()) {
         // The old framebuffer would be pushed and recorded as displayed. On a
         // timer wake that is Init()'s default page, not the requested frame.
+        if (intent == RefreshIntent::FastBwMenuEntry) RequestActivePageRefresh(intent);
         ESP_LOGW(kTag, "Refresh skipped: active page could not be rendered");
         return;
     }
@@ -1021,7 +1026,7 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
     if (use_lan) {
         const bool was_running = IsLanHttpServerRunning();
         ap_transfer_renderer_->SetInstructionContent("网页管理", wifi.GetSsid(), "",
-            "http://" + station_ip + "/", "相册传图  /  日程待办", "长按上 返回", true);
+            "http://" + station_ip + "/", "相册传图  /  日程待办", true);
         SwitchPage(RawDrawPageId::APTransfer);
         if (repaint) RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
         if (!ap_transfer_server_->StartLan(station_ip)) {
@@ -1040,10 +1045,8 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
 
 void RawDrawUiManager::ShowWebManagementConnecting() {
     if (!ap_transfer_renderer_) return;
-    ap_transfer_renderer_->SetInstructionContent("网页管理", WifiManager::GetInstance().GetSsid(), "", "", "",
-                                                 "长按上 返回", true);
-    ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kConnecting,
-                                    "连上后显示局域网地址，连不上改用热点");
+    ap_transfer_renderer_->SetInstructionContent("网页管理", WifiManager::GetInstance().GetSsid(), "", "", "", true);
+    ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kConnecting);
     if (current_page_ == RawDrawPageId::APTransfer) {
         RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
     } else {
@@ -1078,8 +1081,7 @@ void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
                                                      ssid.empty() ? "ZecTrix" : ssid,
                                                      password,
                                                      url.empty() ? "http://192.168.4.1" : url,
-                                                     "连接热点后打开页面配置 WiFi",
-                                                     "长按上 退出");
+                                                     "连接热点后打开页面配置 WiFi");
         ap_transfer_renderer_->SetState(rawdraw::ApTransferRenderer::kWaitingForConnection,
                                         "192.168.4.1");
     }
@@ -1125,6 +1127,8 @@ bool RawDrawUiManager::CanStartVoiceCapture() const {
 }
 
 bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
+    if (event.type == rawdraw::ButtonEvent::kBootDoubleClick &&
+        (current_page_ != RawDrawPageId::Calendar || quick_switch_open_ || !reminder_lines_.empty())) return false;
     if (!reminder_lines_.empty()) {
         if (event.type == rawdraw::ButtonEvent::kDownClick || event.type == rawdraw::ButtonEvent::kUpClick) {
             if (reminder_lines_.size() > 1) {
@@ -1192,7 +1196,8 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
     // The gallery has no level to back out of: 长按上 returns to the planner
     // when that is the standby desktop, as from any other page's top level.
     if (!handled && event.type == rawdraw::ButtonEvent::kUpLongPress &&
-        current_page_ == RawDrawPageId::Gallery && home_page_ != RawDrawPageId::Gallery) {
+        (current_page_ == RawDrawPageId::Settings ||
+         (current_page_ == RawDrawPageId::Gallery && home_page_ != RawDrawPageId::Gallery))) {
         SwitchPage(home_page_);
         return true;
     }
@@ -1230,7 +1235,9 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
                 const bool photo_quality_operation =
                     (gallery_fullscreen_before || gallery_fullscreen_after) &&
                     !gallery_dialog_before && !gallery_dialog_after;
-                TriggerRefresh((photo_quality_operation || current_page_ == RawDrawPageId::Calendar)
+                const bool planner_selection = current_page_ == RawDrawPageId::Calendar &&
+                                               !calendar_renderer_->BrowsingDates();
+                TriggerRefresh((photo_quality_operation || planner_selection)
                     ? RefreshIntent::FastBwQuality
                     : RefreshIntent::FastBwDeferredInteraction);
             }
@@ -1245,6 +1252,8 @@ bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
 // ============================================================
 
 void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
+    menu_frame_active_.store((quick_switch_open_ || current_page_ == RawDrawPageId::Settings) &&
+                                   reminder_lines_.empty(), std::memory_order_release);
     if (!fb) {
         ESP_LOGW(kTag, "RenderAll called with null framebuffer");
         return;
@@ -1300,8 +1309,12 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
         return;
     }
     if (quick_switch_open_) {
-        rawdraw::DrawDesktopMenu(fb, width, height, desktop_cursor_, home_page_ == RawDrawPageId::Calendar,
-                                 IsHttpServerRunning(), desktop_save_failed_, indicators);
+        if (help_page_ >= 0) {
+            rawdraw::DrawKeyHelp(fb, width, height, help_page_, indicators);
+        } else {
+            rawdraw::DrawDesktopMenu(fb, width, height, desktop_cursor_, home_page_ == RawDrawPageId::Calendar,
+                                     IsHttpServerRunning(), desktop_save_failed_, indicators);
+        }
         framebuffer_holds_page_ = true;
         return;
     }
@@ -1528,13 +1541,28 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
     using Key = rawdraw::ButtonEvent;
     constexpr RawDrawPageId pages[] = {RawDrawPageId::Calendar, RawDrawPageId::Gallery,
                                        RawDrawPageId::APTransfer, RawDrawPageId::Settings, RawDrawPageId::VoiceMemos};
-    static_assert(std::size(pages) == rawdraw::kDesktopMenuCount);
-    if (!quick_switch_open_) {
+    static_assert(std::size(pages) == static_cast<size_t>(Item::Help));
+    const bool was_open = quick_switch_open_;
+    const bool was_help = help_page_ >= 0;
+    if (!was_open) {
         if (event.type != Key::kDownLongPress && event.type != Key::kUpDoubleClick) return false;
         const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
         desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
         quick_switch_open_ = true;
+        help_page_ = -1;
         desktop_save_failed_ = false;
+    } else if (help_page_ >= 0) {
+        if (event.type == Key::kUpClick || event.type == Key::kDownClick) {
+            const int step = event.type == Key::kUpClick ? -1 : 1;
+            help_page_ = (help_page_ + step + rawdraw::kHelpPageCount) % rawdraw::kHelpPageCount;
+        } else if (event.type == Key::kBootClick || event.type == Key::kUpLongPress ||
+                   event.type == Key::kDownLongPress) {
+            help_page_ = -1;
+        } else {
+            return true;
+        }
+    } else if (event.type == Key::kBootClick && desktop_cursor_ == Item::Help) {
+        help_page_ = 0;
     } else if (event.type == Key::kBootClick) {
         const auto target = pages[static_cast<int>(desktop_cursor_)];
         const auto previous = current_page_;
@@ -1553,7 +1581,10 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
     } else {
         return true;
     }
-    RefreshActivePage(RefreshIntent::FastBwQuality);
+    const bool menu_entry = (!was_open && quick_switch_open_) ||
+                            (was_help && help_page_ < 0 && quick_switch_open_) ||
+                            (!quick_switch_open_ && current_page_ == RawDrawPageId::Settings);
+    RefreshActivePage(menu_entry ? RefreshIntent::FastBwMenuEntry : RefreshIntent::FastBwDeferredInteraction);
     return true;
 }
 
@@ -1618,8 +1649,11 @@ void RawDrawUiManager::RequestActivePageRefresh(RefreshIntent intent) {
                  GetPageTitle(current_page_), __builtin_return_address(0));
         active_page_full_refresh_pending_.store(true, std::memory_order_release);
     } else {
-        active_page_fast_refresh_intent_.store(static_cast<int>(intent),
-                                               std::memory_order_release);
+        int previous = active_page_fast_refresh_intent_.load(std::memory_order_relaxed);
+        while (previous != static_cast<int>(RefreshIntent::FastBwMenuEntry) &&
+               !active_page_fast_refresh_intent_.compare_exchange_weak(previous, static_cast<int>(intent))) {
+            // compare_exchange reloads the pending intent on contention.
+        }
     }
     active_page_refresh_pending_.store(true, std::memory_order_release);
 }
@@ -2106,8 +2140,14 @@ void RawDrawUiManager::PumpClockRefresh() {
     // the notice's own dismissal. They are picked up on a later tick.
     const bool page_settled = !quick_switch_open_ && reminder_lines_.empty() &&
                               lcd_ && !lcd_->IsRefreshPending();
+    const bool date_mode_expired = current_page_ == RawDrawPageId::Calendar && !quick_switch_open_ &&
+                                   reminder_lines_.empty() && calendar_renderer_->DateModeExpired();
     const bool voice_changed = page_settled && current_page_ == RawDrawPageId::VoiceMemos &&
                                memo_renderer_->Changed();
+    const bool planner_visible=current_page_==RawDrawPageId::Calendar && !quick_switch_open_ && reminder_lines_.empty();
+    const bool bulletin_changed=planner_visible && calendar_renderer_->BulletinChanged();
+    const auto board_due=displayed_metadata_.snapshot.board_deadline;
+    const bool board_turn=page_settled && planner_visible && board_due>0 && time(nullptr)>=board_due;
     const bool planner_changed = page_settled && current_page_ == RawDrawPageId::Calendar &&
         current_state_matches_display_ && calendar_renderer_->TasksChanged();
     const bool page_pending =
@@ -2135,14 +2175,14 @@ void RawDrawUiManager::PumpClockRefresh() {
             ? RefreshIntent::FullColor
             : (page_pending ? page_intent : gallery_refresh_intent);
         RefreshActivePage(intent);
-    } else if ((planner_changed || voice_changed) && RenderActivePageToFramebuffer()) {
+    } else if ((bulletin_changed || board_turn || planner_changed || voice_changed || date_mode_expired) && RenderActivePageToFramebuffer()) {
         // A phone may have edited a different week or month. Only power the
         // panel when the visible pixels actually changed. Voice progress
         // takes the 30 s recovery: a memo's steps span more than 10 s, and a
         // quality recovery then ran a 23 s colour waveform in the middle.
         if (lcd_->FramebufferDiffersFromLastRefresh()) {
-            TriggerRefresh(voice_changed ? RefreshIntent::FastBwDeferredInteraction
-                                         : RefreshIntent::FastBwQuality);
+            TriggerRefresh((bulletin_changed || voice_changed) ? RefreshIntent::FastBwDeferredInteraction
+                           : board_turn ? RefreshIntent::FullColor : RefreshIntent::FastBwQuality);
         } else {
             RecordCurrentFrameAsDisplayed();
         }

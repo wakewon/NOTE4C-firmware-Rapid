@@ -87,11 +87,14 @@ public:
         BootLongPress,
         WifiConfigCombo,
         BootReleased,
+        BootDoubleClick,
+        MenuConfirm,
     };
     // The only entry point for physical buttons. Called on the button task at
     // the moment of the event, which is where input readiness has to be
     // sampled (see the definition).
-    void PostButtonAction(ButtonAction action);
+    void PostButtonAction(ButtonAction action, int64_t released_us = 0);
+    bool MenuConfirmOnRelease() const;
 
 private:
     Application();
@@ -128,6 +131,7 @@ private:
     bool display_invalidation_refresh_requested_ = false;
     bool network_sync_pending_ = false;
     uint32_t scheduled_network_jobs_pending_ = 0;
+    static constexpr uint32_t kScheduledNetworkJobCalendar = 1u << 2;
     static constexpr uint32_t kScheduledNetworkJobTimeSync = 1u << 0;
     static constexpr uint32_t kScheduledNetworkJobReminderCache = 1u << 1;
     std::atomic<bool> manual_sleep_requested_{false};
@@ -230,6 +234,7 @@ private:
     void ApplyPendingWifiDisableRequest();
     void DisableWifiAndPersist(const char* reason);
     void StartInteractiveWifiAttempt();
+    void RequestOutlookSync();
     void StartScheduledNetworkSync(bool sync_clock, bool cache_reminders);
     void CompleteScheduledNetworkJob(uint32_t job);
     void FinishScheduledNetworkSession(const char* reason);
@@ -248,11 +253,11 @@ private:
     void OnUpLongPress();
     void OnDownLongPress();
     void OnWifiConfigComboLongPress();
-    void OnBootClick();
+    void OnBootClick(bool double_click, int64_t released_us);
     void OnBootLongPress(uint32_t releases);
     std::atomic<uint32_t> boot_release_count_{0};
-    void DispatchButtonAction(ButtonAction action, uint32_t releases);
-    void HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases);
+    void DispatchButtonAction(ButtonAction action, uint32_t releases, int64_t released_us);
+    void HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases, int64_t released_us);
     void PromoteScheduledWakeToInteractive(const char* reason);
     void StopIdleLocalServices(int64_t idle_us);
     void ApplyPendingWebServiceClose();

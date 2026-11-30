@@ -1,6 +1,6 @@
 # Planner Pixel 16
 
-This 1-bit bitmap subset is derived from the standard GNU Unifont 18.0.01 release. It preserves the original 8×16 and 16×16 glyph pixels. The firmware stores glyph rows in flash and looks them up directly. It includes Basic Latin, Latin-1, punctuation, arrows, symbols, fullwidth forms and all 20,992 characters in the basic CJK Unified Ideographs block. [GNU Unifont](https://unifoundry.com/unifont/)
+This 1-bit bitmap subset is derived from the standard GNU Unifont 18.0.01 release. It preserves the original 8×16 and 16×16 glyph pixels. Identical 8×4 pixel tiles share one flash entry. Each glyph stores a little-endian 16-bit index per tile, ordered by tile row then column. Drawing reconstructs one glyph at a time in 32 bytes of task-local storage. It includes Basic Latin, Latin-1, punctuation, arrows, symbols, fullwidth forms and all 20,992 characters in the basic CJK Unified Ideographs block. [GNU Unifont](https://unifoundry.com/unifont/)
 
 Copyright (C) 1998–2026 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller, Johnnie Weaver, David Corbett, Ælla Chiana Moskopp, Rebecca Bettencourt, Minseo Lee, Ho-Seok Ee, et al. This subset is distributed under the [SIL Open Font License 1.1](OFL-1.1.txt).
 

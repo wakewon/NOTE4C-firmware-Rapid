@@ -15,6 +15,7 @@ public:
     ~Button();
 
     void OnPressDown(std::function<void()> callback);
+    void OnPressEnd(std::function<void()> callback);
     void OnPressUp(std::function<void()> callback);
     void OnLongPress(std::function<void()> callback);
     void OnClick(std::function<void()> callback);
@@ -33,6 +34,7 @@ protected:
 
     std::function<void()> on_press_down_;
     std::function<void()> on_press_up_;
+    std::function<void()> on_press_end_;
     std::function<void()> on_long_press_;
     std::function<void()> on_click_;
     std::function<void()> on_double_click_;

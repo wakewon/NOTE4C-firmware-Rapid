@@ -1,6 +1,8 @@
 #include "application.h"
 #include "common/voice_memos.h"
 #include "common/reminders.h"
+#include "common/outlook_sync.h"
+#include "common/almanac.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
 
@@ -51,11 +53,12 @@ constexpr int kSettingsRestartIndex = 1;
 constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
 constexpr int kSettingsReminderVolumeIndex = 5;
-constexpr int kSettingsSlideshowIndex = 7;
-constexpr int kSettingsNetworkSyncIndex = 9;
-constexpr int kSettingsWifiIndex = 10;
-constexpr int kSettingsHttpServerIndex = 11;
-constexpr int kSettingsLanIpIndex = 12;
+constexpr int kSettingsOutlookIndex = 6;
+constexpr int kSettingsSlideshowIndex = 9;
+constexpr int kSettingsNetworkSyncIndex = 11;
+constexpr int kSettingsWifiIndex = 12;
+constexpr int kSettingsHttpServerIndex = 13;
+constexpr int kSettingsLanIpIndex = 14;
 
 const char* ReminderSoundLabel(reminder::Sound sound) {
     switch (sound) {
@@ -69,7 +72,7 @@ const char* ReminderSoundLabel(reminder::Sound sound) {
 const char* ReminderVolumeLabel(int percent) {
     return percent <= reminder::kVolumeLevels[0] ? "低" : percent >= reminder::kVolumeLevels[2] ? "高" : "中";
 }
-constexpr uint32_t kRetainedMagic = 0x4E344354;  // "N4CT" (layout v5, RTC_NOINIT)
+constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
 constexpr int64_t kInteractiveAwakeUs = 120LL * 1000 * 1000;
 constexpr int64_t kNetworkSyncTimeoutUs = 35LL * 1000 * 1000;
@@ -79,6 +82,7 @@ constexpr int64_t kNetworkSyncTimeoutUs = 35LL * 1000 * 1000;
 // one-second BOOT press on the gallery (which opens AP transfer) used to keep
 // the radio and CPU running until the battery was empty.
 constexpr int64_t kLocalServiceIdleTimeoutUs = 10LL * 60 * 1000 * 1000;
+constexpr int64_t kRestartAwaitingDisplay = -1;
 constexpr int64_t kRestartConfirmWindowUs = 8LL * 1000 * 1000;
 // The planner header shows a red empty battery at or below this charge (the
 // 10 % display step), and clears it only once the reading is back at the
@@ -717,6 +721,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
     InitializeLocalClockFromRtc();
     reminder::LoadSettings();
+    outlook::Init();
 
     const bool charger_wakeup =
         (wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0 ||
@@ -952,19 +957,22 @@ void Application::Initialize(bool display_stall_recovery_boot,
              external_power_present_ ? 1 : 0);
     const bool defer_initial_refresh = scheduler_timer_wake_ || interactive_button_wake ||
                                        restore_retained_frame || quiet_recovery;
-    rawdraw_ui_manager_->Init(lcd, [lcd](const rawdraw::Rect&, ui::RefreshIntent intent) {
+    rawdraw_ui_manager_->Init(lcd, [this, lcd](const rawdraw::Rect&, ui::RefreshIntent intent) {
         if (intent != ui::RefreshIntent::FullColor) {
             // Buttons, menus and cursor movement keep the low-latency path.
             // Photo/content changes recover after 10 s; menu-only operations
             // deliberately defer the same recovery to 30 s.
             const auto recovery_mode =
-                intent == ui::RefreshIntent::FastBwDeferredInteraction
-                    ? ssd2683_fast_bw::RecoveryMode::DeferredInteraction
-                    : ssd2683_fast_bw::RecoveryMode::Quality;
-            lcd->RequestFastBwRefresh(recovery_mode);
+                intent == ui::RefreshIntent::FastBwQuality
+                    ? ssd2683_fast_bw::RecoveryMode::Quality
+                    : ssd2683_fast_bw::RecoveryMode::DeferredInteraction;
+            using Menu = ssd2683_fast_bw::MenuFrame;
+            auto menu = Menu::Outside;
+            if (rawdraw_ui_manager_->MenuFrameActive())
+                menu = intent == ui::RefreshIntent::FastBwMenuEntry ? Menu::Entry : Menu::Navigation;
+            lcd->RequestFastBwRefresh(recovery_mode, menu);
         } else {
-            // Frames nobody is waiting on (slideshow, sleep, date rollover)
-            // and menu entry: render them correctly once.
+            // Slideshow, sleep and date rollover draw native color directly.
             lcd->RequestUrgentFullRefresh();
         }
     }, defer_initial_refresh);
@@ -1026,7 +1034,8 @@ void Application::Initialize(bool display_stall_recovery_boot,
             if (down_wake) rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress});
             else rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::VoiceMemos);
         } else if (planner_home_) {
-            const bool changed = rawdraw_ui_manager_->HandleInput(wake_event);
+            // BOOT 唤醒时先显示当前清单，避免勾选休眠期间被替换的事项。
+            const bool changed = down_wake && rawdraw_ui_manager_->HandleInput(wake_event);
             if (!changed) rawdraw_ui_manager_->PresentBootBaseline();
         } else {
             slideshow_refresh_requested_ = rawdraw_ui_manager_->PrepareGalleryInteractiveWakeFrame(
@@ -1079,6 +1088,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              sr->UpdateItem(kSettingsReminderVolumeIndex, ReminderVolumeLabel(next));
                              reminder::Preview();
                          }});
+        items.push_back({"Outlook 日历", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
+                         [this]() { RequestOutlookSync(); }});
+        items.push_back({"登录网址", outlook::VerificationSite(), nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back({"相册", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"轮播间隔", FormatMinutesLabel(slideshow_interval), nullptr,
                          rawdraw::SettingsItemType::Action, false,
@@ -1198,6 +1210,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
                                            std::pair{kSettingsReminderSoundIndex, "待办提醒"},
                                            std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
                                            std::pair{kSettingsSlideshowIndex, "轮播间隔"},
+                                           std::pair{kSettingsOutlookIndex, "Outlook 日历"},
                                            std::pair{kSettingsNetworkSyncIndex, "定时联网"},
                                            std::pair{kSettingsWifiIndex, "Wi-Fi"},
                                            std::pair{kSettingsHttpServerIndex, "局域网服务"},
@@ -1221,7 +1234,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     ESP_LOGI(kTag, "Desktop ready: %s", planner_home_ ? "planner" : "gallery");
     if (interactive_button_wake) {
         ESP_LOGI(kTag, "Interactive wake from deep sleep");
-        board.FlashActivityLed();
+        if (!waking_to_record && !ZectrixIsExternalPowerPresent()) board.FlashActivityLed();
     }
 
     // Set up WiFi status callback to update StatusBar
@@ -1290,7 +1303,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Running);
 }
 
-void Application::PostButtonAction(ButtonAction action) {
+bool Application::MenuConfirmOnRelease() const {
+    return IsInputReady() && rawdraw_ui_manager_ && rawdraw_ui_manager_->MenuFrameActive();
+}
+void Application::PostButtonAction(ButtonAction action, int64_t released_us) {
     // Runs on the button task at the moment of the event, and that is where
     // readiness has to be sampled. The press that wakes the device from deep
     // sleep is replayed inside Initialize(); its release -- or a hold past the
@@ -1306,9 +1322,9 @@ void Application::PostButtonAction(ButtonAction action) {
     const bool ready = input_ready_.load(std::memory_order_acquire);
     if (ready || scheduled_wake_accepts_input_.load(std::memory_order_acquire)) {
         const auto releases = boot_release_count_.load();
-        Schedule([this, action, releases, ready]() {
-            if (ready) DispatchButtonAction(action, releases);
-            else HandleInputDuringScheduledWake(action, releases);
+        Schedule([this, action, releases, ready, released_us]() {
+            if (ready) DispatchButtonAction(action, releases, released_us);
+            else HandleInputDuringScheduledWake(action, releases, released_us);
         });
         return;
     }
@@ -1316,11 +1332,17 @@ void Application::PostButtonAction(ButtonAction action) {
              static_cast<int>(action));
 }
 
-void Application::DispatchButtonAction(ButtonAction action, uint32_t releases) {
+void Application::DispatchButtonAction(ButtonAction action, uint32_t releases, int64_t released_us) {
     switch (action) {
         case ButtonAction::UpClick: OnUpClick(); break;
         case ButtonAction::DownClick: OnDownClick(); break;
-        case ButtonAction::BootClick: OnBootClick(); break;
+        case ButtonAction::MenuConfirm:
+            if (MenuConfirmOnRelease()) OnBootClick(false, released_us);
+            break;
+        case ButtonAction::BootClick:
+            if (!MenuConfirmOnRelease()) OnBootClick(false, released_us);
+            break;
+        case ButtonAction::BootDoubleClick: OnBootClick(true, released_us); break;
         case ButtonAction::BootReleased: break;  // consumed synchronously
         case ButtonAction::UpLongPress: OnUpLongPress(); break;
         case ButtonAction::DownLongPress: OnDownLongPress(); break;
@@ -1333,14 +1355,14 @@ void Application::DispatchButtonAction(ButtonAction action, uint32_t releases) {
 // whole scheduled session (about 25 s for a slideshow refresh), the device
 // then went back to sleep, and the frame simply did not respond. Turn the
 // session interactive instead and act on the press.
-void Application::HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases) {
+void Application::HandleInputDuringScheduledWake(ButtonAction action, uint32_t releases, int64_t released_us) {
     if (!scheduler_timer_wake_ || sleep_phase_ != SleepPhase::Awake) {
         ESP_LOGI(kTag, "Button action %d dropped: scheduled wake is already preparing sleep",
                  static_cast<int>(action));
         return;
     }
     PromoteScheduledWakeToInteractive("button press");
-    DispatchButtonAction(action, releases);
+    DispatchButtonAction(action, releases, released_us);
 }
 
 void Application::PromoteScheduledWakeToInteractive(const char* reason) {
@@ -1422,12 +1444,7 @@ void Application::OnUpLongPress() {
     NoteButtonActivity();
     if (!rawdraw_ui_manager_) return;
     if (!rawdraw_ui_manager_->IsQuickSwitchOpen() && ExitWifiConfigPortal("UP long press")) return;
-    if (rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
-        !rawdraw_ui_manager_->IsQuickSwitchOpen()) {
-        rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
-    } else {
-        rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kUpLongPress});
-    }
+    rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kUpLongPress});
 }
 
 void Application::OnDownLongPress() {
@@ -1448,13 +1465,25 @@ void Application::OnWifiConfigComboLongPress() {
     EnterWifiConfigMode();
 }
 
-void Application::OnBootClick() {
+void Application::OnBootClick(bool double_click, int64_t released_us) {
     if (!IsInputReady()) return;
     InputScope scope(*this);
-    ESP_LOGI(kTag, "BOOT click");
+    ESP_LOGI(kTag, "BOOT %sclick", double_click ? "double " : "");
     NoteButtonActivity();
     if (rawdraw_ui_manager_) {
-        rawdraw_ui_manager_->HandleInput(rawdraw::ButtonEvent{rawdraw::ButtonEvent::kBootClick});
+        if (!double_click && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
+            !rawdraw_ui_manager_->IsQuickSwitchOpen() && rawdraw_ui_manager_->MenuFrameActive()) {
+            auto* settings = rawdraw_ui_manager_->GetSettingsRenderer();
+            const auto now = esp_timer_get_time();
+            const bool armed_restart = restart_confirm_deadline_us_ != 0 && settings &&
+                                       settings->GetSelectedIndex() == kSettingsRestartIndex;
+            if (settings && (armed_restart || settings->ConfirmingFirmwareInstall())) {
+                auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+                if (!lcd || !lcd->FrameWasVisibleAt(released_us ? released_us : now)) return;
+            }
+        }
+        rawdraw_ui_manager_->HandleInput({double_click ? rawdraw::ButtonEvent::kBootDoubleClick
+                                                     : rawdraw::ButtonEvent::kBootClick, released_us});
     }
 }
 
@@ -1527,10 +1556,10 @@ void Application::OnRestartItemActivated() {
     auto* sr = rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetSettingsRenderer() : nullptr;
     // The settings cursor starts on this item, so a single BOOT press right
     // after opening Settings used to restart the device. Ask for a second one.
-    if (restart_confirm_deadline_us_ == 0 || now_us > restart_confirm_deadline_us_) {
-        restart_confirm_deadline_us_ = now_us + kRestartConfirmWindowUs;
+    if (!restart_confirm_deadline_us_ || (restart_confirm_deadline_us_ > 0 && now_us > restart_confirm_deadline_us_)) {
+        restart_confirm_deadline_us_ = kRestartAwaitingDisplay;
         if (sr) sr->UpdateItem(kSettingsRestartIndex, "再按一次确认");
-        ESP_LOGI(kTag, "Restart armed; press BOOT again within %lld s",
+        ESP_LOGI(kTag, "Restart armed; visible confirmation window is %lld s",
                  static_cast<long long>(kRestartConfirmWindowUs / 1000000));
         return;
     }
@@ -1857,6 +1886,12 @@ void Application::StartInteractiveWifiAttempt() {
     WifiManager::GetInstance().StartStation();
 }
 
+void Application::RequestOutlookSync() {
+    if (outlook::Request() && !wifi_connected_.load() && wifi_enabled_.load() &&
+        !battery_critical_ && !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()))
+        StartInteractiveWifiAttempt();
+}
+
 void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminders) {
     if (!wifi_enabled_.load(std::memory_order_acquire)) {
         ESP_LOGI(kTag, "Scheduled network session suppressed because Wi-Fi switch is OFF");
@@ -1868,6 +1903,7 @@ void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminder
     cache_connection_extended_ = false;
     network_session_connected_ = false;
     scheduled_network_jobs_pending_ = sync_clock ? kScheduledNetworkJobTimeSync : 0;
+    if (outlook::Due() || almanac::Due(CurrentLocalDateKey()/10000)) scheduled_network_jobs_pending_ |= kScheduledNetworkJobCalendar;
     if (cache_reminders) {
         scheduled_network_jobs_pending_ |= kScheduledNetworkJobReminderCache;
         reminder::NoteConnectionAttempt();
@@ -1913,8 +1949,8 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             OpenServicesWaitingForWifi(update_interactive_ui);
             // Only extend after DHCP. An absent access point still receives
             // the ordinary 35-second connection budget.
-            if ((scheduled_network_jobs_pending_ & kScheduledNetworkJobReminderCache) && !cache_connection_extended_) {
-                network_sync_deadline_us_ = esp_timer_get_time() + 110LL * 1000000;
+            if ((scheduled_network_jobs_pending_ & (kScheduledNetworkJobReminderCache | kScheduledNetworkJobCalendar)) && !cache_connection_extended_) {
+                network_sync_deadline_us_ = esp_timer_get_time() + ((scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar) ? 155LL : 110LL) * 1000000;
                 cache_connection_extended_ = true;
             }
             if (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobTimeSync)) {
@@ -2070,7 +2106,7 @@ void Application::ShowLowBatteryNoticeBeforeSleep() {
 void Application::EnterLowPowerSleep(const char* reason) {
     // A reminder a few seconds out is waited for here: a timer wake that the
     // RC clock brought in early would otherwise sleep a second and boot again.
-    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy() || reminder::Busy() ||
+    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy() || outlook::Busy() || reminder::Busy() ||
         reminder::DueWithin(kReminderWaitSeconds)) return;
     pending_sleep_reason_ = reason ? reason : "unspecified";
     input_ready_.store(false, std::memory_order_release);
@@ -2215,7 +2251,7 @@ void Application::UpdateLowPowerWait(bool display_busy) {
     if (awake_lock_ == nullptr) {
         return;
     }
-    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() && !reminder::Busy() &&
+    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() && !outlook::Busy() && !reminder::Busy() &&
                         !quiet_recovery_ && !ZectrixIsExternalPowerPresent();
     if (!wanted) {
         EndLowPowerWait(display_busy ? "conditions changed" : "panel idle");
@@ -2325,6 +2361,9 @@ void Application::CommitLowPowerSleep() {
                 ? 1
                 : SecondsUntilNextLocalMidnight();
     }
+    const int64_t due=committed_metadata.snapshot.board_deadline;
+    if(committed_metadata.contract.restore_kind==ui::PersistentRestoreKind::Planner && due>0 && display_invalidation_seconds>0)
+        display_invalidation_seconds=std::min<int64_t>(display_invalidation_seconds,std::max<int64_t>(1,due-time(nullptr)));
     ESP_LOGI(kTag, "Calculated display invalidation deadline: %d seconds",
              display_invalidation_seconds);
 
@@ -2467,7 +2506,7 @@ void Application::OnSntpSynchronized() {
 bool Application::NetworkInUse(int64_t now_us) const {
     auto* ui = rawdraw_ui_manager_.get();
     return network_sync_pending_ || wifi_connect_deadline_us_ > 0 || voice::MemoWorkerBusy() ||
-           reminder::CacheBusy() || web_management_waiting_wifi_ || lan_service_waiting_wifi_ ||
+           outlook::Busy() || reminder::CacheBusy() || web_management_waiting_wifi_ || lan_service_waiting_wifi_ ||
            IsLocalHttpServiceRunning(ui) ||
            (network_initialized_ && WifiManager::GetInstance().IsConfigMode()) ||
            (ui && ui->GetCurrentPage() == ui::RawDrawPageId::APTransfer) ||
@@ -2540,6 +2579,9 @@ void Application::ShowReminderNotice(const std::vector<std::string>& lines) {
 
 void Application::Run() {
     bool memo_was_busy = false;
+    uint32_t displayed_calendar_revision = 0;
+    int maintained_day = 0;
+    int64_t next_retention_check = 0;
     main_task_.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
     while (true) {
         RuntimeGuardNoteProgress(
@@ -2548,7 +2590,40 @@ void Application::Run() {
                 : RuntimeGuardPhase::PreparingSleep);
         DrainScheduledCallbacks();
         if (sleep_phase_ == SleepPhase::Awake && !battery_critical_ && !quiet_recovery_) {
+            const int64_t tick = esp_timer_get_time();
+            if (tick >= next_retention_check) {
+                next_retention_check = tick + 60000000;
+                const int today = planner::Today();
+                if (today && today != maintained_day &&
+                    planner::MaintainCompleted(today) == planner::Result::Saved && outlook::MaintainCompleted(today))
+                    maintained_day = today;
+            }
+            if (external_power_present_) {
+                auto action=outlook::PollUsb();
+                if (action==outlook::UsbAction::Sync) RequestOutlookSync();
+                if (action==outlook::UsbAction::Web && rawdraw_ui_manager_) {
+                    if (wifi_connected_.load()) {
+                        auto ip=WifiManager::GetInstance().GetIpAddress();
+                        if (rawdraw_ui_manager_->StartLanHttpServer(ip))
+                            printf("Calendar editor: http://%s %s\n",ip.c_str(),outlook::EditorPin().c_str());
+                    } else if (wifi_enabled_.load() && !wifi_connect_deadline_us_) StartInteractiveWifiAttempt();
+                }
+            }
             const bool online = wifi_connected_.load(std::memory_order_acquire);
+            if (outlook::TakeStationRequest() && !online && wifi_enabled_.load() &&
+                !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) StartInteractiveWifiAttempt();
+            outlook::Tick(online && (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar)));
+            if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar) &&
+                !outlook::Busy() && !outlook::Due() && !almanac::Due(CurrentLocalDateKey()/10000)) {
+                CompleteScheduledNetworkJob(kScheduledNetworkJobCalendar);
+            }
+            if (rawdraw_ui_manager_ && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
+                auto* settings = rawdraw_ui_manager_->GetSettingsRenderer();
+                bool changed = settings && settings->UpdateItem(kSettingsOutlookIndex, outlook::Status());
+                if (settings) changed |= settings->UpdateItem(kSettingsOutlookIndex + 1, outlook::VerificationSite());
+                if (changed)
+                    rawdraw_ui_manager_->RequestActivePageRefresh(ui::RefreshIntent::FastBwDeferredInteraction);
+            }
             reminder::Tick(online, IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()));
             if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobReminderCache) &&
                 !reminder::CacheBusy()) {
@@ -2601,14 +2676,20 @@ void Application::Run() {
             vTaskDelay(pdMS_TO_TICKS(50));
             esp_restart();
         }
-        if (restart_confirm_deadline_us_ != 0 && now_us > restart_confirm_deadline_us_) {
-            restart_confirm_deadline_us_ = 0;
+        if (restart_confirm_deadline_us_) {
             auto* sr = rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetSettingsRenderer() : nullptr;
-            if (sr && sr->UpdateItem(kSettingsRestartIndex, "执行") &&
-                sleep_phase_ == SleepPhase::Awake &&
-                rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
-                rawdraw_ui_manager_->RequestActivePageRefresh(
-                    ui::RefreshIntent::FastBwDeferredInteraction);
+            const bool focused = sr && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
+                                 !rawdraw_ui_manager_->IsQuickSwitchOpen() &&
+                                 sr->GetSelectedIndex() == kSettingsRestartIndex;
+            if (focused && restart_confirm_deadline_us_ == kRestartAwaitingDisplay &&
+                lcd && lcd->FrameWasVisibleAt(now_us)) {
+                restart_confirm_deadline_us_ = now_us + kRestartConfirmWindowUs;
+            }
+            if (!focused || (restart_confirm_deadline_us_ > 0 && now_us > restart_confirm_deadline_us_)) {
+                restart_confirm_deadline_us_ = 0;
+                if (sr && sr->UpdateItem(kSettingsRestartIndex, "执行") &&
+                    sleep_phase_ == SleepPhase::Awake && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings)
+                    rawdraw_ui_manager_->RequestActivePageRefresh(ui::RefreshIntent::FastBwDeferredInteraction);
             }
         }
 
@@ -2664,7 +2745,7 @@ void Application::Run() {
             }
         }
 
-        if (external_power_present_ && planner_home_ && !scheduler_timer_wake_ &&
+        if (external_power_present_ && planner_home_ && !outlook::Busy() && !scheduler_timer_wake_ &&
             sleep_phase_ == SleepPhase::Awake && !display_busy && rawdraw_ui_manager_ &&
             rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
             !rawdraw_ui_manager_->IsQuickSwitchOpen() && now_us - last_input_us_ >= kInteractiveAwakeUs) {
@@ -2749,7 +2830,8 @@ void Application::Run() {
                 if (!battery_critical_ && rawdraw_ui_manager_) {
                     const auto metadata = rawdraw_ui_manager_->GetDisplayedPersistentMetadata();
                     if (HasDateWakeDependency(metadata.contract) &&
-                        metadata.snapshot.date_key != CurrentLocalDateKey() &&
+                        (metadata.snapshot.date_key != CurrentLocalDateKey() ||
+                         (metadata.snapshot.board_deadline>0 && time(nullptr)>=metadata.snapshot.board_deadline)) &&
                         rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
                             s_retained_schedule.selected_photo_index,
                             s_retained_schedule.gallery_fullscreen != 0) &&
@@ -2757,6 +2839,15 @@ void Application::Run() {
                         display_invalidation_refresh_requested_ = true;
                         MarkBootRecord(kBootFlagFrameRefreshed);
                         continue;
+                    }
+                    if (metadata.contract.restore_kind == ui::PersistentRestoreKind::Planner &&
+                        displayed_calendar_revision != outlook::Revision() + almanac::Revision()) {
+                        displayed_calendar_revision = outlook::Revision() + almanac::Revision();
+                        if (rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
+                                s_retained_schedule.selected_photo_index, s_retained_schedule.gallery_fullscreen != 0)) {
+                            display_invalidation_refresh_requested_ = true;
+                            continue;
+                        }
                     }
                     // A planner on glass gains (or loses) the low-battery or
                     // network mark: the one reason a sync-only wake repaints.
@@ -2918,7 +3009,7 @@ void Application::StopSound() {
 bool Application::CanEnterSleepMode() const {
     auto* display = Board::GetInstance().GetDisplay();
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
-    return !network_sync_pending_ && !voice::MemoBusy() && !reminder::Busy() &&
+    return !network_sync_pending_ && !voice::MemoBusy() && !outlook::Busy() && !reminder::Busy() &&
            !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
            (lcd == nullptr || !lcd->IsRefreshPending());
 }

@@ -5,6 +5,7 @@
 #include "audio/audio_codec.h"
 #include "boards/common/board.h"
 #include "reminder_cache.h"
+#include "recording_cue.h"
 #include "ui/rawdraw_ui_manager.h"
 #include "voice_memos.h"
 #include "voice_provider.h"
@@ -220,26 +221,29 @@ void StartCache(int64_t now) {
     }
 }
 
+void ApplyVolume(AudioCodec& codec) {
+    const int percent = volume.load();
+    if (codec.output_volume() != percent) codec.SetOutputVolume(percent);
+}
+
 bool Output(const std::vector<uint8_t>& clip) {
     auto* codec = Board::GetInstance().GetAudioCodec();
     if (!codec || codec->input_enabled() || codec->output_enabled()) return false;
     // Applied when the output is enabled. The codec persists it, so only
     // write when the setting actually differs.
-    if (codec->output_volume() != volume.load()) codec->SetOutputVolume(volume.load());
+    ApplyVolume(*codec);
     codec->EnableOutput(true);
     bool ok = codec->output_enabled();
     std::array<int16_t,320> block{};
     // Two short pitched notes when no synthesized audio is available. Keep it
     // procedural so a full filesystem and a disconnected radio still work.
-    constexpr int16_t wave[] = {0,1913,3535,4619,5000,4619,3535,1913,0,-1913,-3535,-4619,-5000,-4619,-3535,-1913};
-    const size_t length = clip.empty() ? 10080 : clip.size()*2;
+    const size_t length = clip.empty() ? voice::cue::kAlertSamples : clip.size()*2;
     for (size_t pos = 0; ok && pos < length;) {
         const size_t count = std::min(block.size(), length-pos);
         for (size_t j=0; j<count; ++j) {
             size_t i = pos+j;
             if (clip.empty()) {
-                const size_t local = i < 4800 ? i : i-4800;
-                block[j] = local < 2800 ? wave[(local * (i < 4800 ? 660 : 880) / 1000) % 16] : 0;
+                block[j] = voice::cue::AlertSample(i);
             } else {
                 block[j] = DecodeSample(clip[i/2]);
             }
@@ -379,6 +383,27 @@ void SetVolume(int percent) {
     volume.store(percent);
     Settings(kNamespace, true).SetInt("volume", percent);
 }
+bool PlayRecordingTone(AudioCodec& codec, bool start) {
+    if (GetSound() == Sound::Silent || codec.output_enabled()) return false;
+    ApplyVolume(codec);
+    codec.EnableOutput(true);
+    if (!codec.output_enabled()) return false;
+    constexpr size_t length = voice::cue::kSamples;
+    std::array<int16_t, 160> block;
+    bool ok = true;
+    for (size_t pos = 0; ok && pos < length; pos += block.size()) {
+        for (size_t j = 0; j < block.size(); ++j) {
+            block[j] = voice::cue::Sample(pos + j, start);
+        }
+        ok = codec.WritePcm(block.data(), block.size());
+    }
+    if (!ok) ESP_LOGW(kTag, "Could not write recording cue");
+    // 让 I2S 队列中的短音播完再关闭功放。
+    vTaskDelay(pdMS_TO_TICKS(100));
+    codec.EnableOutput(false);
+    return true;
+}
+
 bool Preview() {
     if (GetSound() == Sound::Silent || playing.load() || !voice::TryClaimReminderAudio()) return false;
     playing.store(true);

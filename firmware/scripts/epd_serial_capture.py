@@ -10,15 +10,17 @@ closing.
 
 Usage:
     python3 epd_serial_capture.py <port> <output> [seconds]
+    python3 epd_serial_capture.py <port> <output> 150 --until "BENCH DONE"
 """
 
+import argparse
 import sys
 import time
 
 import serial
 
 
-def capture(port: str, out_path: str, seconds: float) -> None:
+def capture(port: str, out_path: str, seconds: float, until: str | None = None) -> bool:
     link = serial.Serial(port, 115200, timeout=0.2)
     try:
         # Reset into the application: GPIO0 must stay released the whole time,
@@ -29,13 +31,21 @@ def capture(port: str, out_path: str, seconds: float) -> None:
         link.rts = False
         link.reset_input_buffer()
 
-        deadline = time.time() + seconds
+        deadline = time.monotonic() + seconds
+        tail = ""
         with open(out_path, "w") as out:
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 line = link.readline()
                 if line:
-                    out.write(line.decode("utf-8", "replace"))
+                    decoded = line.decode("utf-8", "replace")
+                    out.write(decoded)
                     out.flush()
+                    if until:
+                        tail += decoded
+                        if until in tail:
+                            return True
+                        tail = tail[-len(until):]
+        return until is None
     finally:
         # Leave both lines released so closing the port cannot latch reset or
         # download mode.
@@ -46,13 +56,21 @@ def capture(port: str, out_path: str, seconds: float) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) < 3:
-        print(__doc__.strip(), file=sys.stderr)
-        return 2
-    seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 60.0
-    capture(sys.argv[1], sys.argv[2], seconds)
-    print(f"captured {seconds:.0f}s from {sys.argv[1]} to {sys.argv[2]}")
-    return 0
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("port")
+    parser.add_argument("output")
+    parser.add_argument("seconds", type=float, nargs="?", default=60.0)
+    parser.add_argument("--until", help="stop when this marker arrives; fail on timeout")
+    args = parser.parse_args()
+    if args.seconds <= 0:
+        parser.error("seconds must be positive")
+    if args.until == "":
+        parser.error("--until must not be empty")
+    complete = capture(args.port, args.output, args.seconds, args.until)
+    print(f"captured from {args.port} to {args.output}")
+    if not complete:
+        print(f"timed out after {args.seconds:.0f}s waiting for {args.until!r}", file=sys.stderr)
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":

@@ -462,6 +462,24 @@ bool CustomLcdDisplay::FramebufferDiffersFromLastRefresh(uint32_t timeout_ms) {
     return differs;
 }
 
+// Compare the actual completed glass image with the requested image. A pending
+// idle colour recovery alone does not hide a menu which is already readable.
+bool CustomLcdDisplay::FrameWasVisibleAt(int64_t release_us) {
+    if (!LockFramebuffer(10)) return false;
+    const auto n = lcd_spi_data.buffer_len;
+    const bool visible = buffer && prev_buffer && prev_buffer_synced && !sending_frame_ &&
+                         frame_visible_since_us_ <= release_us && !memcmp(buffer, prev_buffer, n);
+    UnlockFramebuffer();
+    return visible;
+}
+
+void CustomLcdDisplay::CommitWaveformLocked() {
+    const auto n = lcd_spi_data.buffer_len;
+    frame_visible_since_us_ = esp_timer_get_time();
+    memcpy(prev_buffer, tx_buf, n);
+    prev_buffer_synced = true;
+}
+
 bool CustomLcdDisplay::AllowsInputDuringRefresh() const {
 #if CONFIG_ZECTRIX_EPD_FAST_BW
     return IsFourColorPanel();
@@ -546,7 +564,7 @@ void CustomLcdDisplay::CompleteFullColorRefreshLocked() {
 }
 
 void CustomLcdDisplay::RequestFastBwRefresh(
-    ssd2683_fast_bw::RecoveryMode recovery_mode) {
+    ssd2683_fast_bw::RecoveryMode recovery_mode, ssd2683_fast_bw::MenuFrame menu) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     RequestUrgentRefresh();
     return;
@@ -575,6 +593,13 @@ void CustomLcdDisplay::RequestFastBwRefresh(
     }
     urgent_refresh = true;
     fast_bw_refresh_requested_ = true;
+    if (menu == ssd2683_fast_bw::MenuFrame::Outside) {
+        menu_refresh_window_ = {};
+        menu_preflash_requested_ = false;
+    } else {
+        menu_refresh_window_.Note(esp_timer_get_time());
+        if (menu == ssd2683_fast_bw::MenuFrame::Entry) menu_preflash_requested_ = true;
+    }
     refresh_in_progress = true;
     ArmIdleFullRefreshLocked(xTaskGetTickCount(), recovery_mode);
     ESP_LOGI(TAG, "[FAST_BY] request recovery=%s delay_after_complete=%us",
@@ -602,6 +627,7 @@ void CustomLcdDisplay::RequestUrgentFullRefresh() {
     }
     urgent_refresh = true;
     force_full_refresh_ = true;
+    menu_refresh_window_ = {};
     fast_bw_refresh_requested_ = false;
     idle_full_refresh_pending_ = false;
     idle_full_refresh_armed_ = false;
@@ -696,6 +722,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         bool force_full = false;
         bool fast_bw = false;
         bool idle_full = false;
+        bool menu_entry = false;
         Rect r = {0, 0, 0, 0};
 
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -813,7 +840,25 @@ void CustomLcdDisplay::refresh_task_loop() {
         // One blocking delay coalesces the entire burst. A 5 ms wait at the
         // board's 100 Hz tick rate is zero ticks and busy-spins for up to 3 s.
         vTaskDelay(debounce_ticks);
+        // Keep the framebuffer live until the panel can take the next image. Rapid
+        // menu navigation during the hardware cooldown then costs one update.
+        if (fast_bw) WaitForFastBySlot();
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        while ((fast_bw || fast_bw_refresh_requested_) && !force_full && !force_full_refresh_) {
+            const auto remaining = menu_refresh_window_.deadline - esp_timer_get_time();
+            if (remaining <= 0) break;
+            const TickType_t ticks = 1 + (remaining - 1) / (portTICK_PERIOD_MS * 1000);
+            xSemaphoreGive(dirty_mutex);
+            ulTaskNotifyTake(pdTRUE, ticks);
+            xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        }
+        menu_refresh_window_ = {};
+        if (force_full_refresh_) {
+            force_full = true;
+            fast_bw = idle_full = false;
+            force_full_refresh_ = false;
+            urgent_refresh = false;
+        }
         if (pending && rect_area(dirty) > 0) {
             r = rect_union(r, dirty);
             dirty = {0, 0, 0, 0};
@@ -823,7 +868,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         // A user operation that lands just as the idle timer expires cancels
         // the not-yet-snapshotted recovery refresh and restarts FAST_BW. Once
         // controller work begins the waveform is intentionally not interrupted.
-        if (idle_full && fast_bw_refresh_requested_) {
+        if (!force_full && fast_bw_refresh_requested_) {
             idle_full = false;
             fast_bw = true;
             fast_bw_refresh_requested_ = false;
@@ -831,6 +876,11 @@ void CustomLcdDisplay::refresh_task_loop() {
             urgent = true;
         }
 #endif
+        // The snapshot includes all cursor movements received during the cooldown.
+        // A subsequent key can request another frame without erasing this entry intent.
+        menu_entry = menu_preflash_requested_;
+        menu_preflash_requested_ = false;
+        sending_frame_ = true;
         memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
         xSemaphoreGive(dirty_mutex);
         last_sample_tick = xTaskGetTickCount();
@@ -850,7 +900,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         }
 
         // 快速退出：没有任何变化
-        if (result.diff_bits == 0 && !force_full && !idle_full) {
+        if (result.diff_bits == 0 && !force_full && !idle_full && !menu_entry) {
             tiny_diff_streak = 0;
             tiny_diff_accum_bits = 0;
             tiny_diff_first_tick = 0;
@@ -858,6 +908,7 @@ void CustomLcdDisplay::refresh_task_loop() {
             maybe_log_stats(last_sample_tick);
             bool fire_idle_cb = false;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+            sending_frame_ = false;
             refresh_in_progress = false;
             UpdateDisplayBusyLocked();
             fire_idle_cb = CheckRefreshIdleLocked();
@@ -901,6 +952,7 @@ void CustomLcdDisplay::refresh_task_loop() {
                 }
                 urgent_refresh = urgent_refresh || urgent;
                 fast_bw_refresh_requested_ = fast_bw_refresh_requested_ || fast_bw;
+                sending_frame_ = false;
                 refresh_in_progress = false;
                 UpdateDisplayBusyLocked();
                 xSemaphoreGive(dirty_mutex);
@@ -991,10 +1043,9 @@ void CustomLcdDisplay::refresh_task_loop() {
             EPD_Init();
             EPD_Display();
 
-            memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
-            prev_buffer_synced = true;
             partial_since_full = 0;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+            CommitWaveformLocked();
             CompleteFullColorRefreshLocked();
             xSemaphoreGive(dirty_mutex);
             AdoptFullColorFrameAsFastState();
@@ -1004,12 +1055,11 @@ void CustomLcdDisplay::refresh_task_loop() {
             stat_fast_bw++;
             const char *plan = "none";
             uint32_t changed_pixels = 0;
-            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels);
+            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels, menu_entry);
             if (fast_ok) {
-                memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
-                prev_buffer_synced = true;
                 const TickType_t fast_bw_completed = xTaskGetTickCount();
                 xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+                CommitWaveformLocked();
                 CompleteFastBwRefreshLocked(fast_bw_completed);
                 xSemaphoreGive(dirty_mutex);
                 // One line per interactive refresh, at WARN like the
@@ -1030,6 +1080,7 @@ void CustomLcdDisplay::refresh_task_loop() {
                 // front of everything; as fast debt it cannot be skipped as
                 // redundant, and the sleep path sees the debt as well.
                 xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+                prev_buffer_synced = false;
                 fast_bw_since_full_ = true;
                 force_full_refresh_ = true;
                 urgent_refresh = true;
@@ -1045,8 +1096,9 @@ void CustomLcdDisplay::refresh_task_loop() {
             ESP_LOGI(TAG, "[REFRESH] Performing PARTIAL refresh");
             EPD_Init();
             EPD_DisplayPart();
-            memcpy(prev_buffer, tx_buf, lcd_spi_data.buffer_len);
-            prev_buffer_synced = true;
+            xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+            CommitWaveformLocked();
+            xSemaphoreGive(dirty_mutex);
             partial_since_full++;
         }
         // Minimum refresh spacing is measured from the previous waveform's
@@ -1054,6 +1106,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         // the whole interval and makes the next background refresh immediate.
         last_sample_tick = xTaskGetTickCount();
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+        sending_frame_ = false;
         refresh_in_progress = false;
         UpdateDisplayBusyLocked();
         bool fire_idle_cb = CheckRefreshIdleLocked();
@@ -1504,18 +1557,9 @@ void CustomLcdDisplay::EPD_AbortFastBy() {
     EPD_PowerOff();
 }
 
-bool CustomLcdDisplay::EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,
-                                             const char *step) {
-#if !CONFIG_ZECTRIX_EPD_FAST_BW
-    (void)old_mask;
-    (void)new_mask;
-    (void)step;
-    return false;
-#else
-    // RAM-waveform operations start at least this far apart, as in the vendor
-    // driver -- the two halves of a pair included. The wait is a plain task
-    // delay, so the chip may light-sleep through it, and the frame it draws
-    // was already snapshotted: later input is coalesced into the next update.
+// The controller requires the same minimum spacing for both halves of an inverse/restore pair.
+void CustomLcdDisplay::WaitForFastBySlot() {
+#if CONFIG_ZECTRIX_EPD_FAST_BW
     if (fast_by_last_start_us_ != 0) {
         const int64_t wait_us =
             kFastByMinPeriodUs - (esp_timer_get_time() - fast_by_last_start_us_);
@@ -1524,6 +1568,18 @@ bool CustomLcdDisplay::EPD_RunFastByWaveform(const uint8_t *old_mask, const uint
             vTaskDelay(ticks > 0 ? ticks : 1);
         }
     }
+#endif
+}
+
+bool CustomLcdDisplay::EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,
+                                             const char *step) {
+#if !CONFIG_ZECTRIX_EPD_FAST_BW
+    (void)old_mask;
+    (void)new_mask;
+    (void)step;
+    return false;
+#else
+    WaitForFastBySlot();
     fast_by_last_start_us_ = esp_timer_get_time();
 
     if (!EPD_InitFastBy()) {
@@ -1631,7 +1687,7 @@ void CustomLcdDisplay::AdoptFullColorFrameAsFastState() {
 #endif
 }
 
-bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels) {
+bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     *plan_name = "disabled";
     *changed_pixels = 0;
@@ -1641,6 +1697,7 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
     BuildFastByMask(tx_buf, fast_by_target_);
     const bool cache_valid = fast_by_cache_valid_.load(std::memory_order_acquire);
     uint32_t changed = 0;
+    uint8_t glass_colors = 0;
     if (cache_valid) {
         // Old labels for a single waveform, pixel by pixel from the exact
         // glass colour. Eight pixels per mask byte, four per semantic byte.
@@ -1648,6 +1705,7 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
             uint8_t old_bits = 0;
             for (int half = 0; half < 2; ++half) {
                 const uint8_t glass = fast_by_glass_[i * 2 + half];
+                glass_colors |= glass;
                 const uint8_t next = tx_buf[i * 2 + half];
                 for (int px = 0; px < 4; ++px) {
                     const int shift = 6 - px * 2;
@@ -1672,7 +1730,10 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
     *changed_pixels = changed;
     fast_by_last_waveform_ms_ = 0;
 
-    const auto plan = ssd2683_fast_bw::PlanFastByUpdate(
+    // The low bit of each 2bpp pixel identifies native red or white. A normal
+    // single waveform holds unchanged pixels, including lettering in those inks.
+    const bool preflash = ssd2683_fast_bw::MenuNeedsPreflash(menu_entry, cache_valid, glass_colors);
+    const auto plan = preflash ? ssd2683_fast_bw::FastByPlan::InverseRestore : ssd2683_fast_bw::PlanFastByUpdate(
         cache_valid, changed, static_cast<uint32_t>(Width) * Height,
         CONFIG_ZECTRIX_EPD_FAST_BY_PAGE_CHANGE_PERCENT,
         fast_by_singles_since_pair_, CONFIG_ZECTRIX_EPD_FAST_BY_CLEANUP_INTERVAL);
@@ -1711,7 +1772,7 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
             }
             break;
         case ssd2683_fast_bw::FastByPlan::InverseRestore:
-            *plan_name = cache_valid ? "inverse_restore" : "takeover_pair";
+            *plan_name = preflash ? "menu_preflash" : (cache_valid ? "inverse_restore" : "takeover_pair");
             // fast_by_target_ is reused as the inverted frame, then rebuilt.
             for (size_t i = 0; i < mask_bytes; ++i) {
                 fast_by_target_[i] = static_cast<uint8_t>(~fast_by_target_[i]);

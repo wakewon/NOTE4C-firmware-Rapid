@@ -395,7 +395,7 @@ bool PhotoGalleryRenderer::IsCurrentPhotoBwry2bpp() const {
 
 // The browse view is drawn like the planner: black header with the photo
 // mark, the position and the battery; a red panel with the photo's text; the
-// photo in a black frame; the shared key-hint footer.
+// photo in a black frame.
 void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int height) {
     const lv_font_t* pixel = &planner_pixel_16;
     auto fill = [&](int x, int y, int w, int h, Color c) { DrawRect(fb, width, {x, y, w, h}, c); };
@@ -418,7 +418,7 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
     }
     DrawHeaderStatus(fb, width, height, 390, 8, indicators_);
 
-    constexpr int kPanelX = 8, kPanelY = 48, kPanelW = 152, kPanelH = 216;
+    constexpr int kPanelX = 8, kPanelY = 48, kPanelW = 152, kPanelH = 244;
     constexpr int kPhotoX = 168, kPhotoW = 224;
     fill(kPanelX, kPanelY, kPanelW, kPanelH, RED);
     const int text_w = kPanelW - 20;
@@ -430,7 +430,6 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
             y += 22;
         }
         RenderPhotoInRect(fb, width, PhotoEntry{}, kPhotoX, kPanelY, kPhotoW, kPanelH, false);
-        DrawFooterHints(fb, width, height, {{"按住 BOOT", "说话"}, {"长按下", "菜单"}});
         return;
     }
 
@@ -454,7 +453,6 @@ void PhotoGalleryRenderer::RenderMemoryCardMode(uint8_t* fb, int width, int heig
          FitTextToWidth(entry.location[0] ? entry.location : "地点未知", pixel, text_w), BLACK);
 
     RenderPhotoInRect(fb, width, entry, kPhotoX, kPanelY, kPhotoW, kPanelH, false);
-    DrawFooterHints(fb, width, height, {{"上下", "翻页"}, {"BOOT", "全屏"}, {"按住 BOOT", "说话"}, {"长按下", "菜单"}});
 }
 
 void PhotoGalleryRenderer::RenderPhotoInRect(uint8_t* fb, int fb_width, const PhotoEntry& entry,

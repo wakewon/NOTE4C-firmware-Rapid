@@ -4,6 +4,7 @@
 #include "audio/audio_codec.h"
 #include "boards/common/board.h"
 #include "boards/zectrix-s3-epaper-4.2/FT/factory_test_service.h"
+#include "reminders.h"
 #include "voice_provider.h"
 #include "voice_settings.h"
 #include "voice_store.h"
@@ -70,15 +71,28 @@ std::string Record(Memo& memo) {
     if (!buffer) return "录音内存不足";
     auto* codec = Board::GetInstance().GetAudioCodec();
     if (!codec || codec->input_enabled() || codec->output_enabled()) return "音频正在使用，请稍后重试";
+    if (released.load()) return "录音太短，未保存";
     codec->EnableInput(true);
     size_t samples = 0;
     constexpr size_t block = 320;
-    bool ok = codec->input_enabled();
-    if (ok && !released.load()) Board::GetInstance().FlashActivityLed();
+    auto* pcm = reinterpret_cast<int16_t*>(buffer.get());
+    bool ok = codec->input_enabled() && codec->ReadPcm(pcm, block);
+    if (ok && !released.load() && reminder::PlayRecordingTone(*codec, true)) {
+        // 麦克风和功放共用双工 I2S，丢弃提示音期间可能排入 RX DMA 的帧。
+        for (int i = 0; ok && !released.load() && i < AUDIO_CODEC_DMA_DESC_NUM; ++i)
+            ok = codec->ReadPcm(pcm, AUDIO_CODEC_DMA_FRAME_NUM);
+    }
+    const bool started = ok && !released.load();
+    if (started) Board::GetInstance().FlashActivityLed();
     while (ok && samples < limit && !released.load()) {
         const auto n = std::min(block, limit-samples);
-        ok = codec->ReadPcm(reinterpret_cast<int16_t*>(buffer.get())+samples,n);
+        ok = codec->ReadPcm(pcm + samples, n);
         if (ok) samples += n;
+    }
+    if (started) {
+        Board::GetInstance().FlashActivityLed();
+        // PCM 采集已结束，保留已打开的编解码器直到结束音播完。
+        reminder::PlayRecordingTone(*codec, false);
     }
     codec->EnableInput(false);
     ReleaseMicrophone();

@@ -120,6 +120,8 @@ enum class RefreshIntent {
     FastBwQuality,
     // Menus/cursors can remain monochrome longer: recover color after 30 s.
     FastBwDeferredInteraction,
+    // Establish a readable two-ink menu when entering from native color.
+    FastBwMenuEntry,
 };
 
 enum class PersistentRestoreKind : uint8_t {
@@ -136,6 +138,7 @@ struct PersistentDisplayContract {
 };
 
 struct PersistentDisplaySnapshot {
+    int64_t board_deadline = 0;
     int date_key = -1;
     int minute_key = -1;
     int battery_level = -1;
@@ -237,6 +240,7 @@ public:
 
     // The menu takes precedence over the page it covers.
     bool CanStartVoiceCapture() const;
+    bool MenuFrameActive() const { return menu_frame_active_.load(std::memory_order_acquire); }
     bool IsQuickSwitchOpen() const { return quick_switch_open_; }
     bool IsApTransferRunning() const {
         return ap_transfer_server_ && ap_transfer_server_->IsRunning();
@@ -625,8 +629,10 @@ private:
     size_t reminder_index_ = 0;
 
     // Global quick switch overlay
+    std::atomic<bool> menu_frame_active_{false};
     bool quick_switch_open_ = false;
     bool desktop_save_failed_ = false;
+    int help_page_ = -1;
     rawdraw::DesktopMenuItem desktop_cursor_ = rawdraw::DesktopMenuItem::Planner;
 
     // Internal helpers

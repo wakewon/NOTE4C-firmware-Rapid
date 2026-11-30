@@ -62,7 +62,6 @@ public:
                                const std::string& password,
                                const std::string& url,
                                const std::string& hint,
-                               const std::string& exit_hint,
                                bool local_network = false);
 
     // Exit callback
@@ -91,7 +90,6 @@ private:
     std::string url_text_ = "http://192.168.4.1";
     std::string hint_text_;
     bool local_network_ = false;
-    std::string exit_hint_text_ = "长按上 退出";
     std::function<void()> exit_callback_;
 
     // Fonts

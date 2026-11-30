@@ -186,8 +186,36 @@ int main() {
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
     TestVoiceMigration();
+    Reboot([] {
+        assert(chdir("migration") == 0);
+        std::vector<Task> tasks;
+        assert(MaintainCompleted(19700101) == Result::Invalid);
+        assert(MaintainCompleted(20270131) == Result::Saved && ReadTasks(tasks));
+        assert(tasks.front().completed_date == 20270131);
+        const auto migrated = Revision();
+        assert(MaintainCompleted(20270228) == Result::Saved && Revision() == migrated);
+        assert(MaintainCompleted(20270301) == Result::Saved && ReadTasks(tasks));
+        assert(tasks.size() == 2 && !tasks.front().done);
+    });
     Reboot(TestIntervalsAndDelivery);
     Reboot(TestVoiceCompletion);
+    Reboot([] {
+        assert(chdir("complete") == 0);
+        std::vector<Task> tasks;
+        assert(ReadTasks(tasks) && tasks[0].completed_date == Today() && tasks[1].completed_date == Today());
+        const int day = Today();
+        const int future = AddMonths(day, 3);
+        auto upcoming = tasks[0];
+        upcoming.date = future;
+        assert(ChangeTask(Operation::Edit, upcoming, Revision()) == Result::Saved);
+        assert(SetDone(tasks[2].id, true) && SetDone(tasks[2].id, false));
+        assert(ReadTasks(tasks));
+        for (const auto& t : tasks) assert(t.completed_date == (t.done ? day : 0));
+        assert(MaintainCompleted(future) == Result::Saved && ReadTasks(tasks));
+        assert(tasks.size() == 2 && !tasks.front().done && tasks.back().date == future);
+        const auto clean = Revision();
+        assert(MaintainCompleted(future) == Result::Saved && Revision() == clean);
+    });
     Reboot([] {
         assert(chdir("intervals") == 0);
         std::vector<Task> tasks;

@@ -4,6 +4,7 @@
  */
 
 #include "ap_transfer_renderer.h"
+#include "common/outlook_sync.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/layout_utils.h"
 #include "rawdraw/style.h"
@@ -60,7 +61,7 @@ void ApTransferRenderer::Init(int width, int height) {
 namespace {
 // Drawn like the planner family: black header with the page name and the
 // battery, yellow step bands, the address on a red bar (black with yellow
-// text in the fast preview), and the shared key-hint footer.
+// text in the fast preview).
 const lv_font_t* const kPixel = &planner_pixel_16;
 constexpr int kHeaderH = 40;
 
@@ -89,10 +90,6 @@ void StepBand(uint8_t* fb, int width, int height, int y, const char* digit, cons
     Text(fb, width, height, 46, y + 7, label, BLACK);
 }
 
-std::string ExitAction(const std::string& hint) {
-    constexpr const char* kPrefix = "长按上 ";
-    return hint.rfind(kPrefix, 0) == 0 ? hint.substr(strlen(kPrefix)) : (hint.empty() ? "退出" : hint);
-}
 }  // namespace
 
 void ApTransferRenderer::Render(uint8_t* fb, int width, int height) {
@@ -114,7 +111,6 @@ void ApTransferRenderer::Render(uint8_t* fb, int width, int height) {
     } else {
         RenderStatus(fb, width, height);
     }
-    DrawFooterHints(fb, width, height, {{"长按上", ExitAction(exit_hint_text_)}, {"长按下", "菜单"}});
 }
 
 void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) {
@@ -144,10 +140,18 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     const std::string password = password_text_.empty() ? std::string("无") : password_text_;
 
     if (local_network_) {
-        StepBand(fb, width, height, 46, "1", "手机连接同一局域网");
-        Text(fb, width, height, 20, 86, "Wi-Fi", BLACK);
-        Text(fb, width, height, 76, 86, FitText(ssid, 300), BLACK);
-        Fill(fb, width, 8, 112, 384, 1, BLACK);
+        StepBand(fb, width, height, 46, "1", "手机连接同一 Wi-Fi");
+        // Give the complete SSID both lines, including 32-byte network names.
+        const char* start = ssid.c_str();
+        const char* end = start;
+        while (*end) {
+            const char* next = end;
+            utf8_next(&next);
+            if (TextWidth(std::string(start, next)) > width - 40) break;
+            end = next;
+        }
+        Text(fb, width, height, 20, 84, std::string(start, end), BLACK);
+        if (*end) Text(fb, width, height, 20, 106, end, BLACK);
     } else {
         StepBand(fb, width, height, 46, "1", "手机连接热点");
         Text(fb, width, height, 20, 84, "名称", BLACK);
@@ -160,6 +164,14 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     Fill(fb, width, 8, 168, 384, 34, RED);
     Text(fb, width, height, 20, 177, FitText(url, 360), WHITE);
 
+    if (local_network_) {
+        const auto pin = outlook::EditorPin();
+        if (!pin.empty()) {
+            Text(fb, width, height, 20, 216, "日历编辑码  " + pin, RED);
+            Text(fb, width, height, 20, 244, FitText(state_hint, width - 40), BLACK);
+            return;
+        }
+    }
     // Status line: a small black chip and the state in words.
     Fill(fb, width, 12, 222, 10, 10, BLACK);
     Text(fb, width, height, 30, 219, FitText(state_hint, 356), BLACK);
@@ -200,13 +212,17 @@ void ApTransferRenderer::RenderStatus(uint8_t* fb, int width, int height) {
         Fill(fb, width, mx + 22, my + 22, 20, 20, RED);
     }
     Text(fb, width, height, 104, 76, status_text, BLACK);
-    if (!detail.empty() && !LooksLikeIpv4(detail)) {
+    if (state_ == kConnecting) {
+        Text(fb, width, height, 104, 104, "连上后显示局域网地址", BLACK);
+        Text(fb, width, height, 104, 127, "连接失败时自动开启设备热点", BLACK);
+    } else if (!detail.empty() && !LooksLikeIpv4(detail)) {
         Text(fb, width, height, 104, 104, FitText(detail, 286), BLACK);
     }
     if (state_ == kUploading || state_ == kProcessing || state_ == kConnecting) {
         // Indeterminate: the work reports no progress, only that it is running.
-        DrawRectBorder(fb, width, {104, 136, 280, 10}, 1, BLACK);
-        Fill(fb, width, 106, 138, 90, 6, RED);
+        const int bar_y = state_ == kConnecting ? 158 : 136;
+        DrawRectBorder(fb, width, {104, bar_y, 280, 10}, 1, BLACK);
+        Fill(fb, width, 106, bar_y + 2, 90, 6, RED);
     }
 
     if (state_ != kConnecting) {
@@ -256,7 +272,7 @@ void ApTransferRenderer::SetState(TransferState state, const std::string& messag
 
 void ApTransferRenderer::UseDefaultTransferInstructions() {
     SetInstructionContent("网页管理", "InkScreen-AP", "生成中", "http://192.168.4.1/",
-                          "无互联网时，选择继续连接", "长按上 返回");
+                          "无互联网时，选择继续连接");
 }
 
 void ApTransferRenderer::SetHotspotPassword(const std::string& password) {
@@ -269,7 +285,6 @@ void ApTransferRenderer::SetInstructionContent(const std::string& title,
                                                const std::string& password,
                                                const std::string& url,
                                                const std::string& hint,
-                                               const std::string& exit_hint,
                                                bool local_network) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     state_ = kWaitingForConnection;
@@ -281,7 +296,6 @@ void ApTransferRenderer::SetInstructionContent(const std::string& title,
     password_text_ = password;
     url_text_ = url;
     hint_text_ = hint;
-    exit_hint_text_ = exit_hint;
     ESP_LOGI(kTag, "SetInstructionContent title='%s' ssid='%s' url='%s'",
              title_text_.c_str(), ssid_text_.c_str(), url_text_.c_str());
 }

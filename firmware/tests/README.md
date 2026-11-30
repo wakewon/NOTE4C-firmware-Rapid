@@ -1,3 +1,77 @@
+# Firmware image identity
+
+From `firmware/`, run `python3 tests/firmware_images_test.py` without ESP-IDF or
+a connected device. These checks reject an old merged image even when its
+application descriptor timestamp is identical, cover truncation and partition
+offset errors, and preserve distinct release copies for incremental builds.
+
+## Calendar navigation, settings focus, help and compressed fonts
+
+From `firmware/`, compile the real renderers and font decoder with lightweight
+clock/settings stubs. macOS uses `-Wl,-dead_strip`; on Linux substitute
+`-Wl,--gc-sections`.
+
+```sh
+c++ -std=c++20 -fsanitize=address,undefined -pthread \
+  -ffunction-sections -fdata-sections -Wl,-dead_strip \
+  -I tests/host_ui -I main -I main/rawdraw -I main/common \
+  -I main/components/78__xiaozhi-fonts/include \
+  tests/ui_navigation_test.cc tests/ui_font_asset.S \
+  main/ui/renderers/rawdraw/calendar_renderer.cc main/ui/renderers/rawdraw/ap_transfer_renderer.cc \
+  main/ui/renderers/rawdraw/planner_view.cc \
+  main/ui/renderers/rawdraw/settings_renderer.cc \
+  main/rawdraw/rawdraw.cc main/rawdraw/planner_font.cc \
+  main/rawdraw/layout_utils.cc main/rawdraw/theme.cc \
+  main/rawdraw/components/calendar.cc main/common/planner.cc main/common/calendar_bulletin.cc \
+  -o /tmp/note4c_ui_test
+/tmp/note4c_ui_test
+```
+
+Coverage includes all 21,824 glyphs, day/week/month selection and completion,
+cross-day deduplication, date-mode timeout and extension, disappearing tasks,
+empty lists, settings tab/option focus, navigation wrap and help rendering.
+
+## Outlook calendar snapshots
+
+From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, checklist category updates, and cache preservation on incomplete results. The UI test above also exercises an event and a local task with the same numeric ID.
+
+```sh
+cc -fsanitize=address,undefined -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4c_outlook_json.o
+c++ -std=c++20 -fsanitize=address,undefined -I main -I managed_components/espressif__cjson/cJSON \
+  tests/outlook_calendar_test.cc main/common/outlook_calendar.cc main/common/planner.cc \
+  /tmp/note4c_outlook_json.o -o /tmp/note4c_outlook_test
+/tmp/note4c_outlook_test
+```
+
+## Public calendar data
+
+The 2026 annual tables are stable fixtures. The second run reads the persisted cache from the first run. Run from `firmware/` after building the cJSON object above.
+
+```sh
+cache_dir=$(mktemp -d)
+curl -fsSL https://www.hko.gov.hk/tc/gts/time/calendar/text/files/T2026c.txt -o "$cache_dir/lunar.txt"
+curl -fsSL https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/2026.json -o "$cache_dir/holidays.json"
+c++ -std=c++20 -fsanitize=address,undefined '-DALMANAC_DIRECTORY="."' -I main -I managed_components/espressif__cjson/cJSON \
+  tests/almanac_test.cc main/common/almanac.cc main/common/planner.cc \
+  /tmp/note4c_outlook_json.o -o /tmp/note4c_almanac_test
+(cd "$cache_dir" && /tmp/note4c_almanac_test lunar.txt holidays.json && /tmp/note4c_almanac_test lunar.txt holidays.json)
+```
+
+The firmware ships a read-only 2026–2027 snapshot. To reproduce it, compile `scripts/build_almanac_snapshot.cc` in place of `tests/almanac_test.cc` in the command above. The generator accepts one triple per year. Supply the HKO annual text and the corresponding holiday-cn JSON, then redirect the output to `main/assets/almanac/annual.inc`. Both the generator and the device use the same parsers. The HKO text stores lunar dates and all 24 solar terms. Each holiday JSON links to the State Council notice in its `papers` field.
+
+## Recording and reminder cue PCM
+
+From `firmware/`, run the waveform checks without ESP-IDF:
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I main tests/recording_cue_test.cc -o /tmp/note4c_cue_test
+/tmp/note4c_cue_test
+```
+
+These check the soft 120 ms recording cues, smooth boundaries, peak level,
+note order and silence between the two motifs in the 340 ms reminder.
+
 # Wi-Fi provisioning regression checks
 
 From `firmware/`, run the host tests without ESP-IDF:

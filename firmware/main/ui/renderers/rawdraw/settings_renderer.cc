@@ -1,21 +1,4 @@
-/**
- * @file settings_renderer.cc
- * @brief Modernized settings page renderer implementation - v3.8.0 visual fix
- *
- * F1 FIXES:
- * - 文字和横线不重叠：横线 y = item_y + item_h - 1，文字在 item 中央偏上
- * - 选中效果：黑色背景矩形 + 白色文字
- * - 版本号从 PROJECT_VER 宏获取，不硬编码
- * - WiFi 图标使用正确码位 "\xee\xa4\x80"/"\xee\xa4\x81"
- *
- * Design for 400x300 1bpp ePaper:
- * - Title bar with subtle border
- * - Card-based rows with borders and padding
- * - Icon (left) + Label (middle) + Value/Indicator (right)
- * - Checkbox for toggleable items
- * - Selected items have inverted colors
- * - No section headers in visual layout
- */
+// Settings categories, options, and dialogs for the 400 × 300 four-color display.
 
 #include "settings_renderer.h"
 #include "rawdraw/planner_font.h"
@@ -50,7 +33,7 @@ namespace {
 
 // ---------------------------------------------------------------------------
 // Settings page layout (400x300): status bar, a tab strip with one tab per
-// section, full-width option rows, and a key-hint footer. One source of truth
+// section and full-width option rows. One source of truth
 // for the geometry; the dialogs below keep their own.
 // ---------------------------------------------------------------------------
 constexpr int kPageMarginX = 12;
@@ -174,9 +157,7 @@ void DrawChevronMark(uint8_t* fb, int width, int x, int center_y, Color color) {
 }  // namespace
 
 SettingsRenderer::SettingsRenderer()
-    : selected_index_(0)
-    , scroll_offset_(0)
-    , font_(&SourceHanSansSC_Regular_slim)
+    : font_(&SourceHanSansSC_Regular_slim)
     , title_font_(&SourceHanSansSC_Medium_slim)
     , icon_font_(&fa_settings_16)
     , value_font_(&SourceHanSansSC_Regular_slim) {
@@ -188,8 +169,7 @@ void SettingsRenderer::Init(int width, int height) {
     width_ = width;
     height_ = height;
     needs_full_refresh_ = true;
-    scroll_offset_ = 0;
-    first_visible_index_ = 0;
+    selected_index_ = section_indices_[CurrentSection()];
     showing_debug_info_ = false;
     debug_hint_until_us_ = 0;
     ShowCategoryHint();
@@ -229,79 +209,9 @@ int SettingsRenderer::CalcTotalContentHeight() const {
     return total;
 }
 
-int SettingsRenderer::GetFirstSelectableIndex() const {
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (items_[i].type != SettingsItemType::Section) return i;
-    }
-    return 0;
-}
-
-int SettingsRenderer::GetLastSelectableIndex() const {
-    for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
-        if (items_[i].type != SettingsItemType::Section) return i;
-    }
-    return 0;
-}
-
-int SettingsRenderer::FindPrevSelectable(int index) const {
-    for (int i = index - 1; i >= 0; --i) {
-        if (items_[i].type != SettingsItemType::Section) return i;
-    }
-    return index;
-}
-
-int SettingsRenderer::FindNextSelectable(int index) const {
-    for (int i = index + 1; i < static_cast<int>(items_.size()); ++i) {
-        if (items_[i].type != SettingsItemType::Section) return i;
-    }
-    return index;
-}
-
-void SettingsRenderer::EnsureSelectionVisible() {
-    if (items_.empty()) {
-        first_visible_index_ = 0;
-        scroll_offset_ = 0;
-        return;
-    }
-
-    if (items_[selected_index_].type == SettingsItemType::Section) {
-        selected_index_ = GetFirstSelectableIndex();
-    }
-
-    if (first_visible_index_ < 0 || first_visible_index_ >= static_cast<int>(items_.size()) ||
-        items_[first_visible_index_].type == SettingsItemType::Section) {
-        first_visible_index_ = selected_index_;
-    }
-
-    int visible_count = 0;
-    bool selection_visible = false;
-    for (int i = first_visible_index_; i < static_cast<int>(items_.size()); ++i) {
-        if (items_[i].type == SettingsItemType::Section) continue;
-        if (i == selected_index_) selection_visible = true;
-        visible_count++;
-        if (visible_count >= kVisibleOptionCount) break;
-    }
-
-    while (!selection_visible) {
-        if (selected_index_ < first_visible_index_) {
-            first_visible_index_ = selected_index_;
-        } else {
-            int next = FindNextSelectable(first_visible_index_);
-            if (next == first_visible_index_) break;
-            first_visible_index_ = next;
-        }
-
-        visible_count = 0;
-        selection_visible = false;
-        for (int i = first_visible_index_; i < static_cast<int>(items_.size()); ++i) {
-            if (items_[i].type == SettingsItemType::Section) continue;
-            if (i == selected_index_) selection_visible = true;
-            visible_count++;
-            if (visible_count >= kVisibleOptionCount) break;
-        }
-    }
-
-    scroll_offset_ = 0;
+int SettingsRenderer::CurrentSection() const {
+    const auto after = std::upper_bound(section_indices_.begin(), section_indices_.end(), selected_index_);
+    return std::max(0, static_cast<int>(after - section_indices_.begin()) - 1);
 }
 
 void SettingsRenderer::DrawSelectedBackground(uint8_t* fb, int width, int x, int y, int w, int h) const {
@@ -351,11 +261,7 @@ void SettingsRenderer::UpdateVolumeValue(int delta, bool commit) {
     needs_full_refresh_ = true;
 }
 
-// Drawn like the planner and the desktop menu: a black header with the
-// battery, a yellow band of section tabs, menu rows with a red cursor, and the
-// shared key-hint footer. Every colour is chosen so the fast refresh (red to
-// black, white to yellow) still reads: the cursor row turns black with yellow
-// text, which is exactly how the desktop menu looks between recoveries.
+// Horizontal tabs and a cursor outline stay legible in both native color and fast black/yellow.
 namespace {
 const lv_font_t* const kPixelFont = &planner_pixel_16;
 constexpr int kHeaderH = 40;
@@ -390,12 +296,13 @@ int PixWidth(const std::string& text) { return MeasureTextWidth(text.c_str(), kP
 // A row of the desktop menu: a yellow (or, under the cursor, black) key
 // block on the left, label, and a value on the right.
 void MenuRow(uint8_t* fb, int width, int height, int y, int pitch, bool selected) {
-    DrawRect(fb, width, {8, y, 384, pitch - 2}, selected ? RED : WHITE);
     DrawRect(fb, width, {8, y, 22, pitch - 2}, selected ? BLACK : YELLOW);
     if (selected) {
+        DrawRectBorder(fb, width, {30, y, 362, pitch - 2}, 2, BLACK);
+        DrawRect(fb, width, {30, y, 4, pitch - 2}, RED);
         PixText(fb, width, height, 15, y + (pitch - 2 - 16) / 2, ">", YELLOW);
     } else {
-        DrawRect(fb, width, {30, y + pitch - 3, 362, 1}, BLACK);
+        DrawHLine(fb, width, y + pitch - 3, 30, 391, BLACK);
     }
 }
 }  // namespace
@@ -403,7 +310,6 @@ void MenuRow(uint8_t* fb, int width, int height, int y, int pitch, bool selected
 void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
     if (!fb) return;
 
-    EnsureSelectionVisible();
     SetFramebufferHeightHint(height);
     memset(fb, 0x55, (width + 3) / 4 * height);
 
@@ -413,15 +319,9 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
     PixText(fb, width, height, 48, 12, "系统设置", WHITE);
     DrawHeaderStatus(fb, width, height, 390, 8, indicators_);
 
-    std::vector<int> section_indices;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (items_[i].type == SettingsItemType::Section) section_indices.push_back(i);
-    }
-    if (section_indices.empty()) section_indices.push_back(-1);
-    int current_section_pos = 0;
-    for (int i = 0; i < static_cast<int>(section_indices.size()); ++i) {
-        if (section_indices[i] <= selected_index_) current_section_pos = i;
-    }
+    const auto& section_indices = section_indices_;
+    const int current_section_pos = CurrentSection();
+    const bool tabs_focused = selected_index_ == section_indices[current_section_pos];
     auto section_label = [&](int pos) -> std::string {
         return section_indices[pos] >= 0 ? items_[section_indices[pos]].label : "系统";
     };
@@ -470,7 +370,7 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
         for (const auto& row : rows) {
             const bool selected = firmware_selected && std::string(row.label) == "固件版本";
             MenuRow(fb, width, height, y, kInfoPitch, selected);
-            const Color ink = selected ? WHITE : BLACK;
+            const Color ink = BLACK;
             const int text_y = y + (kInfoPitch - 2 - 16) / 2;
             PixText(fb, width, height, 39, text_y, row.label, ink);
             const std::string value = FitTextToWidth(row.value, kPixelFont, 230);
@@ -501,7 +401,8 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
         }
     }
 
-    DrawFooterHints(fb, width, height, {{"上下", "选择"}, {"BOOT", "确认"}, {"长按上", "返回"}, {"长按下", "菜单"}});
+    DrawFooterHints(fb, width, height, {{"上下", tabs_focused ? "选栏" : "选项"},
+                                        {"BOOT", tabs_focused ? "进入" : "确认"}, {"长按上", "返回"}});
 
     const int64_t now = esp_timer_get_time();
     if (showing_about_dialog_) RenderAboutDialog(fb, width, height);
@@ -530,7 +431,7 @@ void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
                                    int row_h) {
     const SettingsItemDef& item = items_[index];
     MenuRow(fb, width, height_, y, row_h, selected);
-    const Color ink = selected ? WHITE : BLACK;
+    const Color ink = BLACK;
     const int text_y = y + (row_h - 2 - 16) / 2;
     const int center_y = y + (row_h - 2) / 2;
     int right = 382;
@@ -540,7 +441,6 @@ void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
         const Rect chip{right - 36, center_y - 10, 36, 20};
         if (item.checked) {
             DrawRect(fb, width, chip, BLACK);
-            if (selected) DrawRectBorder(fb, width, chip, 1, YELLOW);
             PixText(fb, width, height_, chip.x + 10, chip.y + 2, "开", YELLOW);
         } else {
             DrawRectBorder(fb, width, chip, 2, ink);
@@ -548,7 +448,7 @@ void SettingsRenderer::RenderItem(uint8_t* fb, int width, int y,
         }
         right = chip.x - 10;
     } else if (item.type == SettingsItemType::Action && !IsDangerAction(item.label)) {
-        DrawChevronMark(fb, width, right - 5, center_y, selected ? YELLOW : BLACK);
+        DrawChevronMark(fb, width, right - 5, center_y, BLACK);
         right -= 14;
     }
 
@@ -609,8 +509,7 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
                 UpdateVolumeValue(-10, false);
                 return true;
             case ButtonEvent::kUpLongPress:
-                volume_dialog_value_ = 100;
-                UpdateVolumeValue(0, false);
+                showing_volume_dialog_ = false;
                 return true;
             case ButtonEvent::kDownLongPress:
                 volume_dialog_value_ = 0;
@@ -679,6 +578,7 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
                 showing_theme_dialog_ = false;
                 needs_full_refresh_ = true;
                 return true;
+            case ButtonEvent::kUpLongPress:
             case ButtonEvent::kBootLongPress:
                 showing_theme_dialog_ = false;
                 needs_full_refresh_ = true;
@@ -724,6 +624,7 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
                 showing_server_list_dialog_ = false;
                 needs_full_refresh_ = true;
                 return true;
+            case ButtonEvent::kUpLongPress:
             case ButtonEvent::kBootLongPress:
                 // Cancel
                 showing_server_list_dialog_ = false;
@@ -746,6 +647,8 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
                 if (server_dialog_handler_) {
                     server_dialog_handler_(server_selected_);
                 }
+                [[fallthrough]];
+            case ButtonEvent::kUpLongPress:
                 showing_server_dialog_ = false;
                 needs_full_refresh_ = true;
                 return true;
@@ -816,35 +719,33 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
     }
 
 
+    const int section = CurrentSection();
+    const int tab = section_indices_[section];
+    const int count = static_cast<int>(section_indices_.size());
+    const int end = section + 1 < count ? section_indices_[section + 1] : static_cast<int>(items_.size());
+    const bool tabs_focused = selected_index_ == tab;
     switch (event.type) {
-        // Wrap when there is no selectable item further on. Testing the raw
-        // index instead never wrapped UP: index 0 is always a section header,
-        // so the first option (index 1) found nothing above it and stayed put.
-        case ButtonEvent::kUpClick: {
-            const int prev = FindPrevSelectable(selected_index_);
-            selected_index_ = prev != selected_index_ ? prev : GetLastSelectableIndex();
-            EnsureSelectionVisible();
-            needs_full_refresh_ = true;
-            return true;
-        }
-
+        case ButtonEvent::kUpClick:
         case ButtonEvent::kDownClick: {
-            const int next = FindNextSelectable(selected_index_);
-            selected_index_ = next != selected_index_ ? next : GetFirstSelectableIndex();
-            EnsureSelectionVisible();
-            needs_full_refresh_ = true;
+            const int step = event.type == ButtonEvent::kUpClick ? -1 : 1;
+            if (tabs_focused) {
+                selected_index_ = section_indices_[(section + step + count) % count];
+            } else {
+                selected_index_ += step;
+                if (selected_index_ == tab) selected_index_ = end - 1;
+                if (selected_index_ == end) selected_index_ = tab + 1;
+            }
             return true;
         }
-
         case ButtonEvent::kUpLongPress:
-            // Scroll to top
-            scroll_offset_ = 0;
-            selected_index_ = GetFirstSelectableIndex();
-            first_visible_index_ = selected_index_;
-            needs_full_refresh_ = true;
+            if (tabs_focused) return false;
+            selected_index_ = tab;
             return true;
-
         case ButtonEvent::kBootClick:
+            if (tabs_focused) {
+                if (tab + 1 < end) selected_index_ = tab + 1;
+                return true;
+            }
             // Toggle checkbox, trigger action, or navigate
             if (selected_index_ >= 0 &&
                 selected_index_ < static_cast<int>(items_.size())) {
@@ -865,20 +766,6 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
             }
             break;
 
-        case ButtonEvent::kDownLongPress: {
-            // Scroll to bottom
-            selected_index_ = GetLastSelectableIndex();
-            first_visible_index_ = selected_index_;
-            for (int shown = 1; shown < kVisibleOptionCount; ++shown) {
-                int prev = FindPrevSelectable(first_visible_index_);
-                if (prev == first_visible_index_) break;
-                first_visible_index_ = prev;
-            }
-            EnsureSelectionVisible();
-            needs_full_refresh_ = true;
-            return true;
-        }
-
         default:
             break;
     }
@@ -887,33 +774,22 @@ bool SettingsRenderer::HandleInput(const ButtonEvent& event) {
 }
 
 void SettingsRenderer::SetItems(const std::vector<SettingsItemDef>& items) {
-    // Remember current selection label to preserve it across rebuilds
-    std::string prev_label;
-    if (selected_index_ >= 0 && selected_index_ < static_cast<int>(items_.size())) {
-        prev_label = items_[selected_index_].label;
-    }
-
-    items_.clear();
+    const bool had_selection = selected_index_ >= 0 && selected_index_ < static_cast<int>(items_.size());
+    const std::string previous = had_selection ? items_[selected_index_].label : "";
+    const bool was_tab = had_selection && items_[selected_index_].type == SettingsItemType::Section;
     items_ = items;
-
-    // Try to find the previously selected item in the new list
-    if (!prev_label.empty()) {
-        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-            if (items_[i].label == prev_label && items_[i].type != SettingsItemType::Section) {
-                selected_index_ = i;
-                break;
-            }
-        }
-        if (items_[selected_index_].type == SettingsItemType::Section) {
-            selected_index_ = GetFirstSelectableIndex();
-        }
-    } else {
-        selected_index_ = GetFirstSelectableIndex();
+    section_indices_.clear();
+    if (items_.empty() || items_.front().type != SettingsItemType::Section) section_indices_.push_back(-1);
+    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+        if (items_[i].type == SettingsItemType::Section) section_indices_.push_back(i);
     }
-
-    scroll_offset_ = 0;
-    first_visible_index_ = selected_index_;
-    EnsureSelectionVisible();
+    selected_index_ = section_indices_.front();
+    if (had_selection) {
+        const auto previous_item = std::find_if(items_.begin(), items_.end(), [&](const auto& item) {
+            return item.label == previous && (item.type == SettingsItemType::Section) == was_tab;
+        });
+        if (previous_item != items_.end()) selected_index_ = static_cast<int>(previous_item - items_.begin());
+    }
     ShowCategoryHint();
     needs_full_refresh_ = true;
 }

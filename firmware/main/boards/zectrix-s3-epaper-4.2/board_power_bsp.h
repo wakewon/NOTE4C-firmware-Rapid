@@ -16,8 +16,6 @@ private:
     ChargeStatus* charge_status_ = nullptr;
     std::atomic<bool> led_override_enabled_{false};
     std::atomic<bool> led_override_blink_{false};
-    std::atomic<bool> led_override_phase_{false};
-    std::atomic<int> led_activity_pulses_{0};
     std::atomic<bool> low_power_cadence_{false};
     TaskHandle_t led_task_ = nullptr;
 

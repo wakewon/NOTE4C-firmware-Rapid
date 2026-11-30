@@ -79,10 +79,12 @@ public:
     // waveform; callers and intents keep it.)
     void RequestFastBwRefresh(
         ssd2683_fast_bw::RecoveryMode recovery_mode =
-            ssd2683_fast_bw::RecoveryMode::Quality);
+            ssd2683_fast_bw::RecoveryMode::Quality,
+        ssd2683_fast_bw::MenuFrame menu = ssd2683_fast_bw::MenuFrame::Outside);
     // The async SSD2683 path snapshots the framebuffer, so navigation can keep
     // updating/queuing the latest frame while a fast waveform is in progress.
     bool AllowsInputDuringRefresh() const;
+    bool FrameWasVisibleAt(int64_t release_us);
     // Force a full e-paper refresh on the next immediate update.
     void RequestUrgentFullRefresh() override;
 
@@ -186,7 +188,7 @@ private:
     bool EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,
                                const char *step);
     void EPD_AbortFastBy();
-    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels);
+    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry);
     // After a full-colour waveform: make the frame the fast refresh's
     // starting state, white and red included.
     void AdoptFullColorFrameAsFastState();
@@ -221,6 +223,8 @@ private:
     bool urgent_refresh = false;
     bool force_full_refresh_ = false;
     bool fast_bw_refresh_requested_ = false;
+    ssd2683_fast_bw::MenuRefreshWindow menu_refresh_window_;  // protected by dirty_mutex
+    bool menu_preflash_requested_ = false;  // sticky until the next framebuffer snapshot
     // The recovery only has something to restore if a FAST_BW refresh actually
     // ran. Without this, any UI change small enough to be skipped still armed
     // the timer, so an idle device ran a full-color waveform every time the
@@ -234,6 +238,10 @@ private:
     TickType_t last_sample_tick = 0;
     int sample_interval_ms = 300; // 节流：采样间隔（可调 200~800）
 
+    void WaitForFastBySlot();
+    void CommitWaveformLocked();
+    bool sending_frame_ = false;
+    int64_t frame_visible_since_us_ = 0;
     bool prev_buffer_synced = false;  // 标志：prev_buffer 是否已与屏幕同步
     bool refresh_in_progress = false;
     std::atomic<bool> refresh_pending_snapshot_{false};

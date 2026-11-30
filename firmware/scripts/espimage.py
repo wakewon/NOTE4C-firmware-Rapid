@@ -1,11 +1,8 @@
 """Shared helpers for reading ESP-IDF build outputs.
 
-Used by package.py and flash.py. The interesting one is
-:func:`app_build_stamp`: it reads the build timestamp ESP-IDF embeds in every
-application image, which is what lets both scripts tell a fresh
-``merged-binary.bin`` from a stale one. That distinction matters -- ``idf.py
-build`` does not regenerate the merged image, so it is entirely possible to
-flash a clean-looking binary that quietly predates your last several commits.
+Used by package.py and flash.py. Build descriptors identify the project and
+version for display. Compare application bytes to detect a stale merged image:
+incremental builds can retain the same descriptor timestamp across changes.
 """
 
 from __future__ import annotations
@@ -122,6 +119,22 @@ def app_build_stamp(image: Path) -> AppStamp | None:
             return stamp
         index = data.find(APP_DESC_MAGIC, index + 4)
     return None
+
+
+def application_matches_merged(app: Path, merged: Path, offset: int) -> bool:
+    """Compare the complete app at its partition offset, allowing merge padding.
+
+    The descriptor's timestamp can survive incremental links. Check all bytes,
+    including the image checksum and appended digest.
+    """
+    if offset < 0:
+        return False
+    application = app.read_bytes()
+    if not application:
+        return False
+    with merged.open("rb") as image:
+        image.seek(offset)
+        return image.read(len(application)) == application
 
 
 def find_idf(explicit: str | None = None) -> Path | None:

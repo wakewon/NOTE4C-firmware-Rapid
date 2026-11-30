@@ -1,0 +1,211 @@
+#include "ui/renderers/rawdraw/calendar_renderer.h"
+#include "ui/renderers/rawdraw/settings_renderer.h"
+#include "ui/renderers/rawdraw/ap_transfer_renderer.h"
+#include "rawdraw/planner_font.h"
+#include "rawdraw/rawdraw.h"
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <algorithm>
+#include "settings.h"
+#include "boards/zectrix-s3-epaper-4.2/ssd2683_fast_bw.h"
+using namespace rawdraw;
+using K = ButtonEvent;
+int64_t clock_us=1;
+int64_t esp_timer_get_time() {return clock_us;}
+int test_view=0;
+std::vector<planner::Task> fixture;
+uint32_t version=1,last_toggle=0;
+std::vector<planner::Task> calendar_fixture;
+#include "common/almanac.h"
+namespace almanac { Info Lookup(int) {return {};} uint32_t Revision() {return 0;} }
+namespace outlook {
+std::string EditorPin() {return "01234567";}
+uint32_t last_check=0;
+bool RequestCheck(uint32_t id,uint32_t,bool done) {last_check=done?id:0;return true;}
+std::string CheckNotice(){return "等待同步清单";}
+bool Busy(){return false;}
+uint32_t Revision() { return 0; }
+bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int) {
+    rev=0;
+    tasks.insert(tasks.end(), calendar_fixture.begin(), calendar_fixture.end());
+    return true;
+}
+}
+namespace time_zone { int OffsetMinutes() { return 480; } }
+namespace planner {
+bool ReadTasks(std::vector<Task>& dest,uint32_t* rev) {dest=fixture;*rev=version;return true;}
+uint32_t Revision() {return version;}
+bool SetDone(uint32_t id,bool value) {for(auto& t:fixture) if(t.id==id){ t.done=value;last_toggle=id;++version;return true;} return false;}
+}
+extern const lv_font_t SourceHanSansSC_Regular_slim{},SourceHanSansSC_Medium_slim{};
+const lv_font_t font_zectrix_16_1{},font_zectrix_48_1{};
+extern const lv_font_t fa_settings_16{};
+int main(){
+    std::array<uint8_t,30000> fb{};
+    ApTransferRenderer web;
+    web.Init(400, 300);
+    web.SetState(ApTransferRenderer::kConnecting);
+    web.Render(fb.data(), 400, 300);
+    // Compare each complete line with the same font drawn independently on paper.
+    auto expect_line = [&](int x, int y, const char* label, Color color) {
+        decltype(fb) expected;
+        expected.fill(0x55);
+        assert(x + MeasureTextWidth(label, &planner_pixel_16) < 400);
+        DrawText(expected.data(), 400, x, y, label, &planner_pixel_16, color, 300);
+        for (int row = y; row < y + 16; ++row)
+            for (int col = x; col < 400; ++col)
+                assert(get_pixel(fb.data(), 400, col, row) == get_pixel(expected.data(), 400, col, row));
+    };
+    expect_line(104, 104, "连上后显示局域网地址", BLACK);
+    expect_line(104, 127, "连接失败时自动开启设备热点", BLACK);
+    auto ssid = std::string(32, 'W');
+    web.SetInstructionContent("网页管理", ssid, "", "http://192.0.2.1/", "", true);
+    web.Render(fb.data(), 400, 300);
+    expect_line(20, 84, ssid.c_str(), BLACK);
+    expect_line(20, 216, "日历编辑码  01234567", RED);
+    assert(DescribePlannerDay(20261130).seasonal == "大雪 7天后");
+    assert(DescribePlannerDay(20261207).seasonal == "大雪" && DescribePlannerDay(20261207).occasion);
+    assert(DescribePlannerDay(20260217).seasonal == "春节");
+    assert(DescribePlannerDay(20260216).seasonal == "除夕");
+    assert(DescribePlannerDay(20260101).seasonal == "元旦");
+    assert(DescribePlannerDay(20261001).seasonal == "国庆节");
+    assert(DescribePlannerDay(20260230).lunar.empty());
+    for(int date : {20261130,20261207,20260217,20260101,20501231}) {
+        for(const auto& notice : {std::string{},std::string{"录音已保存"}}) {
+            DrawPlanner(fb.data(),400,300,PlannerView::Day,date,date,{},-1,notice);
+        }
+    }
+    // A bulletin preempts the board for its first slot. Normal turns resume
+    // at the half hour. A single permanent entry never needs a timer wake.
+    auto now=int64_t(1800000000);
+    assert(!bulletin::NextChange(now,1,{}));
+    auto next_slot=(now/bulletin::kPeriod+1)*bulletin::kPeriod;
+    assert(bulletin::NextChange(now,2,{})==next_slot);
+    assert(bulletin::NextChange(now,2,{},345)==now+900);
+    assert(!bulletin::Publish(std::string(121,'x'),60,now));
+    assert(bulletin::Publish("地铁临时改线",60,now));
+    auto before=bulletin::Revision();
+    assert(bulletin::Publish("地铁临时改线",60,now+1) && bulletin::Revision()==before);
+    auto live=bulletin::Current(now);
+    assert(live.text=="地铁临时改线" && bulletin::Index(now,3,live)==0);
+    assert(bulletin::Index(next_slot,3,live)==1 && bulletin::Current(live.expires).text.empty());
+    assert(bulletin::NextChange(now,0,live)==live.expires);
+    bulletin::Message late{"晚到的资讯",next_slot-1,next_slot+3600};
+    assert(bulletin::Index(next_slot,2,late)==0);
+    assert(bulletin::NextChange(next_slot,1,late)==late.received+1800);
+    std::vector<planner::Task> exhibits{{2,20261207,-1,"全天活动一",false,0,20261208,0,false,planner::ItemKind::Calendar},
+                                       {3,20261207,-1,"全天活动二",false,0,20261208,0,false,planner::ItemKind::Calendar}};
+    auto drawBoard=[&](int64_t t){DrawPlanner(fb.data(),400,300,PlannerView::Day,20261207,20261207,exhibits,-1,{},false,{},false,{t,live,false});};
+    drawBoard(now);auto first=fb;drawBoard(now+1);assert(first==fb);
+    drawBoard(next_slot);assert(first!=fb);
+    assert(std::equal(first.begin(),first.begin()+220*100,fb.begin()));
+    assert(bulletin::Publish("",60,now) && bulletin::Current(now).text.empty());
+    int glyphs=0;for(unsigned ch=0;ch<=65535;++ch){
+        lv_font_glyph_dsc_t d{};if(!lv_font_get_glyph_dsc(&planner_pixel_16,&d,ch,0))continue;
+        assert(d.box_h==16 && (d.box_w==8||d.box_w==16) && d.adv_w==d.box_w);
+        assert(rawdraw_get_glyph_bitmap(&d)); ++glyphs;
+    }
+    assert(glyphs == 21824); printf("%d glyphs decoded\n",glyphs);
+    for(int p=0;p<kHelpPageCount;++p){auto before=fb;DrawKeyHelp(fb.data(),400,300,p,{});assert(before!=fb);}
+    assert(MoveDesktopCursor(DesktopMenuItem::Planner,-1)==DesktopMenuItem::Help);
+    assert(MoveDesktopCursor(DesktopMenuItem::Help,1)==DesktopMenuItem::Planner);
+    ssd2683_fast_bw::MenuRefreshWindow burst;
+    burst.Note(1000);
+    assert(burst.deadline == 111000);
+    burst.Note(101000);
+    assert(burst.deadline == 241000);
+    burst.Note(221000);
+    assert(burst.deadline == 381000);
+    burst.Note(371000);
+    assert(burst.deadline == 501000);
+    burst.Note(491000);
+    assert(burst.deadline == 501000);
+    burst.Note(900000);  // A new burst during the controller cooldown starts its own window.
+    assert(burst.deadline == 1010000);
+    burst = {};
+    burst.Note(1000000);
+    assert(burst.deadline == 1110000);
+    using ssd2683_fast_bw::MenuNeedsPreflash;
+    assert(MenuNeedsPreflash(true, false, 0));
+    for (int pixels = 0; pixels < 256; ++pixels) {
+        bool native_color = false;
+        for (int shift : {0, 2, 4, 6}) {
+            const int pixel = (pixels >> shift) & 3;
+            native_color |= pixel == WHITE || pixel == RED;
+        }
+        assert(MenuNeedsPreflash(true, true, pixels) == native_color);
+        assert(!MenuNeedsPreflash(false, true, pixels));
+    }
+    // Focus must remain distinguishable after white and yellow collapse to the same fast ink.
+    auto fast_frame = [&]() {
+        auto reduced = fb;
+        std::transform(fb.begin(), fb.end(), reduced.begin(), ssd2683_fast_bw::SemanticByteToBlackNibble);
+        return reduced;
+    };
+    std::vector<decltype(fb)> mode_frames;
+    for (int i = 0; i < kDesktopMenuCount; ++i) {
+        DrawDesktopMenu(fb.data(), 400, 300, static_cast<DesktopMenuItem>(i), true, false);
+        auto current = fast_frame();
+        assert(std::find(mode_frames.begin(), mode_frames.end(), current) == mode_frames.end());
+        mode_frames.push_back(current);
+    }
+    SettingsRenderer set;int actions=0;
+    using T=SettingsItemType;
+    set.SetItems({{"系统","",nullptr,T::Section},{"重启","",nullptr,T::Action,false,[&]{++actions;}},
+                  {"日程","",nullptr,T::Section},{"提醒","",nullptr,T::Checkbox,false,[&]{++actions;}},{"音量"},
+                  {"空标签","",nullptr,T::Section}});
+    set.Init(400,300);
+    auto key=[&](K::Type k){bool handled=set.HandleInput({k});set.Render(fb.data(),400,300);return handled;};
+    assert(set.GetSelectedIndex()==0);key(K::kDownClick);assert(set.GetSelectedIndex()==2);
+    key(K::kBootClick);assert(set.GetSelectedIndex()==3 && !actions);
+    auto first_option = fast_frame();
+    key(K::kUpClick);assert(set.GetSelectedIndex()==4 && fast_frame() != first_option);
+    key(K::kDownClick);assert(set.GetSelectedIndex()==3);key(K::kBootClick);assert(actions==1);
+    assert(key(K::kUpLongPress));assert(set.GetSelectedIndex()==2 && !key(K::kUpLongPress));
+    key(K::kDownClick);key(K::kBootClick);assert(set.GetSelectedIndex()==5);key(K::kDownClick);assert(set.GetSelectedIndex()==0);
+    set.SetItems({});set.Render(fb.data(),400,300);
+    fixture={{1,20260309,60,"跨天",false,0,20260312,0},{2,20260311,-1,"全天"},{3,20260311,90,"早晨"},{4,20260312,0,"午夜"},{5,20260324,-1,"月底"}};
+    for(auto v:{PlannerView::Day,PlannerView::Week,PlannerView::Month}){
+        auto items=PlannerPeriodTasks(v,20260311,fixture);
+        assert(items.size()==(v==PlannerView::Day?3:v==PlannerView::Week?4:5));
+        assert(std::count_if(items.begin(),items.end(),[](auto t){return t->id==1;})==1);
+        test_view=(int)v;
+        CalendarRenderer cal;cal.Init(400,300);cal.ShowResult(20260311,"",false);
+        auto render=[&]{cal.Render(fb.data(),400,300);};
+        auto press=[&](K::Type k){cal.HandleInput({k});render();};
+        render();press(K::kUpClick);press(K::kBootClick);assert(last_toggle==items.back()->id);
+        press(K::kDownClick);press(K::kBootClick);assert(last_toggle==items.front()->id);
+        press(K::kBootDoubleClick);assert(cal.BrowsingDates()); auto date_frame=fb;
+        clock_us+=19000000;assert(!cal.DateModeExpired());
+        press(K::kDownClick);assert(fb!=date_frame);
+        clock_us+=19999999;assert(!cal.DateModeExpired());++clock_us;assert(cal.DateModeExpired());render();
+        assert(!cal.DateModeExpired());
+        last_toggle=0;press(K::kBootClick);
+        assert(last_toggle==(v==PlannerView::Day?4:0));
+        press(K::kBootDoubleClick);press(K::kBootClick);assert(test_view==((int)v+1)%3 && cal.BrowsingDates());
+        press(K::kBootDoubleClick);assert(!cal.BrowsingDates());press(K::kUpLongPress);
+    }
+    CalendarRenderer cal;test_view=0;cal.Init(400,300);cal.ShowResult(20260311,"",false);cal.Render(fb.data(),400,300);
+    fixture.erase(fixture.begin()+1);++version;last_toggle=0;cal.HandleInput({K::kBootClick});assert(last_toggle==0);
+    fixture.clear();++version;cal.Render(fb.data(),400,300);cal.HandleInput({K::kBootClick});assert(last_toggle==0);
+    cal.HandleInput({K::kBootDoubleClick});assert(cal.BrowsingDates());cal.HandleInput({K::kUpLongPress});assert(!cal.BrowsingDates());
+    // The cloud and local stores can both assign ID 1. Only the local row can toggle.
+    fixture={{1,20260311,-1,"设备待办"}};
+    calendar_fixture={{1,20260311,90,"只读会议",false,0,20260311,120,false,planner::ItemKind::Calendar}};
+    ++version; test_view=0; last_toggle=0;
+    CalendarRenderer mixed; mixed.Init(400,300); mixed.ShowResult(20260311,"",false);
+    mixed.Render(fb.data(),400,300); mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300);
+    mixed.HandleInput({K::kBootClick}); assert(!last_toggle && !fixture.front().done);
+    mixed.HandleInput({K::kUpClick}); mixed.HandleInput({K::kBootClick}); assert(last_toggle==1);
+    fixture.clear();
+    calendar_fixture={{1,20260311,-1,"全天展览",false,0,20260312,0,false,planner::ItemKind::Calendar},
+                      {2,20260311,-1,"提交表单",false,0,20260312,0,false,planner::ItemKind::Checklist}};
+    ++version;last_toggle=0;
+    CalendarRenderer cloud;cloud.Init(400,300);cloud.ShowResult(20260311,"",false);
+    cloud.Render(fb.data(),400,300);cloud.HandleInput({K::kBootClick});
+    assert(outlook::last_check==2 && !last_toggle);
+    cloud.HandleInput({K::kDownClick});cloud.Render(fb.data(),400,300);
+    outlook::last_check=0;cloud.HandleInput({K::kBootClick});assert(!outlook::last_check && !last_toggle);
+    puts("Day/week/month item navigation, focus wrap, cross-midnight end, view cycling, timeout extension, retained period, empty/deleted tasks, settings tabs and help passed");
+}

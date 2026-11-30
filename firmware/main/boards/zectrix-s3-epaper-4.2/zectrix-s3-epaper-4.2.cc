@@ -45,8 +45,6 @@ static std::atomic<int64_t> s_up_press_down_ms{-1};
 static std::atomic<int64_t> s_down_press_down_ms{-1};
 static std::atomic<bool> s_up_long_handled{false};
 static std::atomic<bool> s_down_long_handled{false};
-static std::atomic<bool> s_up_suppress_click{false};
-static std::atomic<bool> s_down_suppress_click{false};
 static std::atomic<bool> s_wifi_config_combo_handled{false};
 constexpr gpio_num_t kBoardUpButtonGpio = TODO_UP_BUTTON_GPIO;
 constexpr gpio_num_t kBoardDownButtonGpio = TODO_DOWN_BUTTON_GPIO;
@@ -55,6 +53,9 @@ constexpr gpio_num_t kBoardConfirmButtonGpio = BOOT_BUTTON_GPIO;
 int64_t NowMs() {
     return esp_timer_get_time() / 1000;
 }
+
+// Both releases belong to a chord, even when it ends before the long-press threshold.
+static bool s_navigation_chord = false;
 
 void EnterWifiConfigComboOnce() {
     if (s_wifi_config_combo_handled.exchange(true)) {
@@ -506,70 +507,58 @@ private:
     void InitializeButtons() {
         // UP button: navigate to previous page
         up_button_.OnPressDown([]() {
-            if (!s_down_held.load()) {
+            s_navigation_chord = s_down_held.load();
+            if (!s_navigation_chord) {
                 s_wifi_config_combo_handled.store(false);
             }
             s_up_held.store(true);
             s_up_press_down_ms.store(NowMs());
             s_up_long_handled.store(false);
-            s_up_suppress_click.store(false);
         });
-        up_button_.OnClick([]() {
-            if (s_up_suppress_click.exchange(false)) {
-                ESP_LOGI(kTag, "UP click suppressed after long press");
-                return;
-            }
-            Application::GetInstance().PostButtonAction(
-                Application::ButtonAction::UpClick);
-        });
-
         up_button_.OnPressUp([]() {
             const int64_t started_at = s_up_press_down_ms.exchange(-1);
             const bool was_long_press = started_at >= 0 && (NowMs() - started_at) >= kNavLongPressMs;
             if (was_long_press && !s_up_long_handled.exchange(true)) {
-                s_up_suppress_click.store(true);
                 ESP_LOGI(kTag, "UP long press detected on release");
                 if (s_down_held.load()) {
                     EnterWifiConfigComboOnce();
-                } else {
+                } else if (!s_navigation_chord) {
                     Application::GetInstance().PostButtonAction(
                         Application::ButtonAction::UpLongPress);
                 }
+            }
+            if (started_at >= 0 && !was_long_press && !s_up_long_handled.load() &&
+                !s_navigation_chord && !s_wifi_config_combo_handled.load()) {
+                Application::GetInstance().PostButtonAction(Application::ButtonAction::UpClick);
             }
             s_up_held.store(false);
         });
 
         // DOWN button: navigate to next page
         down_button_.OnPressDown([]() {
-            if (!s_up_held.load()) {
+            s_navigation_chord = s_up_held.load();
+            if (!s_navigation_chord) {
                 s_wifi_config_combo_handled.store(false);
             }
             s_down_held.store(true);
             s_down_press_down_ms.store(NowMs());
             s_down_long_handled.store(false);
-            s_down_suppress_click.store(false);
         });
-        down_button_.OnClick([]() {
-            if (s_down_suppress_click.exchange(false)) {
-                ESP_LOGI(kTag, "DOWN click suppressed after long press");
-                return;
-            }
-            Application::GetInstance().PostButtonAction(
-                Application::ButtonAction::DownClick);
-        });
-
         down_button_.OnPressUp([]() {
             const int64_t started_at = s_down_press_down_ms.exchange(-1);
             const bool was_long_press = started_at >= 0 && (NowMs() - started_at) >= kNavLongPressMs;
             if (was_long_press && !s_down_long_handled.exchange(true)) {
-                s_down_suppress_click.store(true);
                 ESP_LOGI(kTag, "DOWN long press detected on release");
                 if (s_up_held.load()) {
                     EnterWifiConfigComboOnce();
-                } else {
+                } else if (!s_navigation_chord) {
                     Application::GetInstance().PostButtonAction(
                         Application::ButtonAction::DownLongPress);
                 }
+            }
+            if (started_at >= 0 && !was_long_press && !s_down_long_handled.load() &&
+                !s_navigation_chord && !s_wifi_config_combo_handled.load()) {
+                Application::GetInstance().PostButtonAction(Application::ButtonAction::DownClick);
             }
             s_down_held.store(false);
         });
@@ -577,10 +566,9 @@ private:
         // A chord opens Wi-Fi provisioning; a solitary DOWN hold opens the desktop menu.
         up_button_.OnLongPress([]() {
             s_up_long_handled.store(true);
-            s_up_suppress_click.store(true);
             if (s_down_held.load()) {
                 EnterWifiConfigComboOnce();
-            } else {
+            } else if (!s_navigation_chord) {
                 Application::GetInstance().PostButtonAction(
                     Application::ButtonAction::UpLongPress);
             }
@@ -588,10 +576,9 @@ private:
 
         down_button_.OnLongPress([]() {
             s_down_long_handled.store(true);
-            s_down_suppress_click.store(true);
             if (s_up_held.load()) {
                 EnterWifiConfigComboOnce();
-            } else {
+            } else if (!s_navigation_chord) {
                 Application::GetInstance().PostButtonAction(
                     Application::ButtonAction::DownLongPress);
             }
@@ -600,17 +587,38 @@ private:
         // CONFIRM (BOOT). Readiness is sampled inside PostButtonAction() at
         // the moment of the event: the release of a BOOT press that woke the
         // device must not act a second time.
-        confirm_button_.OnClick([]() {
-            Application::GetInstance().PostButtonAction(
-                Application::ButtonAction::BootClick);
+        confirm_button_.OnPressDown([this]() {
+            if (!boot_sequence_started_) {
+                boot_sequence_started_ = true;
+                boot_menu_sequence_ = Application::GetInstance().MenuConfirmOnRelease();
+            }
+            boot_pressed_us_ = esp_timer_get_time();
+            // A short release is one command. A click sequence may contain several.
+            boot_menu_press_ = boot_menu_sequence_ && Application::GetInstance().MenuConfirmOnRelease();
         });
-
-        confirm_button_.OnPressUp([]() {
-            Application::GetInstance().PostButtonAction(Application::ButtonAction::BootReleased);
+        confirm_button_.OnPressUp([this]() {
+            auto& app = Application::GetInstance();
+            last_boot_release_us_ = esp_timer_get_time();
+            app.PostButtonAction(Application::ButtonAction::BootReleased);
+            if (boot_menu_press_ && last_boot_release_us_ - boot_pressed_us_ < kNavLongPressMs * 1000LL) {
+                boot_menu_press_ = false;
+                app.PostButtonAction(Application::ButtonAction::MenuConfirm, last_boot_release_us_);
+            }
         });
-        confirm_button_.OnLongPress([]() {
-            Application::GetInstance().PostButtonAction(
-                Application::ButtonAction::BootLongPress);
+        confirm_button_.OnClick([this]() {
+            if (!boot_menu_sequence_)
+                Application::GetInstance().PostButtonAction(Application::ButtonAction::BootClick, last_boot_release_us_);
+        });
+        confirm_button_.OnDoubleClick([this]() {
+            if (!boot_menu_sequence_)
+                Application::GetInstance().PostButtonAction(Application::ButtonAction::BootDoubleClick, last_boot_release_us_);
+        });
+        confirm_button_.OnLongPress([this]() {
+            boot_menu_press_ = false;
+            Application::GetInstance().PostButtonAction(Application::ButtonAction::BootLongPress);
+        });
+        confirm_button_.OnPressEnd([this]() {
+            boot_sequence_started_ = boot_menu_sequence_ = boot_menu_press_ = false;
         });
     }
 
@@ -717,6 +725,9 @@ private:
     Button up_button_;
     Button down_button_;
     Button confirm_button_;
+    int64_t boot_pressed_us_ = 0;
+    bool boot_sequence_started_ = false, boot_menu_sequence_ = false, boot_menu_press_ = false;
+    int64_t last_boot_release_us_ = 0;
 };
 
 }  // namespace

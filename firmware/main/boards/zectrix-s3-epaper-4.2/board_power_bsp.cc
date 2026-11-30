@@ -15,58 +15,48 @@ void BoardPowerBsp::PowerLedTask(void *arg) {
     gpio_conf.pull_down_en  = GPIO_PULLDOWN_DISABLE;
     gpio_conf.pull_up_en    = GPIO_PULLUP_ENABLE;
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
+    bool lit = false;
+    auto set_led = [&](bool on) {
+        gpio_hold_dis(GPIO_NUM_3);
+        gpio_set_level(GPIO_NUM_3, on ? 0 : 1);
+        gpio_hold_en(GPIO_NUM_3);
+        lit = on;
+    };
+    auto wait_pulse = [](int ms) {
+        return ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(ms)) > 0;
+    };
+    bool pulse = false;
     for (;;) {
         if (self->led_override_enabled_.load(std::memory_order_relaxed)) {
             const bool blink = self->led_override_blink_.load(std::memory_order_relaxed);
-            if (blink) {
-                const bool phase = !self->led_override_phase_.load(std::memory_order_relaxed);
-                self->led_override_phase_.store(phase, std::memory_order_relaxed);
-                gpio_hold_dis((gpio_num_t)GPIO_NUM_3);
-                gpio_set_level(GPIO_NUM_3, phase ? 0 : 1);
-                gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-                vTaskDelay(pdMS_TO_TICKS(500));
-                continue;
-            }
-            gpio_hold_dis((gpio_num_t)GPIO_NUM_3);
-            gpio_set_level(GPIO_NUM_3, 1);
-            gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-            vTaskDelay(pdMS_TO_TICKS(500));
+            set_led(blink && !lit);
+            pulse = wait_pulse(500);
             continue;
         }
-
-        // Read-only. ChargeStatus is sampled by its own task; this loop's
-        // blink delays are 0.2-3 s and must not set the debounce cadence.
-        ChargeStatus::Snapshot snap{};
-        const bool has_status = self && self->charge_status_;
-        if (has_status) {
-            snap = self->charge_status_->Get();
-        }
-        gpio_hold_dis((gpio_num_t)GPIO_NUM_3);
-        if ((!has_status || (!snap.charging && !snap.full)) &&
-            self->led_activity_pulses_.load(std::memory_order_relaxed) > 0) {
-            self->led_activity_pulses_.fetch_sub(1, std::memory_order_relaxed);
-            gpio_set_level(GPIO_NUM_3, 0);
+        if (pulse) {
+            // 充满时指示灯常亮，用一次短暂熄灭表示录音边界。
+            const bool previous = lit;
+            set_led(!previous);
             vTaskDelay(pdMS_TO_TICKS(120));
-            gpio_set_level(GPIO_NUM_3, 1);
-            gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-            vTaskDelay(pdMS_TO_TICKS(180));
-        } else if (has_status && snap.full) {
-            gpio_set_level(GPIO_NUM_3, 0);
-            gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-            vTaskDelay(pdMS_TO_TICKS(500));
-        } else if (has_status && snap.charging) {
-            gpio_set_level(GPIO_NUM_3, 0);
-            vTaskDelay(pdMS_TO_TICKS(200));
-            gpio_set_level(GPIO_NUM_3, 1);
-            gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-            vTaskDelay(pdMS_TO_TICKS(2800));
+            set_led(previous);
+            vTaskDelay(pdMS_TO_TICKS(80));
+            pulse = wait_pulse(0);
+            continue;
+        }
+        const auto status = self->charge_status_ ? self->charge_status_->Get() : ChargeStatus::Snapshot{};
+        if (status.full) {
+            set_led(true);
+            pulse = wait_pulse(500);
+        } else if (status.charging) {
+            set_led(true);
+            pulse = wait_pulse(200);
+            if (!pulse) {
+                set_led(false);
+                pulse = wait_pulse(2800);
+            }
         } else {
-            gpio_set_level(GPIO_NUM_3, 1);
-            gpio_hold_en((gpio_num_t)GPIO_NUM_3);
-            // Nothing to show. In the low-power wait (battery only, so no
-            // charge state to follow) poll rarely: each pass wakes the chip.
-            vTaskDelay(pdMS_TO_TICKS(
-                self->low_power_cadence_.load(std::memory_order_relaxed) ? 2000 : 500));
+            set_led(false);
+            pulse = wait_pulse(self->low_power_cadence_.load(std::memory_order_relaxed) ? 2000 : 500);
         }
     }
 }
@@ -147,11 +137,10 @@ void BoardPowerBsp::VbatPowerOff() {
 void BoardPowerBsp::SetFactoryLedOverride(bool enabled, bool blink) {
     led_override_enabled_.store(enabled, std::memory_order_relaxed);
     led_override_blink_.store(blink, std::memory_order_relaxed);
-    led_override_phase_.store(false, std::memory_order_relaxed);
 }
 
 void BoardPowerBsp::FlashActivityLed() {
-    led_activity_pulses_.store(1, std::memory_order_relaxed);
+    if (led_task_) xTaskNotifyGive(led_task_);
 }
 
 void BoardPowerBsp::PrepareForDeepSleep() {

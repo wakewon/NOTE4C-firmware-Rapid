@@ -5,6 +5,28 @@
 
 namespace ssd2683_fast_bw {
 
+enum class MenuFrame : uint8_t { Outside, Entry, Navigation };
+
+// Coalesce menu navigation while the framebuffer can still change. An isolated
+// key settles quickly; a burst follows the typist's cadence with a bounded wait.
+struct MenuRefreshWindow {
+    int64_t first = 0, last = 0, deadline = 0;
+    void Note(int64_t now) {
+        const auto gap = now - last;
+        if (!deadline || gap > 260000) first = now;
+        int64_t quiet = 110000;
+        if (deadline && gap <= 260000)
+            quiet = gap < 100000 ? 140000 : (gap > 200000 ? 240000 : gap + 40000);
+        last = now;
+        deadline = now + quiet < first + 500000 ? now + quiet : first + 500000;
+    }
+};
+
+// Each of the four pixels in a packed byte has its low bit set for red or white.
+constexpr bool MenuNeedsPreflash(bool entering, bool glass_known, uint8_t glass_colors) {
+    return entering && (!glass_known || (glass_colors & 0x55) != 0);
+}
+
 enum class RecoveryMode : uint8_t {
     Quality,
     DeferredInteraction,

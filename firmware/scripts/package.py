@@ -9,7 +9,7 @@ already cost one debugging session here: the merged image was nine commits
 behind and the fast-refresh ladder appeared to be "missing".
 
 So this script always does both, and then refuses to declare success unless the
-application inside the merged image carries the same build stamp as the
+application inside the merged image is byte-for-byte identical to the
 standalone one.
 
     python3 firmware/scripts/package.py
@@ -20,6 +20,7 @@ standalone one.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 import subprocess
@@ -33,10 +34,12 @@ from espimage import (  # noqa: E402
     BUILD,
     FIRMWARE,
     app_build_stamp,
+    application_matches_merged,
     find_idf,
     find_idf_tools,
     human_size,
     idf_env_prefix,
+    read_partition_table,
 )
 
 MERGED = BUILD / "merged-binary.bin"
@@ -157,7 +160,11 @@ def main() -> int:
     print(f"  {MERGED.name:<20} {human_size(MERGED.stat().st_size):>9}   app built {merged_stamp.built}")
 
     # The whole point of this script.
-    if app_stamp.built != merged_stamp.built:
+    app_partition = read_partition_table().get("ota_0")
+    if not app_partition:
+        print("\nno ota_0 application partition in the build", file=sys.stderr)
+        return 1
+    if not application_matches_merged(APP, MERGED, app_partition.offset):
         print(
             f"\nthe merged image carries a different application than the standalone one\n"
             f"  {APP.name}:    {app_stamp.built}\n"
@@ -166,11 +173,12 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print("  both images carry the same application ✓")
+    digest = hashlib.sha256(APP.read_bytes()).hexdigest()
+    print(f"  both images carry the same application (byte-for-byte) ✓\n  app SHA-256: {digest}")
 
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
-        tag = f"{app_stamp.version}-{app_stamp.date.replace(' ', '')}-{app_stamp.time.replace(':', '')}"
+        tag = f"{app_stamp.version}-{app_stamp.date.replace(' ', '')}-{app_stamp.time.replace(':', '')}-{digest[:12]}"
         for src, kind in ((MERGED, "merged"), (APP, "app")):
             dest = args.out / f"{app_stamp.project}-{tag}-{kind}.bin"
             shutil.copy2(src, dest)

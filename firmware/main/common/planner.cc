@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 
 namespace planner {
 namespace {
@@ -18,6 +19,13 @@ int Pack(year_month_day date) {
 
 bool ValidDate(int date) {
     return date >= 10101 && date <= 99991231 && Unpack(date).ok();
+}
+
+int Today() {
+    const time_t now = time(nullptr);
+    struct tm local{};
+    if (now < 1577836800 || !localtime_r(&now, &local)) return 0;
+    return (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
 }
 
 int DaysInMonth(int year_value, int month_value) {

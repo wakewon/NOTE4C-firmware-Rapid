@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+class AudioCodec;
+
 namespace reminder {
 // How a due reminder is announced. The on-screen notice is shown in every mode.
 // Voice plays the synthesized clip when one is cached and the chime otherwise;
@@ -18,6 +20,8 @@ void SetVolume(int percent);   // persisted; one of kVolumeLevels
 // Plays the chime once at the current volume, as a sample for the settings
 // page. Returns false if the speaker is in use or the mode is Silent.
 bool Preview();
+// 录音任务持有音频设备期间同步播放，返回是否启用过功放，以便清理麦克风队列。
+bool PlayRecordingTone(AudioCodec& codec, bool start);
 void Tick(bool station_connected, bool local_service);
 int NextWakeSeconds(bool wifi_enabled);
 bool WantsCacheConnection();

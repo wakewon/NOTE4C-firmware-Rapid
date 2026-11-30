@@ -61,6 +61,7 @@ struct ButtonEvent {
         kBootLongPress,
     };
     Type type;
+    int64_t released_us = 0;
 };
 
 /**

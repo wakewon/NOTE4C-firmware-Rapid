@@ -24,6 +24,7 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 .item{flex:1;min-width:0}.item strong{display:block;overflow-wrap:anywhere}
 .done strong{color:#6f685f;text-decoration:line-through}.task button{padding:4px 8px;font-size:14px}
 #status{min-height:1.5em;color:#852820;font-size:14px}footer{margin-top:25px;border-top:1px solid #d2cabd;padding-top:12px}
+#history{margin-top:14px}#history summary{padding:8px 0;font-weight:600;cursor:pointer}
 #clock-state{margin:6px 0;font-variant-numeric:tabular-nums}
 </style></head><body><main>
 <header><h1>日程手册</h1><nav aria-label="设备管理"><a href="/">设备首页</a><a href="/gallery">相册传图</a></nav></header>
@@ -37,13 +38,34 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 <div class="actions"><button id="save" class="primary" type="submit" disabled>保存事项</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
 <div class="summary"><h2>全部事项</h2><button id="reload">刷新</button></div>
 <p id="status" role="status" aria-live="polite"></p><div id="tasks"></div>
+<details id="history" hidden><summary id="history-label"></summary><div id="older"></div></details>
 <footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
 <label>时区<select id="zone"></select></label>
 <div class="actions"><button id="save-zone" type="button">保存时区</button></div>
 <small>设备联网后自动校准时间，无需手动设置。时区为固定偏移，不随夏令时切换。</small></footer>
+<footer><h2>Outlook 日历</h2><p><a href="/calendar">打开 Outlook 日历编辑器</a></p>
+<p>进入「设置 → 日程 → Outlook 日历」登录或同步。设备通过 Wi-Fi 自动读取日历。</p>
+<details><summary>账号配置</summary><p>打开「设置 → 网络 → 语音配置热点」，连接热点后从本页保存 Microsoft Entra 应用 ID。</p>
+<label>公共客户端应用 ID<input id="outlook-id" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" maxlength="36"></label>
+<div class="actions"><button id="outlook-save">保存应用 ID</button><button id="outlook-forget">解除绑定</button></div>
+<p id="outlook-result" role="status"></p></details></footer>
 </main><script>
 'use strict';
 const el=id=>document.getElementById(id);
+async function configureOutlook(op){
+  if(op==='forget'&&!confirm('解除本机的 Outlook 绑定并清除已下载的日历？'))return;
+  const msg=el('outlook-result'), headers={'X-Note4c-Outlook':'1'};
+  try{
+    let r=await fetch('/api/outlook',{headers,cache:'no-store'}), data=await r.json();
+    if(!r.ok)throw Error(data.error);
+    r=await fetch('/api/outlook',{method:'POST',headers:{...headers,'Content-Type':'application/json','X-Note4c-CSRF':data.csrf},
+      body:JSON.stringify({op,client_id:el('outlook-id').value.trim()})});
+    data=await r.json();if(!r.ok)throw Error(data.error);
+    msg.textContent=op==='forget'?'已解除绑定':'已保存。退出热点后，在设备日程设置中登录。';
+  }catch(e){msg.textContent=e.message}
+}
+el('outlook-save').onclick=()=>configureOutlook('client');
+el('outlook-forget').onclick=()=>configureOutlook('forget');
 let revision=null, editId=0, editRevision=0, editDone=false, busy=false, draftChanged=false, offset=480;
 const ZONES={'-720':'','-660':'','-600':'夏威夷','-570':'','-540':'阿拉斯加','-480':'洛杉矶 冬令','-420':'丹佛 冬令','-360':'芝加哥 冬令','-300':'纽约 冬令','-240':'纽约 夏令','-210':'','-180':'圣保罗','-120':'','-60':'','0':'伦敦 冬令','60':'巴黎 冬令','120':'巴黎 夏令','180':'莫斯科','210':'德黑兰','240':'迪拜','270':'喀布尔','300':'卡拉奇','330':'印度','345':'加德满都','360':'达卡','390':'仰光','420':'曼谷 雅加达','480':'北京 台北 新加坡','525':'','540':'东京 首尔','570':'阿德莱德','600':'悉尼 标准','630':'','660':'','720':'奥克兰 标准','765':'','780':'','840':''};
 function zoneLabel(m){const a=Math.abs(m);return 'UTC'+(m<0?'-':'+')+String(Math.floor(a/60)).padStart(2,'0')+':'+String(a%60).padStart(2,'0')}
@@ -80,8 +102,9 @@ function edit(item){
   el('end-time').value=item.end_date?timeText(item.end_minutes):'';updateInterval();
   el('cancel').hidden=false;el('title').focus();
 }
-function render(tasks){
+function render(tasks,cutoff){
   const list=el('tasks');list.replaceChildren();
+  const older=el('older'), history=el('history');older.replaceChildren();history.hidden=true;
   if(!tasks.length){list.textContent='还没有待办。';return}
   for(const item of tasks){
     const row=document.createElement('div');row.className=item.done?'task done':'task';
@@ -98,8 +121,12 @@ function render(tasks){
     const change=document.createElement('button');change.textContent='编辑';change.onclick=()=>edit(item);
     const remove=document.createElement('button');remove.textContent='删除';
     remove.onclick=()=>{if(!busy && confirm('删除「'+item.title+'」？'))mutate({op:'remove',id:item.id,revision})};
-    row.append(check,body,change,remove);list.append(row);
+    row.append(check,body,change,remove);
+    const folded = item.done && item.completed_date > 0 && item.completed_date <= cutoff;
+    (folded ? older : list).append(row);
   }
+  history.hidden = older.childElementCount === 0;
+  el('history-label').textContent='三天前及更早完成（'+older.childElementCount+'）';
 }
 async function load(){
   const res=await fetch('/api/tasks',{cache:'no-store'});
@@ -107,7 +134,7 @@ async function load(){
   const data=await res.json();revision=data.revision;
   if(data.utc_offset!==offset){offset=data.utc_offset;if(!editId&&!draftChanged)resetEditor()}
   showClock(data.epoch);
-  render(data.tasks);el('save').disabled=false;
+  render(data.tasks,data.fold_cutoff);el('save').disabled=false;
   return data.tasks;
 }
 async function mutate(command){

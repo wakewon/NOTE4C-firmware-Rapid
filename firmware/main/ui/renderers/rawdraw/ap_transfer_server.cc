@@ -9,6 +9,9 @@
 #include "common/planner.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
+#include "common/outlook_sync.h"
+#include "common/calendar_bulletin.h"
+#include <ctime>
 #include "settings.h"
 #include "wifi_manager.h"
 
@@ -263,6 +266,7 @@ bool ApTransferServer::StartLan(const std::string& ip_address) {
         return false;
     }
     running_ = true;
+    outlook::OpenEditorSession(true);
     ready_mode_.store(TransferMode::kLan, std::memory_order_release);
     NotifyState(kApStarted, ap_ip_);
     return true;
@@ -338,6 +342,7 @@ void ApTransferServer::Stop() {
     if (httpd_handle_t server = std::exchange(server_, nullptr)) {
         httpd_stop(server);
     }
+    outlook::OpenEditorSession(false);
     memset(voice_csrf_, 0, sizeof(voice_csrf_));
     voice_config_until_us_ = 0;
 
@@ -547,6 +552,13 @@ bool ApTransferServer::StartHttpServer() {
         {.uri="/voice/",     .method=HTTP_HEAD,   .handler=VoicePageHandler,   .user_ctx=this},
         {.uri="/api/voice/settings", .method=HTTP_GET, .handler=VoiceConfigHandler, .user_ctx=this},
         {.uri="/api/voice/settings", .method=HTTP_POST,.handler=VoiceConfigHandler, .user_ctx=this},
+        {.uri="/calendar", .method=HTTP_GET, .handler=OutlookPageHandler, .user_ctx=this},
+        {.uri="/api/calendar/bulletin", .method=HTTP_GET, .handler=CalendarBulletinHandler, .user_ctx=this},
+        {.uri="/api/calendar/bulletin", .method=HTTP_POST, .handler=CalendarBulletinHandler, .user_ctx=this},
+        {.uri="/api/outlook/events", .method=HTTP_GET, .handler=OutlookEventsHandler, .user_ctx=this},
+        {.uri="/api/outlook/events", .method=HTTP_POST, .handler=OutlookEventsHandler, .user_ctx=this},
+        {.uri="/api/outlook", .method=HTTP_GET, .handler=OutlookConfigHandler, .user_ctx=this},
+        {.uri="/api/outlook", .method=HTTP_POST,.handler=OutlookConfigHandler, .user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_GET,    .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_POST,   .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/upload",     .method=HTTP_POST,   .handler=UploadHandler,      .user_ctx=this},
@@ -666,25 +678,111 @@ esp_err_t ApTransferServer::VoicePageHandler(httpd_req_t* req) {
     return SendPage(req, page, sizeof(page) - 1);
 }
 
+bool ApTransferServer::AllowHotspotConfig(httpd_req_t* req, const char* header) {
+    if (!IsApMode() || !IsVoiceHotspotRequest(req) || !VoiceHeaderIs(req,header,"1") ||
+        esp_timer_get_time() >= voice_config_until_us_) return false;
+    const bool origin = httpd_req_get_hdr_value_len(req,"Origin") != 0;
+    if ((origin || req->method == HTTP_POST) &&
+        !VoiceHeaderIs(req,"Origin","http://192.168.4.1") &&
+        !VoiceHeaderIs(req,"Origin","http://192.168.4.1:80")) return false;
+    return req->method != HTTP_POST ||
+        (voice_csrf_[0] && VoiceHeaderIs(req,"X-Note4c-CSRF",voice_csrf_));
+}
+
+esp_err_t ApTransferServer::OutlookPageHandler(httpd_req_t* req) {
+    static constexpr char page[] =
+#include "outlook_web.inc"
+    ;
+    httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
+    return SendPage(req,page,sizeof(page)-1);
+}
+
+bool ApTransferServer::AllowCalendarEditor(httpd_req_t* req) {
+    char pin[12]{};
+    const auto& ip=GetApIp();
+    if (!IsLanMode() || (!VoiceHeaderIs(req,"Host",ip.c_str()) && !VoiceHeaderIs(req,"Host",(ip+":80").c_str())) ||
+        ((req->method==HTTP_POST || httpd_req_get_hdr_value_len(req,"Origin")) &&
+         !VoiceHeaderIs(req,"Origin",("http://"+ip).c_str()) &&
+         !VoiceHeaderIs(req,"Origin",("http://"+ip+":80").c_str()))) {
+        VoiceReply(req,"403 Forbidden",R"({"error":"请使用设备显示的局域网地址"})");return false;
+    }
+    if(httpd_req_get_hdr_value_str(req,"X-Calendar-Pin",pin,sizeof(pin)) || !outlook::AllowEditor(pin)){
+        VoiceReply(req,"403 Forbidden",R"({"error":"请输入设备网页管理页面的编辑码，连续输错请重新打开网页管理"})");return false;
+    }
+    return true;
+}
+esp_err_t ApTransferServer::CalendarBulletinHandler(httpd_req_t* req){
+    auto* self=static_cast<ApTransferServer*>(req->user_ctx);
+    if(!self || !self->AllowCalendarEditor(req))return ESP_OK;
+    const auto now=time(nullptr);
+    if(req->method==HTTP_POST) {
+        if(!VoiceHeaderIs(req,"Content-Type","application/json"))
+            return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
+        std::unique_ptr<cJSON,decltype(&cJSON_Delete)> body(ReadJsonBody(req,1024,true),cJSON_Delete);
+        const auto* text=cJSON_GetObjectItemCaseSensitive(body.get(),"text");
+        const auto* ttl=cJSON_GetObjectItemCaseSensitive(body.get(),"ttl_minutes");
+        if(!cJSON_IsString(text) || (ttl && (!cJSON_IsNumber(ttl) || ttl->valuedouble!=ttl->valueint)) ||
+           !bulletin::Publish(text->valuestring,ttl?ttl->valueint:60,now))
+            return VoiceReply(req,"400 Bad Request",R"({"error":"请检查设备时间、资讯文本（最多120字节）及有效期（1–1440分钟）"})");
+    }
+    auto current=bulletin::Current(now);
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> row(cJSON_CreateObject(),cJSON_Delete);
+    if(!row || !cJSON_AddStringToObject(row.get(),"text",current.text.c_str()) ||
+       !cJSON_AddNumberToObject(row.get(),"received",current.received) ||
+       !cJSON_AddNumberToObject(row.get(),"expires",current.expires))
+        return VoiceReply(req,"503 Service Unavailable",R"({"error":"内存不足"})");
+    std::unique_ptr<char,decltype(&cJSON_free)> json(cJSON_PrintUnformatted(row.get()),cJSON_free);
+    if(!json)return VoiceReply(req,"503 Service Unavailable",R"({"error":"内存不足"})");
+    return VoiceReply(req,"200 OK",json.get());
+}
+
+esp_err_t ApTransferServer::OutlookEventsHandler(httpd_req_t* req) {
+    auto* self=static_cast<ApTransferServer*>(req->user_ctx);
+    if(!self || !self->AllowCalendarEditor(req))return ESP_OK;
+    if (req->method==HTTP_GET) {
+        const auto data=outlook::EditorState(httpd_req_get_url_query_len(req)==0);
+        if (data.empty()) return VoiceReply(req,"503 Service Unavailable",R"({"error":"缓存读取失败"})");
+        return VoiceReply(req,"200 OK",data.c_str());
+    }
+    if (!VoiceHeaderIs(req,"Content-Type","application/json"))
+        return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> body(ReadJsonBody(req,96*1024,true),cJSON_Delete);
+    if (!cJSON_IsObject(body.get())) return VoiceReply(req,"400 Bad Request",R"({"error":"请求无效"})");
+    std::unique_ptr<char,decltype(&cJSON_free)> json(cJSON_PrintUnformatted(body.get()),cJSON_free);
+    std::string error;
+    if (!json) return VoiceReply(req,"503 Service Unavailable",R"({"error":"内存不足"})");
+    if (!outlook::Submit(json.get(),error)) {
+        // All validation errors are local fixed messages.
+        return VoiceReply(req,"409 Conflict",("{\"error\":\""+error+"\"}").c_str());
+    }
+    return VoiceReply(req,"202 Accepted",R"({"accepted":true})");
+}
+
+esp_err_t ApTransferServer::OutlookConfigHandler(httpd_req_t* req) {
+    auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (!self || !self->AllowHotspotConfig(req,"X-Note4c-Outlook"))
+        return VoiceReply(req,"403 Forbidden",R"({"error":"请重新打开配置热点并从设备地址进入日程页"})");
+    if (req->method == HTTP_GET) {
+        std::string json = std::string(R"({"csrf":")") + self->voice_csrf_ + R"("})";
+        return VoiceReply(req,"200 OK",json.c_str());
+    }
+    if (!VoiceHeaderIs(req,"Content-Type","application/json"))
+        return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req,256,true),cJSON_Delete);
+    const char* op = VoiceString(body.get(),"op");
+    const char* id = VoiceString(body.get(),"client_id");
+    if (op && !strcmp(op,"forget")) {
+        if (!outlook::Forget()) return VoiceReply(req,"409 Conflict",R"({"error":"请在同步结束后重试解除绑定"})");
+    } else if (!op || strcmp(op,"client") || !id || !outlook::SetClient(id)) {
+        return VoiceReply(req,"400 Bad Request",R"({"error":"请检查应用 ID，已绑定的设备须先解除绑定"})");
+    }
+    return VoiceReply(req,"200 OK",R"({"ok":true})");
+}
+
 esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     auto* self = static_cast<ApTransferServer*>(req->user_ctx);
-    if (!self || !self->IsApMode() || !IsVoiceHotspotRequest(req) ||
-        !VoiceHeaderIs(req, "X-Note4c-Voice", "1")) {
-        return VoiceReply(req, "403 Forbidden", R"({"error":"请连接设备的语音配置热点"})");
-    }
-    if (esp_timer_get_time() >= self->voice_config_until_us_) {
-        return VoiceReply(req, "403 Forbidden", R"({"error":"配置窗口已到期，请退出并重新开启设备热点"})");
-    }
-    const bool has_origin = httpd_req_get_hdr_value_len(req, "Origin") != 0;
-    if ((has_origin || req->method == HTTP_POST) &&
-        !VoiceHeaderIs(req, "Origin", "http://192.168.4.1") &&
-        !VoiceHeaderIs(req, "Origin", "http://192.168.4.1:80")) {
-        return VoiceReply(req, "403 Forbidden", R"({"error":"请从设备地址打开本页"})");
-    }
-    if (req->method == HTTP_POST &&
-        (!self->voice_csrf_[0] || !VoiceHeaderIs(req, "X-Note4c-CSRF", self->voice_csrf_))) {
-        return VoiceReply(req, "403 Forbidden", R"({"error":"会话已变更，请刷新页面"})");
-    }
+    if (!self || !self->AllowHotspotConfig(req,"X-Note4c-Voice"))
+        return VoiceReply(req,"403 Forbidden",R"({"error":"请连接设备配置热点并刷新页面，超时请重新开启热点"})");
 
     voice::ProviderConfig old;
     std::string error;
@@ -800,10 +898,11 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         const time_t now = time(nullptr);
         const long long epoch = now >= 1577836800 ? static_cast<long long>(now) : 0;
         char prefix[112];
-        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"tasks\":[",
-                 static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch);
+        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"fold_cutoff\":%d,\"tasks\":[",
+                 static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch,
+                 planner::AddDays(planner::Today(), -3));
         std::string response(prefix);
-        char fields[150];
+        char fields[180];
         char escaped[2 * planner::kMaxTitleBytes + 8];
         bool first = true;
         for (const auto& task : tasks) {
@@ -812,9 +911,9 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
             cJSON_Delete(title);
             if (!encoded) return reply("500 Internal Server Error", R"({"error":"内存不足"})");
             snprintf(fields, sizeof(fields),
-                     "%s{\"id\":%lu,\"date\":%d,\"minutes\":%d,\"end_date\":%d,\"end_minutes\":%d,\"done\":%s,\"title\":",
+                     "%s{\"id\":%lu,\"date\":%d,\"minutes\":%d,\"end_date\":%d,\"end_minutes\":%d,\"done\":%s,\"completed_date\":%d,\"title\":",
                      first ? "" : ",", static_cast<unsigned long>(task.id), task.date, task.minutes,
-                     task.end_date, task.end_minutes, task.done ? "true" : "false");
+                     task.end_date, task.end_minutes, task.done ? "true" : "false", task.completed_date);
             response += fields;
             response += escaped;
             response += '}';

@@ -7,6 +7,8 @@
 
 namespace planner {
 
+enum class ItemKind { Todo, Calendar, Holiday, Checklist };
+
 // Dates are local civil dates (YYYYMMDD). -1 is an all-day task.
 struct Task {
     uint32_t id = 0;
@@ -18,12 +20,15 @@ struct Task {
     int end_date = 0;          // Local date and minute of the exclusive interval end.
     int end_minutes = -1;      // No end date/time for a point reminder or all-day task.
     bool reminded = false;
+    ItemKind kind = ItemKind::Todo;  // Calendar rows exist only in the display snapshot.
+    int completed_date = 0;  // Local civil day the task was checked, zero if unknown.
 };
 
 constexpr size_t kMaxTasks = 96;
 constexpr size_t kMaxTitleBytes = 120;
 constexpr size_t kMaxMemoTasks = 4;
 bool ValidDate(int date);
+int Today();  // Device civil date, zero until the clock is set.
 int DaysInMonth(int year, int month);
 int Weekday(int date);  // Monday = 0
 int MondayOfWeek(int date);
@@ -45,6 +50,7 @@ enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
 
 // expected_revision protects a browser edit from overwriting intervening
 // changes on another phone or the device itself.
+Result MaintainCompleted(int today);
 Result ChangeTask(Operation operation, const Task& task, uint32_t expected_revision);
 Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks);
 // Marks every listed task done in one commit, or none. Each entry must still

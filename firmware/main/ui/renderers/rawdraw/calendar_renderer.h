@@ -14,10 +14,13 @@ public:
 
     bool ReturnToToday();
     bool TasksChanged() const;
+    bool BulletinChanged() const;
+    int64_t BoardDeadline() const { return board_deadline_; }
+    bool DateModeExpired() const;
+    bool BrowsingDates() const { return date_mode_until_us_ != 0; }
     void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
     // Shows `date` (0 or today = follow the clock, negative = stay where the
-    // view is) with a one-line message in
-    // place of the key hints until the next key press. Used when a voice
+    // view is) with a one-line notice until the next key press. Used when a voice
     // memo finishes: the planner is where its result is visible.
     void ShowResult(int date, const std::string& notice, bool is_error);
     bool HasResult() const { return !result_notice_.empty(); }
@@ -29,7 +32,15 @@ private:
     PlannerView view_ = PlannerView::Day;
     // Zero follows the local clock, including midnight rollover.
     int browse_date_ = 0;
+    int64_t date_mode_until_us_ = 0;
     uint32_t selected_id_ = 0;
+    planner::ItemKind selected_kind_ = planner::ItemKind::Todo;
+    uint32_t bulletin_revision_=0;
+    int64_t board_deadline_=0, manual_board_until_=0;
+    uint32_t almanac_revision_ = 0;
+    uint32_t calendar_revision_ = 0;
+    int calendar_offset_ = 0;
+    bool calendar_failed_ = false;
     uint32_t revision_ = 0;
     bool loaded_ = false;
     bool read_failed_ = false;

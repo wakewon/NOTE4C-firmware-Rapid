@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common/planner.h"
+#include "rawdraw/rawdraw.h"
+#include "common/calendar_bulletin.h"
 
 #include <cstdint>
 #include <string>
@@ -19,9 +21,7 @@ struct DeviceIndicators {
     bool network_alert = false;  // Wi-Fi is on but the last connection failed
 };
 
-// Every footer is one black band with the same key chips, so a key reads the
-// same way on every page: 上下 move, BOOT confirms, 长按上 goes back,
-// 长按下 opens the desktop menu, 按住 BOOT talks.
+// Key chips for the help page and time-sensitive notices.
 using KeyHints = std::vector<std::pair<std::string, std::string>>;
 constexpr int kFooterTop = 272;
 void DrawFooterHints(uint8_t* fb, int width, int height, const KeyHints& hints);
@@ -36,16 +36,37 @@ void DrawHeaderAlerts(uint8_t* fb, int width, int height, int center_x, int top,
 
 enum class PlannerView : uint8_t { Day, Week, Month };
 
+// Offline date context, independent of tasks. The compact context band can
+// later take a weather snapshot without changing the checklist's layout.
+struct PlannerDayInfo {
+    std::string lunar;
+    std::string seasonal;
+    bool occasion = false;
+};
+PlannerDayInfo DescribePlannerDay(int date);
+
+std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
+                                                    const std::vector<planner::Task>& tasks);
+
+struct BoardFrame {
+    int64_t now=0;
+    bulletin::Message live;
+    bool manual_focus=true;
+    int offset_minutes=0;
+};
 // Dates use YYYYMMDD. A zero date displays the clock setup screen. Tasks are
-// sorted by the store. A nonnegative selection indexes the viewed day's tasks.
-// A notice replaces the key hints: an error ("!") or a result (a tick).
+// sorted by the store. A nonnegative selection indexes the items in the visible period.
+// A temporary result or error reserves a band below the content.
 void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view,
                  int date, int today, const std::vector<planner::Task>& tasks,
                  int selected_task = -1, const std::string& notice = {},
-                 bool notice_is_error = true, const DeviceIndicators& indicators = {});
+                 bool notice_is_error = true, const DeviceIndicators& indicators = {},
+                 bool browsing_dates = false, const BoardFrame& board = {});
 
-enum class DesktopMenuItem { Planner, Gallery, Web, Settings, Voice };
-constexpr int kDesktopMenuCount = 5;
+enum class DesktopMenuItem { Planner, Gallery, Web, Settings, Voice, Help };
+constexpr int kDesktopMenuCount = static_cast<int>(DesktopMenuItem::Help) + 1;
+constexpr int kHelpPageCount = 3;
+void DrawKeyHelp(uint8_t* fb, int width, int height, int page, const DeviceIndicators& indicators);
 constexpr DesktopMenuItem MoveDesktopCursor(DesktopMenuItem from, int direction) {
     return static_cast<DesktopMenuItem>((static_cast<int>(from) + direction + kDesktopMenuCount) % kDesktopMenuCount);
 }

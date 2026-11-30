@@ -23,7 +23,8 @@ constexpr const char* kSlots[] = {PLANNER_DIRECTORY "/planner-a.idx", PLANNER_DI
 constexpr uint32_t kMagic = 0x314e4c50;  // PLN1, little-endian
 constexpr uint32_t kVoiceMagic = 0x324e4c50;  // PLN2 adds the source memo ID.
 constexpr uint32_t kIntervalMagic = 0x334e4c50;  // PLN3 adds end time and a delivery flag.
-constexpr size_t kMaxBytes = 16 + kMaxTasks * (22 + kMaxTitleBytes);
+constexpr uint32_t kCompletedMagic = 0x344e4c50;  // PLN4 adds the civil completion day.
+constexpr size_t kMaxBytes = 16 + kMaxTasks * (26 + kMaxTitleBytes);
 struct Snapshot {
     uint32_t revision = 0;
     std::vector<Task> tasks;
@@ -79,29 +80,35 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
     const uint8_t* tail = end;
     if (Checksum(pos, size - 4) != Take(tail, 4)) return SlotState::Damaged;
     const auto magic = Take(pos, 4);
-    if (magic != kMagic && magic != kVoiceMagic && magic != kIntervalMagic) return SlotState::Damaged;
+    const bool interval = magic == kIntervalMagic || magic == kCompletedMagic;
+    if (magic != kMagic && magic != kVoiceMagic && !interval) return SlotState::Damaged;
     snapshot.revision = Take(pos, 4);
     const size_t count = Take(pos, 2);
     if (!snapshot.revision || count > kMaxTasks) return SlotState::Damaged;
     snapshot.tasks.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        const int fixed_bytes = magic == kIntervalMagic ? 22 : (magic == kVoiceMagic ? 16 : 12);
+        const int fixed_bytes = magic == kCompletedMagic ? 26 : interval ? 22 : magic == kVoiceMagic ? 16 : 12;
         if (end - pos < fixed_bytes) return SlotState::Damaged;
         Task task;
         task.id = Take(pos, 4);
         if (magic != kMagic) task.source_memo = Take(pos, 4);
         const uint32_t date = Take(pos, 4);
         task.minutes = int(Take(pos, 2)) - 1;
-        if (magic == kIntervalMagic) {
+        if (interval) {
             const uint32_t end_date = Take(pos, 4);
             if (end_date > 99991231) return SlotState::Damaged;
             task.end_date = static_cast<int>(end_date);
             task.end_minutes = int(Take(pos, 2)) - 1;
         }
+        if (magic == kCompletedMagic) {
+            const auto completed = Take(pos, 4);
+            if (completed > 99991231 || (completed && !ValidDate(completed))) return SlotState::Damaged;
+            task.completed_date = static_cast<int>(completed);
+        }
         const unsigned flags = Take(pos, 1);
         const size_t length = Take(pos, 1);
         if (!task.id || task.id > snapshot.revision || date > 99991231 ||
-            flags > (magic == kIntervalMagic ? 3u : 1u) ||
+            flags > (interval ? 3u : 1u) || (task.completed_date && !(flags & 1)) ||
             length > size_t(end - pos) || length > kMaxTitleBytes) return SlotState::Damaged;
         task.date = int(date);
         task.done = flags & 1;
@@ -140,9 +147,11 @@ bool Save(const Snapshot& snapshot) {
     std::vector<uint8_t> data;
     const bool has_voice = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.source_memo != 0; });
-    const bool extended = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+    const bool dated = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+        [](const Task& t) { return t.completed_date != 0; });
+    const bool extended = dated || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.end_date || t.reminded; });
-    Put(data, extended ? kIntervalMagic : (has_voice ? kVoiceMagic : kMagic), 4);
+    Put(data, dated ? kCompletedMagic : extended ? kIntervalMagic : (has_voice ? kVoiceMagic : kMagic), 4);
     Put(data, snapshot.revision, 4);
     Put(data, snapshot.tasks.size(), 2);
     for (const Task& task : snapshot.tasks) {
@@ -154,6 +163,7 @@ bool Save(const Snapshot& snapshot) {
             Put(data, task.end_date, 4);
             Put(data, task.end_minutes + 1, 2);
         }
+        if (dated) Put(data, task.completed_date, 4);
         Put(data, unsigned(task.done) | (unsigned(task.reminded) << 1), 1);
         Put(data, task.title.size(), 1);
         data.insert(data.end(), task.title.begin(), task.title.end());
@@ -212,6 +222,7 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
         next.tasks.push_back(task);
         next.tasks.back().id = next.revision;
         next.tasks.back().reminded = false;
+        next.tasks.back().completed_date = task.done ? Today() : 0;
     } else {
         auto it = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.id == task.id; });
         if (it == next.tasks.end()) return Result::Missing;
@@ -220,11 +231,14 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
         } else if (op == Operation::Check) {
             if (it->done == task.done) return Result::Saved;
             it->done = task.done;
+            it->completed_date = task.done ? Today() : 0;
         } else {
             if (SameReminder(*it, task) && it->done == task.done) return Result::Saved;
             const uint32_t source = it->source_memo;
             const bool reminded = it->reminded && it->date == task.date && it->minutes == task.minutes;
+            const int completed = !task.done ? 0 : it->done ? it->completed_date : Today();
             *it = task;
+            it->completed_date = completed;
             it->source_memo = source;
             it->reminded = reminded;
         }
@@ -271,6 +285,7 @@ Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks) {
         added.source_memo = source_memo;
         added.id = ++next.revision;
         added.done = added.reminded = false;
+        added.completed_date = 0;
     }
     return Install(next);
 }
@@ -286,11 +301,37 @@ Result CompleteTasks(const std::vector<Task>& expected) {
             [&](const Task& t) { return t.id == want.id; });
         if (it == next.tasks.end()) return Result::Missing;
         if (!SameReminder(*it, want)) return Result::Conflict;
-        changed |= !it->done;
-        it->done = true;
+        if (!it->done) {
+            changed = true;
+            it->done = true;
+            it->completed_date = Today();
+        }
     }
     if (!changed) return Result::Saved;
     if (current.revision == UINT32_MAX) return Result::StorageError;
+    ++next.revision;
+    return Install(next);
+}
+
+Result MaintainCompleted(int today) {
+    if (today < 20200101 || !ValidDate(today)) return Result::Invalid;
+    std::lock_guard lock(mutex);
+    if (!Load()) return Result::StorageError;
+    const int cutoff = AddMonths(today, -1);
+    const auto expired = [cutoff](const Task& t) {
+        return t.done && t.completed_date && t.completed_date < cutoff &&
+               !IntersectsDates(t, cutoff, 99991231);
+    };
+    const auto undated = [](const Task& t) { return t.done && !t.completed_date; };
+    if (std::none_of(current.tasks.begin(), current.tasks.end(), [&](const Task& t) {
+            return expired(t) || undated(t);
+        })) return Result::Saved;
+    if (current.revision == UINT32_MAX) return Result::StorageError;
+    Snapshot next = current;
+    std::erase_if(next.tasks, expired);
+    // Older formats never recorded completion. Start their retention on migration.
+    for (auto& t : next.tasks)
+        if (undated(t)) t.completed_date = today;
     ++next.revision;
     return Install(next);
 }

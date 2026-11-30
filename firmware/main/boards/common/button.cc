@@ -67,6 +67,14 @@ void Button::OnPressUp(std::function<void()> callback) {
     }, this);
 }
 
+void Button::OnPressEnd(std::function<void()> callback) {
+    if (!button_handle_) return;
+    on_press_end_ = std::move(callback);
+    iot_button_register_cb(button_handle_, BUTTON_PRESS_END, nullptr, [](void*, void* data) {
+        static_cast<Button*>(data)->on_press_end_();
+    }, this);
+}
+
 void Button::OnLongPress(std::function<void()> callback) {
     if (button_handle_ == nullptr) {
         return;

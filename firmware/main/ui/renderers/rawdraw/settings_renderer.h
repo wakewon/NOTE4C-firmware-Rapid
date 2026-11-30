@@ -182,6 +182,9 @@ public:
                        const std::string& status_text,
                        int state);
     void HideOtaDialog() { showing_ota_dialog_ = false; needs_full_refresh_ = true; }
+    bool ConfirmingFirmwareInstall() const {
+        return showing_ota_dialog_ && showing_ota_confirm_dialog_ && ota_confirm_selected_ == 0;
+    }
     bool IsOtaDialogShowing() const { return showing_ota_dialog_; }
     void SetOtaDialogHandler(std::function<void(int, bool, bool)> handler) {
         ota_dialog_handler_ = std::move(handler);
@@ -191,11 +194,7 @@ private:
     // Layout computed from Style constants
     int CalcItemHeight(const SettingsItemDef& item) const;
     int CalcTotalContentHeight() const;
-    int GetFirstSelectableIndex() const;
-    int GetLastSelectableIndex() const;
-    int FindPrevSelectable(int index) const;
-    int FindNextSelectable(int index) const;
-    void EnsureSelectionVisible();
+    int CurrentSection() const;
     void DrawSelectedBackground(uint8_t* fb, int width, int x, int y, int w, int h) const;
 
     // Render a single settings item as a card row
@@ -226,9 +225,8 @@ private:
     void UpdateVolumeValue(int delta, bool commit);
 
     std::vector<SettingsItemDef> items_;
-    int selected_index_ = 0;
-    int scroll_offset_ = 0;  // preserved for compatibility/debug; item-window scrolling is primary
-    int first_visible_index_ = 0;
+    std::vector<int> section_indices_{-1};
+    int selected_index_ = -1;
 
     // Debug info state
     bool showing_debug_info_ = false;
@@ -298,9 +296,6 @@ private:
     static constexpr int kItemPadding = Style::kSpacingXS + 1;
     static constexpr int kIconSize = Style::kFontSizeSM;       // 16px
     static constexpr int kItemMinHeight = 30;
-    // Option rows that fit between the tab strip and the key hints (44 px
-    // each). Keep this as the only scroll-window threshold so future settings
-    // rows can be added without hunting through the renderer.
     static constexpr int kVisibleOptionCount = 5;
     DeviceIndicators indicators_;
 };

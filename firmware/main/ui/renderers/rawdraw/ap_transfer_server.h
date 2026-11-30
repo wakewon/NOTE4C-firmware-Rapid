@@ -123,6 +123,12 @@ private:
     // HTTP handlers
     static esp_err_t GalleryPageHandler(httpd_req_t* req);
     static esp_err_t VoicePageHandler(httpd_req_t* req);
+    static esp_err_t OutlookPageHandler(httpd_req_t* req);
+    bool AllowCalendarEditor(httpd_req_t* req);
+    static esp_err_t CalendarBulletinHandler(httpd_req_t* req);
+    static esp_err_t OutlookEventsHandler(httpd_req_t* req);
+    static esp_err_t OutlookConfigHandler(httpd_req_t* req);
+    bool AllowHotspotConfig(httpd_req_t* req, const char* header);
     static esp_err_t VoiceConfigHandler(httpd_req_t* req);
     static esp_err_t IndexHandler(httpd_req_t* req);
     static esp_err_t UploadHandler(httpd_req_t* req);

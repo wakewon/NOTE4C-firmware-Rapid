@@ -7,7 +7,7 @@ and asks before writing anything. Every choice is also a flag, so it scripts.
 
     python3 firmware/scripts/flash.py                      # interactive
     python3 firmware/scripts/flash.py --list               # just show the ports
-    python3 firmware/scripts/flash.py --port /dev/cu.usbmodem14101 --image merged --yes
+    python3 firmware/scripts/flash.py --port "$PORT" --image merged --yes  # PORT from --list
     python3 firmware/scripts/flash.py --image app          # application only
     python3 firmware/scripts/flash.py --no-keep-wifi       # let provisioning go
     python3 firmware/scripts/flash.py --backup-only
@@ -45,6 +45,7 @@ from espimage import (  # noqa: E402
     BUILD,
     Partition,
     app_build_stamp,
+    application_matches_merged,
     ensure_esptool_venv,
     human_size,
     read_partition_table,
@@ -232,7 +233,7 @@ def print_images(images: dict) -> None:
 
     merged, app = images.get("merged"), images.get("app")
     if merged and app and merged["stamp"] and app["stamp"]:
-        if merged["stamp"].built != app["stamp"].built:
+        if not application_matches_merged(app["path"], merged["path"], app["offset"]):
             print(
                 "\n  WARNING: the two images carry different applications.\n"
                 "  idf.py build does not regenerate merged-binary.bin -- run\n"
