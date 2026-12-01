@@ -20,9 +20,9 @@ bool IsDue(const planner::Task& task, int64_t now) {
     const auto when = StartEpoch(task);
     return !task.done && !task.reminded && when > 0 && when <= now && when >= now - kGrace;
 }
-bool InCacheWindow(const planner::Task& task, int64_t now) {
+bool InCacheWindow(const planner::Task& task, int64_t now, int hours) {
     const auto when = StartEpoch(task);
-    return !task.done && !task.reminded && when > now && when <= now + kHorizon;
+    return !task.done && !task.reminded && when > now && when <= now + hours * 3600;
 }
 std::string SpeechText(const planner::Task& task) {
     char prefix[65];

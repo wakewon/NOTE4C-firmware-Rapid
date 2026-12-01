@@ -330,9 +330,11 @@ bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
     };
     if (!ValidAddress(c.chat_base, c.allow_lan_mock, c.full_urls) ||
         !ValidAddress(c.audio_base, c.allow_lan_mock, c.full_urls) ||
-        (c.full_urls && (c.cache_reminders || !c.tts_url.empty()) &&
+        (c.full_urls && (c.cache_hours > 0 || !c.tts_url.empty()) &&
          !ValidAddress(c.tts_url, c.allow_lan_mock, true)))
         error = "服务地址格式不正确";
+    else if (!ValidCacheHours(c.cache_hours))
+        error = "提醒语音缓存时长无效";
     else if (c.allow_lan_mock && (!c.audio_key.empty() || !c.chat_key.empty() || !c.tts_key.empty()))
         error = "局域网模拟模式必须清空所有云密钥";
     else if (!valid_key(c.audio_key) || !valid_key(c.chat_key) || !valid_key(c.tts_key))

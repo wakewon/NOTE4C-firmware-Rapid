@@ -36,6 +36,7 @@ int NextWakeSeconds();
 bool WantsCacheConnection();
 void NoteConnectionAttempt();
 bool CacheBusy();
+void ReleaseCacheForRecording();
 bool Busy();
 // True while a timed reminder falls due within `seconds`. A timer wake can come
 // a few seconds early (the RTC RC clock drifts against the PCF8563 the system

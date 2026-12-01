@@ -11,6 +11,11 @@
 namespace voice {
 
 enum class VoiceApi { Transcribe, Chat, Speech };
+constexpr int kLegacyCacheHours = 24;
+constexpr bool ValidCacheHours(int hours) {
+    return hours == 0 || hours == 1 || hours == 3 || hours == 6 ||
+           hours == 12 || hours == 24 || hours == 48 || hours == 72;
+}
 struct ProviderConfig {
     std::string audio_base = "https://api.deepseek.com";
     std::string chat_base = "https://api.deepseek.com";
@@ -18,7 +23,7 @@ struct ProviderConfig {
     std::string audio_key;
     std::string chat_key;
     bool allow_lan_mock = false;
-    bool cache_reminders = true;
+    int cache_hours = 0;
     bool full_urls = false;
     std::string tts_url, tts_key;
     std::string Endpoint(VoiceApi api) const;

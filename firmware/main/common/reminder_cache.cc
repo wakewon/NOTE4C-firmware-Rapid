@@ -1,4 +1,5 @@
 #include "reminder_cache.h"
+#include "spiffs_writer.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -84,7 +85,7 @@ bool Save(const std::vector<std::string>& order, const std::string& name,
     FILE* f = fopen(kTmp, "wb");
     if (!f) return false;
     bool ok = fwrite(header, 1, kHeader, f) == kHeader &&
-              fwrite(encoded.data(), 1, encoded.size(), f) == encoded.size() &&
+              spiffs_io::WriteBlocks(f, encoded.data(), encoded.size()) &&
               fflush(f) == 0 && fsync(fileno(f)) == 0;
     if (fclose(f) != 0) ok = false;
     if (ok) ok = rename(kTmp, Path(name).c_str()) == 0;

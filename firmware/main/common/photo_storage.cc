@@ -7,6 +7,7 @@
  */
 
 #include "photo_storage.h"
+#include "spiffs_writer.h"
 
 #include <esp_log.h>
 #include <esp_partition.h>
@@ -268,8 +269,7 @@ static int save_index(void) {
               fwrite(&version, sizeof(version), 1, f) == 1 &&
               fwrite(&count, sizeof(count), 1, f) == 1;
     if (ok && s_photo_count > 0) {
-        ok = fwrite(s_photos, sizeof(PhotoInfo), s_photo_count, f) ==
-             static_cast<size_t>(s_photo_count);
+        ok = spiffs_io::WriteBlocks(f, s_photos, sizeof(PhotoInfo) * s_photo_count);
     }
     if (fclose(f) != 0) {
         ok = false;
@@ -581,11 +581,10 @@ int photo_save(const PhotoInfo *info, const uint8_t *data_1bpp) {
         return -1;
     }
 
-    size_t written = fwrite(data_1bpp, 1, info->file_size, f);
-    fclose(f);
-
-    if (written != info->file_size) {
-        ESP_LOGE(kTag, "Failed to write full data: %d/%d", written, info->file_size);
+    const bool written = spiffs_io::WriteBlocks(f, data_1bpp, info->file_size);
+    if (fclose(f) != 0 || !written) {
+        if (existing_index < 0) remove(bin_path);
+        ESP_LOGE(kTag, "Failed to write photo data");
         return -1;
     }
 

@@ -26,6 +26,7 @@
 #include <esp_netif.h>
 #include <esp_mac.h>
 #include <esp_random.h>
+#include <esp_spiffs.h>
 #include <esp_timer.h>
 #include <esp_err.h>
 #include <lwip/ip_addr.h>
@@ -849,7 +850,8 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
             !cJSON_AddBoolToObject(result.get(), "configured", state == voice::ConfigState::Ready) ||
             !cJSON_AddBoolToObject(result.get(), "unreadable", state == voice::ConfigState::Error) ||
             !cJSON_AddBoolToObject(result.get(), "mock", old.allow_lan_mock) ||
-            !cJSON_AddBoolToObject(result.get(), "cache_reminders", old.cache_reminders) ||
+            !cJSON_AddBoolToObject(result.get(), "cache_reminders", old.cache_hours > 0) ||
+            !cJSON_AddNumberToObject(result.get(), "cache_hours", old.cache_hours) ||
             !cJSON_AddBoolToObject(result.get(), "full_urls", old.full_urls) ||
             !cJSON_AddStringToObject(result.get(), "tts_url", old.tts_url.c_str()) ||
             !cJSON_AddBoolToObject(result.get(), "has_tts_key", !old.tts_key.empty()) ||
@@ -859,6 +861,11 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
             !cJSON_AddBoolToObject(result.get(), "has_audio_key", !old.audio_key.empty()) ||
             !cJSON_AddBoolToObject(result.get(), "has_chat_key", !old.chat_key.empty())) {
             return VoiceReply(req, "500 Internal Server Error", R"({"error":"内存不足"})");
+        }
+        size_t total = 0, used = 0;
+        if (esp_spiffs_info("assets", &total, &used) == ESP_OK && used <= total) {
+            cJSON_AddNumberToObject(result.get(), "storage_total", total);
+            cJSON_AddNumberToObject(result.get(), "storage_free", total - used);
         }
         std::unique_ptr<char, decltype(&cJSON_free)> json(cJSON_PrintUnformatted(result.get()), cJSON_free);
         if (!json) return VoiceReply(req, "500 Internal Server Error", R"({"error":"内存不足"})");
@@ -905,7 +912,15 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     next.audio_key = audio_key;
     next.chat_key = chat_key;
     next.allow_lan_mock = cJSON_IsTrue(mock);
-    next.cache_reminders = cache ? cJSON_IsTrue(cache) : (state == voice::ConfigState::Ready && old.cache_reminders);
+    next.cache_hours = old.cache_hours;
+    if (const auto* hours = cJSON_GetObjectItemCaseSensitive(body.get(), "cache_hours")) {
+        if (!cJSON_IsNumber(hours) || hours->valuedouble != hours->valueint || !voice::ValidCacheHours(hours->valueint))
+            return VoiceReply(req, "400 Bad Request", R"({"error":"请选择有效的提醒语音缓存时长"})");
+        next.cache_hours = hours->valueint;
+    } else if (cache) {
+        // A cached copy of the old settings page can still submit its checkbox.
+        next.cache_hours = cJSON_IsTrue(cache) ? (old.cache_hours ? old.cache_hours : voice::kLegacyCacheHours) : 0;
+    }
     if (!voice::ValidateProviderConfig(next, error)) {
         return VoiceReply(req, "400 Bad Request", ("{\"error\":" + voice::contract::JsonString(error) + "}").c_str());
     }

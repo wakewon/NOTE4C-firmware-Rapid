@@ -17,12 +17,17 @@ int main() {
     const auto start = StartEpoch(night);
     const auto during = StartEpoch(point);
     assert(start == 1798732200 && during == start+40*60);
-    assert(InCacheWindow(point,during-kHorizon) && !InCacheWindow(point,during-kHorizon-1));
+    for (int hours : {1, 3, 6, 12, 24, 48, 72}) {
+        assert(InCacheWindow(point, during - hours * 3600, hours));
+        assert(!InCacheWindow(point, during - hours * 3600 - 1, hours));
+        assert(!InCacheWindow(point, during, hours));
+    }
+    assert(!InCacheWindow(point, during - 1, 0));
     assert(IsDue(night,start) && !IsDue(night,start-1));
     assert(IsDue(point,during+kGrace) && !IsDue(point,during+kGrace+1));
     assert(IsDue(overlap,during) && IsDue(point,during) && !IsDue(night,during));
     auto all_day = point; all_day.minutes = -1;
-    assert(!InCacheWindow(all_day,during-1) && !IsDue(all_day,during));
+    assert(!InCacheWindow(all_day,during-1,72) && !IsDue(all_day,during));
     auto done = point; done.done = true; assert(!IsDue(done,during));
     auto fired = point; fired.reminded = true; assert(!IsDue(fired,during));
     assert(SpeechText(night).starts_with("日程开始") && SpeechText(point).starts_with("待办提醒"));

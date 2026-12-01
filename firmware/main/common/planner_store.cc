@@ -1,4 +1,5 @@
 #include "planner.h"
+#include "spiffs_writer.h"
 #include "sync_policy.h"
 
 #include <algorithm>
@@ -324,7 +325,7 @@ bool Save(const Snapshot& snapshot) {
     constexpr const char* temporary = PLANNER_DIRECTORY "/planner-new.idx";
     FILE* file = fopen(temporary, "wb");
     if (!file) return false;
-    bool ok = fwrite(data.data(), 1, data.size(), file) == data.size() &&
+    bool ok = spiffs_io::WriteBlocks(file, data.data(), data.size()) &&
               fflush(file) == 0 && fsync(fileno(file)) == 0;
     if (fclose(file) != 0) ok = false;
     // SPIFFS cannot rename over an existing file. Until rename succeeds the

@@ -250,6 +250,16 @@ void TestSettings() {
     voice::ProviderConfig c;
     std::string error;
     assert(voice::ValidateProviderConfig(c, error));
+    assert(c.cache_hours == 0);
+    for (int hours : {1, 3, 6, 12, 24, 48, 72}) {
+        c.cache_hours = hours;
+        assert(voice::ValidateProviderConfig(c, error));
+    }
+    for (int hours : {-1, 7, 73}) {
+        c.cache_hours = hours;
+        assert(!voice::ValidateProviderConfig(c, error));
+    }
+    c.cache_hours = 0;
     assert(c.Endpoint(voice::VoiceApi::Speech) == "https://api.deepseek.com/v1/tools/tts");
     c.chat_base = "https://api.example.org:9443/openai/v1";
     c.audio_key = "key1";

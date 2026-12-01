@@ -1,4 +1,5 @@
 #include "outlook_sync.h"
+#include "spiffs_writer.h"
 #include "agenda_settings.h"
 #include "sync_policy.h"
 #include "official_todos.h"
@@ -137,7 +138,7 @@ bool InstallLocked(Events next, Subscriptions prefs, Outbox* changed = nullptr) 
     int slot = active_slot == 0 ? 1 : 0;
     FILE* f = fopen(kFiles[slot], "wb");
     if (!f) return false;
-    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size() && !fflush(f) && !fsync(fileno(f));
+    bool ok = spiffs_io::WriteBlocks(f, data.data(), data.size()) && !fflush(f) && !fsync(fileno(f));
     if (fclose(f) || !ok) return false;
     // NVS publishes the slot only after the entire inactive file is durable.
     Nvs store(NVS_READWRITE);

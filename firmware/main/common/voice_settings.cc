@@ -10,7 +10,7 @@ namespace voice {
 namespace {
 constexpr char kNamespace[] = "voice_api";
 constexpr char kKey[] = "provider";
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersion = 4;
 constexpr uint32_t kMockFlag = 1;
 constexpr uint32_t kCacheRemindersFlag = 2;
 std::atomic<uint32_t> revision{1};
@@ -71,12 +71,16 @@ ConfigState ReadProviderConfig(ProviderConfig& config, std::string& error) {
     }
     ProviderConfig saved;
     saved.allow_lan_mock = (data.flags & kMockFlag) != 0;
-    saved.cache_reminders = data.version >= 2 && (data.flags & kCacheRemindersFlag) != 0;
-    saved.full_urls = data.version == kVersion && (data.flags & kFullUrlsFlag);
+    // Version 4 stores the selected hours in the upper bits of the original
+    // flags word. The credentials and blob size stay compatible with v3.
+    saved.cache_hours = data.version == kVersion ? static_cast<int>(data.flags >> 8) :
+            (data.version >= 2 && (data.flags & kCacheRemindersFlag) ? kLegacyCacheHours : 0);
+    saved.full_urls = data.version >= 3 && (data.flags & kFullUrlsFlag);
     const bool known_format = (data.version == 1 && data.flags <= 1) ||
                               (data.version == 2 && data.flags <= (kMockFlag | kCacheRemindersFlag)) ||
-                              (data.version == kVersion && data.flags <= (kMockFlag | kCacheRemindersFlag | kFullUrlsFlag));
-    if (result != ESP_OK || size != (data.version == kVersion ? sizeof(stored) : sizeof(data)) || !known_format ||
+                              (data.version == 3 && data.flags <= (kMockFlag | kCacheRemindersFlag | kFullUrlsFlag)) ||
+                              (data.version == kVersion && (data.flags & 0xff & ~(kMockFlag | kFullUrlsFlag)) == 0);
+    if (result != ESP_OK || size != (data.version >= 3 ? sizeof(stored) : sizeof(data)) || !known_format ||
         !ReadText(stored.tts_url, saved.tts_url) || !ReadText(stored.tts_key, saved.tts_key) ||
         !ReadText(data.audio_base, saved.audio_base) || !ReadText(data.chat_base, saved.chat_base) ||
         !ReadText(data.chat_model, saved.chat_model) || !ReadText(data.audio_key, saved.audio_key) ||
@@ -98,7 +102,7 @@ bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
     auto& data = stored.core;
     data.version = kVersion;
     data.flags = (config.allow_lan_mock ? kMockFlag : 0) |
-                 (config.cache_reminders ? kCacheRemindersFlag : 0) | (config.full_urls ? kFullUrlsFlag : 0);
+                 (static_cast<uint32_t>(config.cache_hours) << 8) | (config.full_urls ? kFullUrlsFlag : 0);
     if (!StoreText(stored.tts_url, config.tts_url) || !StoreText(stored.tts_key, config.tts_key) ||
         !StoreText(data.audio_base, config.audio_base) || !StoreText(data.chat_base, config.chat_base) ||
         !StoreText(data.chat_model, config.chat_model) || !StoreText(data.audio_key, config.audio_key) ||

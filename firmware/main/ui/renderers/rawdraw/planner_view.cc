@@ -72,13 +72,13 @@ std::string When(const planner::Task& task, int viewed_day) {
     return "跨天 · 进行中";
 }
 
-const char* LineEnd(const char* p, int max_width) {
+const char* LineEnd(const char* p, int max_width, const lv_font_t* font = kBody) {
     int width = 0;
     while (*p) {
         const char* start = p;
         const uint32_t ch = utf8_next(&p);
         lv_font_glyph_dsc_t glyph{};
-        width += lv_font_get_glyph_dsc(kBody, &glyph, ch, 0) ? glyph.adv_w : kBody->line_height / 2;
+        width += lv_font_get_glyph_dsc(font, &glyph, ch, 0) ? glyph.adv_w : font->line_height / 2;
         if (width > max_width) return start;
     }
     return p;
@@ -121,26 +121,35 @@ void LargeNumerals(const Paper& p, int x, int y, int value, int scale, Color ink
 }
 
 // Shared cell boundaries preserve the single-pixel strokes on the 24 px grid.
-void Text24(const Paper& p, int x, int y, const char* label, Color ink) {
+void ScaledText(const Paper& p, int x, int y, const char* label, Color ink,
+                const lv_font_t* font, int size) {
+    const int base = font->line_height;
+    int advance = 0;
     while (*label) {
         lv_font_glyph_dsc_t glyph{};
-        if (!lv_font_get_glyph_dsc(kBody, &glyph, utf8_next(&label), 0)) continue;
+        if (!lv_font_get_glyph_dsc(font, &glyph, utf8_next(&label), 0)) {
+            advance += base / 2;
+            continue;
+        }
         const auto* bitmap = rawdraw_get_glyph_bitmap(&glyph);
         if (bitmap) {
             const int row_bits = glyph.stride ? glyph.stride * 8 : glyph.box_w;
+            const int top = base - font->base_line - glyph.ofs_y - glyph.box_h;
             for (int row = 0; row < glyph.box_h; ++row) {
                 for (int col = 0; col < glyph.box_w; ++col) {
                     const int bit = row * row_bits + col;
                     if (!(bitmap[bit / 8] & (0x80 >> (bit % 8)))) continue;
-                    const int dx = col * 3 / 2, dy = row * 3 / 2;
-                    p.Fill(x + dx, y + dy, (col + 1) * 3 / 2 - dx, (row + 1) * 3 / 2 - dy, ink);
+                    const int left = advance + glyph.ofs_x + col;
+                    const int dx = left * size / base, dy = (top + row) * size / base;
+                    p.Fill(x + dx, y + dy, (left + 1) * size / base - dx, (top + row + 1) * size / base - dy, ink);
                 }
             }
         }
-        x += glyph.adv_w * 3 / 2;
+        advance += glyph.adv_w;
         lv_font_glyph_release_draw_data(&glyph);
     }
 }
+
 
 struct Entries {
     std::vector<const planner::Task*> items;
@@ -225,7 +234,7 @@ void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& 
     p.Fill(19, 8, 3, 6, WHITE);
     p.Fill(29, 8, 3, 6, WHITE);
     p.Fill(20, 22, 11, 3, BLACK);
-    Text24(p, 46, 8, browsing_dates ? "翻日历" : "日程簿", WHITE);
+    ScaledText(p, 46, 8, browsing_dates ? "翻日历" : "日程簿", WHITE, kBody, 24);
     if (date) {
         p.Fill(128, 12, 1, 16, WHITE);
         p.Text(139, 12, std::to_string(date / 10000), kBody, YELLOW);
@@ -923,20 +932,33 @@ void DrawDueReminder(uint8_t* fb, int width, int height, const reminder::Notice&
         p.Right(384, 95, std::string("星期") + kWeekdays[planner::Weekday(notice.date)], time_ink);
     }
 
-    // Use 24 px for titles that fit in three lines, retaining the whole text
-    // at the normal 16 px size for long titles (up to 120 UTF-8 bytes).
-    constexpr int title_width = 368;
-    constexpr int large_line_width = title_width * 2 / 3;
+    // Use the already linked 24 px face at its native resolution. A title
+    // containing an uncovered character uses the broader planner face throughout.
     const char* title = notice.title.c_str();
-    const char* tail = title;
-    for (int n = 0; n < 3 && *tail; ++n) tail = LineEnd(tail, large_line_width);
-    const bool large = !*tail;
-    for (int line = 0; *title && line < (large ? 3 : 4); ++line) {
-        const char* end = LineEnd(title, large ? large_line_width : title_width);
-        const std::string text(title, end);
-        if (large) Text24(p, 16, 132 + line * 26, text.c_str(), BLACK);
-        else p.Text(16, 132 + line * 19, text);
-        title = end;
+    const lv_font_t* title_font = &SourceHanSansSC_Medium_slim;
+    for (const char* ch = title; *ch;) {
+        lv_font_glyph_dsc_t glyph{};
+        if (!lv_font_get_glyph_dsc(title_font, &glyph, utf8_next(&ch), 0) || glyph.is_placeholder) {
+            title_font = kBody;
+            break;
+        }
+    }
+    for (const int size : {32, 24, 16}) {
+        const auto* font = size == 16 ? kBody : title_font;
+        const int width_units = 368 * font->line_height / size;
+        const int lines = size == 32 ? 2 : size == 24 ? 3 : 4;
+        const char* end = title;
+        for (int n = 0; n < lines && *end; ++n) end = LineEnd(end, width_units, font);
+        if (*end && size > 16) continue;
+        for (int line = 0; *title && line < lines; ++line) {
+            end = LineEnd(title, width_units, font);
+            const std::string text(title, end);
+            const int y = 132 + line * (size == 16 ? 19 : size + 2);
+            if (size == font->line_height) p.Text(16, y, text, font, BLACK);
+            else ScaledText(p, 16, y, text.c_str(), BLACK, font, size);
+            title = end;
+        }
+        break;
     }
     if (interval) {
         std::string end;

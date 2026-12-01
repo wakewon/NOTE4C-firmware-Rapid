@@ -101,7 +101,59 @@ static void TestCorruptionAndDeletion(const std::vector<uint8_t>& pcm) {
     assert(store::List(entries) && entries.empty());
 }
 
+static void TestOpusStorage() {
+    const auto memo = Recording(35);
+    const auto pcm = Samples(store::kMaxPcmBytes);
+    const char* packed = "vm6d123456-00000023.vop";
+    const char* plain = "vm6d123456-00000023.wav";
+    assert(store::SaveAudio(memo, pcm.data(), pcm.size()));
+    assert(fs::file_size(packed) < 91 * 1024 && !fs::exists(plain));
+    std::vector<Memo> entries;
+    assert(store::List(entries) && entries.size() == 1 && entries[0].duration_ms == 30000);
+    store::Buffer wav;
+    size_t bytes = 0;
+    assert(store::LoadAudio(memo, wav, bytes) && bytes == pcm.size() + 44);
+    assert(voice::contract::ValidWav(wav.get(), bytes));
+    {
+        std::fstream f(packed, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(-1, std::ios::end);
+        const char changed = static_cast<char>(f.get() ^ 1);
+        f.seekp(-1, std::ios::end);
+        f.put(changed);
+    }
+    assert(!store::LoadAudio(memo, wav, bytes) && fs::exists(packed));
+    assert(!store::SaveAudio(memo, pcm.data(), pcm.size()));
+    assert(store::Remove(memo) && !fs::exists(packed));
+
+    // High-entropy input has the same fixed bitrate and decoded duration.
+    auto noise = Samples(64000);
+    uint32_t seed = 17;
+    for (auto& v : noise) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        v = static_cast<uint8_t>(seed);
+    }
+    assert(store::SaveAudio(memo, noise.data(), noise.size()));
+    assert(fs::file_size(packed) < 6400 && !fs::exists(plain));
+    assert(store::LoadAudio(memo, wav, bytes) && bytes == noise.size() + 44);
+    assert(store::Remove(memo));
+    assert(store::SaveAudio(memo, pcm.data(), pcm.size()));
+    assert(store::RetainTranscript(memo, "已转写") && !fs::exists(packed));
+    assert(store::List(entries) && entries.size() == 1 && entries[0].transcript == "已转写");
+    assert(store::Remove(memo));
+}
+
 static void TestBoundsAndConcurrency() {
+    constexpr size_t total = 8 * 1024 * 1024;
+    constexpr size_t reserve = total / 8 + 44;
+    assert(store::RecordingBudget(total, total + 1) == 0);
+    assert(store::RecordingBudget(total, total - reserve) == 0);
+    assert(store::RecordingBudget(total, total - reserve - store::kMaxPcmBytes) == store::kMaxPcmBytes);
+    assert(store::FullRecordingBudget() == 90068);
+    assert(store::RecordingPcmLimit(store::FullRecordingBudget()) == store::kMaxPcmBytes);
+    assert(store::RecordingPcmLimit(store::FullRecordingBudget() - 1) < store::kMaxPcmBytes);
+    assert(store::RecordingPcmLimit(8191) == 8190 && store::RecordingPcmLimit(0) == 0);
     const auto maximum = Samples(store::kRate * store::kSeconds * 2);
     assert(!store::SaveAudio(Recording(0), maximum.data(), 2));
     assert(!store::SaveAudio(Recording(1, -1), maximum.data(), 2));
@@ -156,6 +208,7 @@ int main() {
     assert(!store::RetainTranscript(Recording(1), "意外覆盖"));
     TestReopen();
     TestCorruptionAndDeletion(pcm);
+    TestOpusStorage();
     TestBoundsAndConcurrency();
     assert(chdir("/") == 0);
     fs::remove_all(workspace);

@@ -147,12 +147,16 @@ installed by ESP-IDF. The test uses its own temporary directory and synthetic
 16 kHz mono PCM.
 
 ```sh
+# Build the same Opus component for the host outside the source tree.
+opus_dir=$(mktemp -d)
+cp -R managed_components/78__esp-opus/. "$opus_dir/"
+make -C "$opus_dir" -f Makefile.unix -j4 libopus.a FIXED_POINT=1 'CINCLUDES=. include silk celt silk/fixed'
 cc -fsanitize=address,undefined \
   -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4c_store_cjson.o
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
-  -DVOICE_DIRECTORY='"."' -I main -I managed_components/espressif__cjson/cJSON \
+  -DVOICE_DIRECTORY='"."' -I main -I "$opus_dir/include" -I managed_components/espressif__cjson/cJSON \
   tests/voice_store_test.cc main/common/voice_store.cc main/common/voice_contract.cc \
-  main/common/planner.cc /tmp/note4c_store_cjson.o -o /tmp/note4c_voice_store_test
+  main/common/planner.cc /tmp/note4c_store_cjson.o "$opus_dir/libopus.a" -o /tmp/note4c_voice_store_test
 /tmp/note4c_voice_store_test
 ```
 

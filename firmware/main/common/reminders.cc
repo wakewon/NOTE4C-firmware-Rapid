@@ -10,6 +10,7 @@
 #include "voice_memos.h"
 #include "voice_provider.h"
 #include "voice_settings.h"
+#include "voice_store.h"
 
 #include <esp_attr.h>
 #include <esp_log.h>
@@ -50,6 +51,8 @@ uint32_t config_revision = 0;
 bool checked_config = false;
 int64_t window_checked_at = 0, window_changes_at = 0;
 bool has_provider = false, mock_provider = false;
+int cache_hours = 0;
+std::string speech_endpoint;
 bool previous_station = false, previous_local = false;
 std::atomic<uint8_t> sound_mode{static_cast<uint8_t>(Sound::Voice)};
 std::atomic<uint8_t> calendar_mode{static_cast<uint8_t>(Sound::Voice)};
@@ -89,21 +92,22 @@ void RetryMarks(int64_t now) {
 }
 bool HasAudioProvider(voice::ProviderConfig& cfg) {
     std::string error;
-    return voice::LoadProviderConfig(cfg,error) && cfg.cache_reminders && (cfg.allow_lan_mock || !cfg.SpeechKey().empty());
+    return voice::LoadProviderConfig(cfg,error) && cfg.cache_hours > 0 && (cfg.allow_lan_mock || !cfg.SpeechKey().empty());
 }
 void CheckConfig() {
     const auto revision = voice::ProviderConfigRevision();
     if (checked_config && revision == config_revision) return;
-    if (checked_config) {
-        // An explicitly replaced or cleared provider invalidates generated audio.
-        // On an ordinary boot retain the offline cache for the same saved config.
-        catalog = cache::Reconcile({});
-        permit_connected_retry = true;
-    }
-    config_revision = revision;
-    checked_config = true;
     voice::ProviderConfig cfg;
     has_provider = HasAudioProvider(cfg);
+    const auto endpoint = has_provider ? cfg.Endpoint(voice::VoiceApi::Speech) : std::string{};
+    if (!has_provider || (checked_config && endpoint != speech_endpoint))
+        catalog = cache::Reconcile({});
+    // A shorter window reuses clips that still qualify; LoadPlan prunes the rest.
+    if (checked_config) permit_connected_retry = true;
+    config_revision = revision;
+    checked_config = true;
+    speech_endpoint = endpoint;
+    cache_hours = has_provider ? cfg.cache_hours : 0;
     mock_provider = has_provider && cfg.allow_lan_mock;
     window_changes_at = 0;
     catalog_changed.store(true);
@@ -128,13 +132,14 @@ void LoadPlan(int64_t now) {
     if (!changed && !files_changed && now >= window_checked_at && now < window_changes_at) return;
     window_checked_at = now;
     window_changes_at = std::numeric_limits<int64_t>::max();
+    const int horizon = cache_hours * 3600;
     std::vector<std::string> wanted;
     for (const auto& t : tasks) {
         if (Mode(t) != Sound::Voice || !has_provider || t.done || t.reminded || t.minutes < 0) continue;
         const auto start = StartEpoch(t);
         if (start < now - kGrace) continue;
-        if (start > now + kHorizon) {
-            window_changes_at = std::min(window_changes_at,start-kHorizon);
+        if (start > now + horizon) {
+            window_changes_at = std::min(window_changes_at,start-horizon);
             break; // The planner snapshot is in chronological order.
         }
         wanted.push_back(CacheName(t));
@@ -153,9 +158,11 @@ void LoadPlan(int64_t now) {
 }
 size_t FreeBudget() {
     size_t total = 0, used = 0;
-    if (esp_spiffs_info("assets", &total, &used) != ESP_OK || total <= used) return 0;
-    size_t reserve = std::max<size_t>(1024 * 1024, total / 8);
-    return total - used > reserve ? total - used - reserve : 0;
+    if (voice::MemoWorkerBusy() || esp_spiffs_info("assets", &total, &used) != ESP_OK) return 0;
+    // Reproducible clips yield to a full-length, untranscribed recording.
+    const auto available = voice::store::RecordingBudget(total, used);
+    const size_t recording = voice::store::FullRecordingBudget();
+    return available > recording ? available - recording : 0;
 }
 struct Batch {
     std::vector<planner::Task> jobs;
@@ -175,7 +182,7 @@ void Fetch(void* pointer) {
             if (!planner::ReadReminderTasks(latest)) break;
             const auto name = CacheName(task);
             const auto still_current = [&](const planner::Task& t) {
-                return Mode(t) == Sound::Voice && t.id == task.id && InCacheWindow(t,time(nullptr)) && CacheName(t) == name;
+                return Mode(t) == Sound::Voice && t.id == task.id && InCacheWindow(t,time(nullptr),cfg.cache_hours) && CacheName(t) == name;
             };
             if (std::none_of(latest.begin(), latest.end(), still_current)) { ++completed; continue; }
             std::vector<int16_t> pcm;
@@ -187,7 +194,7 @@ void Fetch(void* pointer) {
             if (permission_version != voice::ProviderConfigRevision()) break;
             if (!planner::ReadReminderTasks(latest)) break;
             if (std::none_of(latest.begin(), latest.end(), still_current)) { ++completed; continue; }
-            if (!cache::Save(batch->order, name, pcm, FreeBudget())) break;
+            if (voice::MemoWorkerBusy() || !cache::Save(batch->order, name, pcm, FreeBudget())) break;
             if (permission_version != voice::ProviderConfigRevision()) {
                 // The app may have already cleaned the directory while the old request was finishing.
                 cache::Discard(name);
@@ -208,7 +215,7 @@ void StartCache(int64_t now) {
     auto batch = std::make_unique<Batch>();
     batch->order = candidates;
     for (const auto& task : tasks) {
-        if (Mode(task) != Sound::Voice || !InCacheWindow(task,now)) continue;
+        if (Mode(task) != Sound::Voice || !InCacheWindow(task,now,cache_hours)) continue;
         const auto name = CacheName(task);
         if (!cache::Has(catalog, name) && std::find(candidates.begin(), candidates.end(), name) != candidates.end())
             batch->jobs.push_back(task);
@@ -303,7 +310,7 @@ void PlayPreview(void*) {
 }
 bool Missing() {
     for (const auto& t : tasks) {
-        if (InCacheWindow(t, time(nullptr))) {
+        if (InCacheWindow(t, time(nullptr), cache_hours)) {
             auto name = CacheName(t);
             if (std::find(candidates.begin(), candidates.end(), name) != candidates.end() &&
                 !cache::Has(catalog, name)) return true;
@@ -359,7 +366,7 @@ void Tick(bool station_connected, bool local_service) {
     }
     if (!candidates.empty()) CheckConfig();
     const bool connected = station_connected || (mock_provider && local_service);
-    if (connected && has_provider && VoiceMode() && !fetching.load() &&
+    if (connected && has_provider && VoiceMode() && !fetching.load() && !voice::MemoWorkerBusy() &&
         (RetryDue(now) || permit_connected_retry) && Missing())
         StartCache(now);
 }
@@ -437,6 +444,10 @@ bool DueWithin(int seconds) {
         return Mode(t) != Sound::Off && !t.done && !t.reminded && when > now && when <= now + seconds && !FindUncommitted(t);
     });
 }
+void ReleaseCacheForRecording() {
+    cache::Reconcile({});
+    catalog_changed.store(true);
+}
 bool CacheBusy() { return fetching.load(); }
 bool Busy() { return fetching.load() || playing.load() || showing.load(); }
 
@@ -444,7 +455,7 @@ bool WantsCacheConnection() {
     const auto now = int64_t(time(nullptr));
     if (!VoiceMode() || now < kFirstValidEpoch || !RetryDue(now)) return false;
     LoadPlan(now);
-    if (!loaded || candidates.empty() || !Missing()) return false;
+    if (!loaded || candidates.empty() || !Missing() || FreeBudget() < 4096) return false;
     CheckConfig();
     return has_provider && !mock_provider;
 }

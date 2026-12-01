@@ -64,10 +64,15 @@ void ReleaseMicrophone() {
 
 std::string Record(Memo& memo) {
     size_t total = 0, used = 0;
-    if (esp_spiffs_info("assets",&total,&used)!=ESP_OK || total <= used) return "无法读取可用空间";
-    const size_t reserve = std::max<size_t>(total/8,192*1024);
-    if (total-used <= reserve + 2*store::kRate + 44) return "空间不足，请先清理相册或备忘";
-    const size_t limit = std::min<size_t>(store::kRate*store::kSeconds,(total-used-reserve-44)/2);
+    if (esp_spiffs_info("assets", &total, &used) != ESP_OK) return "无法读取可用空间";
+    size_t budget = store::RecordingBudget(total, used);
+    if (budget < store::FullRecordingBudget()) {
+        reminder::ReleaseCacheForRecording();
+        if (esp_spiffs_info("assets", &total, &used) != ESP_OK) return "无法读取可用空间";
+        budget = store::RecordingBudget(total, used);
+    }
+    const size_t limit = store::RecordingPcmLimit(budget) / sizeof(int16_t);
+    if (limit < store::kRate) return "空间不足，请先清理相册或备忘";
     auto buffer = store::Allocate(limit*sizeof(int16_t));
     if (!buffer) return "录音内存不足";
     auto* codec = Board::GetInstance().GetAudioCodec();
@@ -101,7 +106,11 @@ std::string Record(Memo& memo) {
     if (samples < store::kRate/10) return "录音太短，未保存";
     SetActivity(Activity::Saving);
     memo.duration_ms = samples*1000/store::kRate;
-    if (!store::SaveAudio(memo,buffer.get(),samples*2)) return "保存失败，请检查可用空间";
+    if (!store::SaveAudio(memo, buffer.get(), samples * sizeof(int16_t), budget)) {
+        if (esp_spiffs_info("assets", &total, &used) == ESP_OK &&
+            store::RecordingPcmLimit(store::RecordingBudget(total, used)) < samples * sizeof(int16_t)) return "空间不足，录音未保存";
+        return "录音写入失败，请重试";
+    }
     return {};
 }
 bool Connected(const ProviderConfig& config) {
@@ -311,7 +320,7 @@ bool Start(bool recording, uint32_t id) {
     state.completed = false;
     busy.store(true);
     Notice("");
-    if (xTaskCreate(Work, "voice_memo", 12 * 1024, nullptr, 4, nullptr) == pdPASS) return true;
+    if (xTaskCreate(Work, "voice_memo", 28 * 1024, nullptr, 4, nullptr) == pdPASS) return true;
     busy.store(false);
     recording_audio.store(false);
     state.activity = Activity::Idle;
