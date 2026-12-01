@@ -42,7 +42,6 @@ uint32_t version = 0;
 std::vector<planner::Task> tasks;
 cache::Catalog catalog;
 std::vector<std::string> candidates;
-std::vector<std::string> screen_lines;
 int64_t screen_until_us = 0;
 std::atomic<bool> playing{false}, fetching{false}, catalog_changed{true}, showing{false};
 std::atomic<bool> batch_complete{false};
@@ -280,15 +279,12 @@ void Deliver(void* pointer) {
                 Application::GetInstance().Schedule([missed = *task]{ RememberUncommitted(missed); });
                 ESP_LOGW(kTag, "Reminder delivered with RTC deduplication; flash write deferred");
             }
-            char when[16];
-            snprintf(when, sizeof(when), "%02d:%02d  ", task->minutes / 60, task->minutes % 60);
-            const std::string line = std::string(when) + task->title;
-            Application::GetInstance().Schedule([line] {
-                screen_lines.insert(screen_lines.begin(), line);
-                if (screen_lines.size() > planner::kMaxTasks) screen_lines.pop_back();
+            Notice notice{task->title, task->kind == planner::ItemKind::Calendar, task->date,
+                          task->minutes, task->end_date, task->end_minutes};
+            Application::GetInstance().Schedule([notice = std::move(notice)]() mutable {
                 showing.store(true);
                 screen_until_us = esp_timer_get_time() + kNoticeHoldUs;
-                Application::GetInstance().ShowReminderNotice(screen_lines);
+                Application::GetInstance().ShowReminderNotice(std::move(notice));
             });
             const bool sound = audible && Output(clip);
             ESP_LOGI(kTag, "Delivered id=%lu mode=%d cached=%d audio=%d", static_cast<unsigned long>(task->id),
@@ -425,11 +421,13 @@ void InvalidateSchedule() {
     window_changes_at = 0;
     catalog_changed.store(true);
 }
+void NoteNoticeNavigation() {
+    if (showing.load()) screen_until_us = esp_timer_get_time() + kNoticeHoldUs;
+}
 void DismissNotice(bool by_key) {
     screen_until_us = 0;
     showing.store(false);
-    screen_lines.clear();
-    if (auto* ui = Application::GetInstance().GetRawDrawUiManager()) ui->SetReminderNotice({}, by_key);
+    if (auto* ui = Application::GetInstance().GetRawDrawUiManager()) ui->ClearReminderNotice(by_key);
 }
 bool DueWithin(int seconds) {
     const int64_t now = time(nullptr);

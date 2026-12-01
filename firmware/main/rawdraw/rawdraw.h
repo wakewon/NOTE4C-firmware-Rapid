@@ -238,6 +238,9 @@ void DrawHLine(uint8_t* fb, int width, int y, int x1, int x2, Color color);
  */
 void DrawVLine(uint8_t* fb, int width, int x, int y1, int y2, Color color);
 
+// Six by eleven pixel tabular digit for compact counters and clocks.
+void DrawSmallDigit(uint8_t* fb, int width, int x, int y, char digit, Color color);
+
 /**
  * @brief Draw arbitrary line (Bresenham's algorithm)
  *

@@ -83,7 +83,8 @@ const char* ReminderVolumeLabel(int percent) {
 }
 constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
-constexpr int64_t kInteractiveAwakeUs = 120LL * 1000 * 1000;
+constexpr int64_t kGalleryAwakeUs = 120LL * 1000 * 1000;
+constexpr int64_t kPageAwakeUs = 10LL * 60 * 1000 * 1000;
 constexpr int64_t kNetworkSyncTimeoutUs = 35LL * 1000 * 1000;
 // On battery, a local service (AP transfer, LAN server, Wi-Fi config hotspot)
 // with no HTTP request and no key press for this long is stopped so the
@@ -960,10 +961,11 @@ void Application::Initialize(bool display_stall_recovery_boot,
             // Buttons, menus and cursor movement keep the low-latency path.
             // Photo/content changes recover after 10 s; menu-only operations
             // deliberately defer the same recovery to 30 s.
-            const auto recovery_mode =
+            auto recovery_mode =
                 intent == ui::RefreshIntent::FastBwQuality
                     ? ssd2683_fast_bw::RecoveryMode::Quality
                     : ssd2683_fast_bw::RecoveryMode::DeferredInteraction;
+            if (intent == ui::RefreshIntent::FastBwPlannerFocus) recovery_mode = ssd2683_fast_bw::RecoveryMode::PlannerFocus;
             using Menu = ssd2683_fast_bw::MenuFrame;
             auto menu = Menu::Outside;
             if (rawdraw_ui_manager_->MenuFrameActive())
@@ -1210,8 +1212,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
 
     if (!scheduler_timer_wake_) {
         const int64_t now_us = esp_timer_get_time();
-        interactive_sleep_deadline_us_ =
-            quiet_recovery ? now_us : now_us + InteractiveWindowUs();
+        interactive_idle_since_us_ = quiet_recovery ? now_us - InteractiveWindowUs() : now_us;
         last_input_us_ = now_us;
         if (interactive_button_wake) {
             // The wake action above is deterministic. Keep normal callbacks
@@ -1335,7 +1336,7 @@ void Application::PromoteScheduledWakeToInteractive(const char* reason) {
         }
     }
     const int64_t now_us = esp_timer_get_time();
-    interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
+    interactive_idle_since_us_ = now_us;
     last_input_us_ = now_us;
     external_power_probe_deadline_us_ = now_us;
     display_freshness_probe_deadline_us_ = now_us + 30LL * 1000 * 1000;
@@ -1386,7 +1387,8 @@ void Application::OnUpLongPress() {
     ESP_LOGI(kTag, "UP long press");
     NoteButtonActivity();
     if (!rawdraw_ui_manager_) return;
-    if (!rawdraw_ui_manager_->IsQuickSwitchOpen() && ExitWifiConfigPortal("UP long press")) return;
+    if (!rawdraw_ui_manager_->HasReminderNotice() && !rawdraw_ui_manager_->IsQuickSwitchOpen() &&
+        ExitWifiConfigPortal("UP long press")) return;
     rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kUpLongPress});
 }
 
@@ -1491,7 +1493,7 @@ bool Application::ActivateDesktopItem(ui::RawDrawPageId page) {
         manager.SwitchPage(page);
         if (was_config && WifiEnabled()) StartInteractiveWifiAttempt();
     }
-    interactive_sleep_deadline_us_ = esp_timer_get_time() + InteractiveWindowUs();
+    interactive_idle_since_us_ = esp_timer_get_time();
     return true;
 }
 
@@ -1517,14 +1519,17 @@ void Application::OnRestartItemActivated() {
 }
 
 int64_t Application::InteractiveWindowUs() const {
-    return planner_home_ && rawdraw_ui_manager_ &&
-        rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Calendar
-        ? kPlannerAwakeUs : kInteractiveAwakeUs;
+    if (!rawdraw_ui_manager_ || rawdraw_ui_manager_->IsQuickSwitchOpen()) return kPageAwakeUs;
+    const auto page = rawdraw_ui_manager_->GetCurrentPage();
+    if (page == ui::RawDrawPageId::Calendar) return kPlannerAwakeUs;
+    if (page == ui::RawDrawPageId::Gallery && !rawdraw_ui_manager_->GetPhotoGalleryRenderer()->IsDeleteDialogOpen())
+        return kGalleryAwakeUs;
+    return kPageAwakeUs;
 }
 
 void Application::NoteButtonActivity() {
     const int64_t now_us = esp_timer_get_time();
-    interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
+    interactive_idle_since_us_ = now_us;
     last_input_us_ = now_us;
     manual_sleep_requested_.store(false, std::memory_order_release);
     // Fold a fresh battery/network sample into the button handler's one
@@ -1669,14 +1674,8 @@ void Application::PumpSlideshowSchedule() {
     // Re-arm first: a gallery state that cannot advance right now (delete
     // dialog up, a service page) must not re-evaluate as due every tick.
     ResetSlideshowDeadline();
-    // A deep-sleep wake always returns to the fullscreen slideshow; an awake
-    // session only did so if fullscreen was already showing, so on USB power
-    // the frame stayed on the memory-card page after every cold boot, or on
-    // Settings after a visit, for as long as it stayed plugged in. Take the
-    // page back too, but only once nobody has touched a key for a full
-    // interactive window.
     const bool user_idle =
-        esp_timer_get_time() - last_input_us_ >= kInteractiveAwakeUs;
+        esp_timer_get_time() - last_input_us_ >= kGalleryAwakeUs;
     if (rawdraw_ui_manager_->AdvanceGallerySlideshow(user_idle)) {
         ESP_LOGI(kTag, "Awake slideshow advance");
     }
@@ -2519,16 +2518,16 @@ void Application::HandleSntpSynchronized() {
     }
 }
 
-void Application::ShowReminderNotice(const std::vector<std::string>& lines) {
+void Application::ShowReminderNotice(reminder::Notice notice) {
     if (!rawdraw_ui_manager_) return;
     // An alarm-only wake adopts metadata without initially decoding the photo.
     // Rebuild its exact selection and fullscreen state before layering anything
     // on the glass, so dismissing the alert returns to the same desktop.
-    if (!lines.empty() && scheduler_timer_wake_ && !rawdraw_ui_manager_->DisplayedStateReconstructed()) {
+    if (scheduler_timer_wake_ && !rawdraw_ui_manager_->DisplayedStateReconstructed()) {
         rawdraw_ui_manager_->RestoreHomeState(s_retained_schedule.selected_photo_index,
                                              s_retained_schedule.gallery_fullscreen != 0, false);
     }
-    rawdraw_ui_manager_->SetReminderNotice(lines);
+    rawdraw_ui_manager_->AddReminderNotice(std::move(notice));
 }
 
 void Application::Run() {
@@ -2611,7 +2610,7 @@ void Application::Run() {
         const bool memo_busy = voice::MemoBusy();
         if (memo_was_busy && !memo_busy) {
             PowerDownUnusedAudio();
-            interactive_sleep_deadline_us_ = esp_timer_get_time() + InteractiveWindowUs();
+            interactive_idle_since_us_ = esp_timer_get_time();
         }
         memo_was_busy = memo_busy;
         ApplyPendingWebServiceClose();
@@ -2722,15 +2721,8 @@ void Application::Run() {
                 // Continuously move the idle deadline forward. After USB is
                 // removed the device gets one normal interaction window, then
                 // returns to the configured deep-sleep schedule.
-                interactive_sleep_deadline_us_ = now_us + InteractiveWindowUs();
+                interactive_idle_since_us_ = now_us;
             }
-        }
-
-        if (external_power_present_ && planner_home_ && !official::Busy() && !outlook::Busy() &&
-            !scheduler_timer_wake_ && sleep_phase_ == SleepPhase::Awake && !display_busy &&
-            rawdraw_ui_manager_ && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
-            !rawdraw_ui_manager_->IsQuickSwitchOpen() && now_us - last_input_us_ >= kInteractiveAwakeUs) {
-            rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
         }
 
         // Not gated on scheduler_timer_wake_: a press can turn a scheduled
@@ -2779,7 +2771,8 @@ void Application::Run() {
         UpdateLowPowerWait(display_busy);
 
         if (scheduler_timer_wake_) {
-            if (!display_busy && !network_sync_pending_) {
+            if (!display_busy && !network_sync_pending_ &&
+                (!rawdraw_ui_manager_ || !rawdraw_ui_manager_->HasReminderNotice())) {
                 // A slideshow deadline that came due while this wake was busy
                 // with something else (a network session started a few
                 // seconds before it) is served now. The commit would otherwise
@@ -2872,8 +2865,7 @@ void Application::Run() {
                         rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::APTransfer;
                 }
             }
-            const bool idle_deadline_reached = interactive_sleep_deadline_us_ > 0 &&
-                                               now_us >= interactive_sleep_deadline_us_;
+            const bool idle_deadline_reached = now_us - interactive_idle_since_us_ >= InteractiveWindowUs();
             const bool idle_sleep_allowed =
                 ShouldEnterIdleSleep(idle_deadline_reached,
                                      external_power_present_) &&

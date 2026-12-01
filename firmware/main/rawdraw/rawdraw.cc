@@ -153,6 +153,31 @@ void DrawRectBorder(uint8_t* fb, int width, const Rect& r, int thickness, Color 
     }
 }
 
+void DrawSmallDigit(uint8_t* fb, int width, int x, int y, char digit, Color color) {
+    if (digit < '0' || digit > '9') return;
+    // Seven-segment bits: A B C D E F G.
+    static constexpr uint8_t kSegments[10] = {
+        0b1111110,  // 0
+        0b0110000,  // 1
+        0b1101101,  // 2
+        0b1111001,  // 3
+        0b0110011,  // 4
+        0b1011011,  // 5
+        0b1011111,  // 6
+        0b1110000,  // 7
+        0b1111111,  // 8
+        0b1111011,  // 9
+    };
+    const uint8_t seg = kSegments[digit - '0'];
+    if (seg & 0b1000000) DrawHLine(fb, width, y, x + 1, x + 4, color);       // A
+    if (seg & 0b0100000) DrawVLine(fb, width, x + 5, y + 1, y + 4, color);   // B
+    if (seg & 0b0010000) DrawVLine(fb, width, x + 5, y + 6, y + 9, color);   // C
+    if (seg & 0b0001000) DrawHLine(fb, width, y + 10, x + 1, x + 4, color);  // D
+    if (seg & 0b0000100) DrawVLine(fb, width, x, y + 6, y + 9, color);       // E
+    if (seg & 0b0000010) DrawVLine(fb, width, x, y + 1, y + 4, color);       // F
+    if (seg & 0b0000001) DrawHLine(fb, width, y + 5, x + 1, x + 4, color);   // G
+}
+
 void DrawHLine(uint8_t* fb, int width, int y, int x1, int x2, Color color) {
     if (!fb) return;
     if (x1 > x2) std::swap(x1, x2);

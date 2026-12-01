@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/planner.h"
+#include "common/reminders.h"
 #include "rawdraw/rawdraw.h"
 #include "common/calendar_bulletin.h"
 
@@ -65,6 +66,9 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view,
                  int selected_task = -1, const std::string& notice = {},
                  bool notice_is_error = true, const DeviceIndicators& indicators = {},
                  bool browsing_dates = false, const BoardFrame& board = {});
+
+void DrawDueReminder(uint8_t* fb, int width, int height, const reminder::Notice& notice,
+                     size_t index, size_t count);
 
 enum class DesktopMenuItem { Planner, Gallery, Web, Settings, Voice, Help };
 constexpr int kDesktopMenuCount = static_cast<int>(DesktopMenuItem::Help) + 1;

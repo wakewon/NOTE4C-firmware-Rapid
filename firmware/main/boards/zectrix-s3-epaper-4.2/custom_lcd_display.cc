@@ -523,6 +523,12 @@ void CustomLcdDisplay::RequestUrgentRefresh() {
     }
 }
 
+static const char* RecoveryLabel(ssd2683_fast_bw::RecoveryMode mode) {
+    using Mode = ssd2683_fast_bw::RecoveryMode;
+    if (mode == Mode::PlannerFocus) return "planner";
+    return mode == Mode::DeferredInteraction ? "deferred" : "quality";
+}
+
 void CustomLcdDisplay::ArmIdleFullRefreshLocked(
     TickType_t now, ssd2683_fast_bw::RecoveryMode recovery_mode) {
 #if CONFIG_ZECTRIX_EPD_FAST_BW
@@ -532,7 +538,8 @@ void CustomLcdDisplay::ArmIdleFullRefreshLocked(
             static_cast<uint32_t>(now), recovery_mode,
             static_cast<uint32_t>(pdMS_TO_TICKS(kFastBwQualityIdleFullMs)),
             static_cast<uint32_t>(pdMS_TO_TICKS(kFastBwDeferredIdleFullMs))));
-    idle_full_refresh_armed_ = true;
+    // A focused planner frame has its own UI deadline and must be rendered again before recovery.
+    idle_full_refresh_armed_ = recovery_mode != ssd2683_fast_bw::RecoveryMode::PlannerFocus;
     idle_full_refresh_pending_ = false;
 #else
     (void)now;
@@ -548,14 +555,8 @@ void CustomLcdDisplay::CompleteFastBwRefreshLocked(TickType_t completed_at) {
     // user acts. Rebase it here so a long complete B/W balance waveform does
     // not consume the entire 10/30 s dwell while BUSY is asserted.
     ArmIdleFullRefreshLocked(completed_at, fast_bw_recovery_mode_);
-    ESP_LOGW(TAG,
-             "[FULL_COLOR] recovery armed from FAST_BW completion mode=%s delay=%us",
-             fast_bw_recovery_mode_ ==
-                     ssd2683_fast_bw::RecoveryMode::DeferredInteraction
-                 ? "deferred_interaction" : "quality",
-             static_cast<unsigned>(ssd2683_fast_bw::RecoveryDelayMs(
-                 fast_bw_recovery_mode_, kFastBwQualityIdleFullMs,
-                 kFastBwDeferredIdleFullMs) / 1000U));
+    ESP_LOGI(TAG, "[FULL_COLOR] recovery after FAST_BW: %s",
+             idle_full_refresh_armed_ ? "timer armed" : "waiting for planner to settle");
 #else
     (void)completed_at;
 #endif
@@ -612,12 +613,6 @@ void CustomLcdDisplay::RequestFastBwRefresh(
     }
     refresh_in_progress = true;
     ArmIdleFullRefreshLocked(xTaskGetTickCount(), recovery_mode);
-    ESP_LOGI(TAG, "[FAST_BY] request recovery=%s delay_after_complete=%us",
-             recovery_mode == ssd2683_fast_bw::RecoveryMode::DeferredInteraction
-                 ? "deferred_interaction" : "quality",
-             static_cast<unsigned>(ssd2683_fast_bw::RecoveryDelayMs(
-                 recovery_mode, kFastBwQualityIdleFullMs,
-                 kFastBwDeferredIdleFullMs) / 1000U));
     const uint32_t kick_ms = (next_kick_ms_ > 0) ? next_kick_ms_ : kFourColorSampleIntervalMs;
     next_kick_ms_ = 0;
     UpdateDisplayBusyLocked();
@@ -1082,9 +1077,7 @@ void CustomLcdDisplay::refresh_task_loop() {
                          static_cast<unsigned>(fast_by_last_waveform_ms_),
                          refresh_elapsed_ms(),
                          fast_bw_promoted ? "promoted_dirty_rect" : "requested",
-                         fast_bw_recovery_mode_ ==
-                                 ssd2683_fast_bw::RecoveryMode::DeferredInteraction
-                             ? "deferred" : "quality");
+                         RecoveryLabel(fast_bw_recovery_mode_));
             } else {
                 // The glass is in an unknown, possibly half-driven state.
                 // Leave prev_buffer alone and put a full-colour refresh in

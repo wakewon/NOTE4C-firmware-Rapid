@@ -105,24 +105,23 @@ constexpr uint16_t kDisplayDigits[][14] = {
     {0x07c, 0x0fe, 0x1c7, 0x183, 0x183, 0x1c7, 0x0ff, 0x07f, 0x003, 0x007, 0x006, 0x00e, 0x07c, 0x078},  // 9
 };
 
-void LargeNumerals(const Paper& p, int x, int y, int value, int scale, Color ink) {
-    for (int digit : {value / 10, value % 10}) {
-        const auto& lines = kDisplayDigits[digit];
-        for (int row = 0; row < 14; ++row) {
-            for (int col = 0; col < 9; ++col) {
-                if (lines[row] & (1 << (8 - col))) {
-                    p.Fill(x + col * scale, y + row * scale, scale, scale, ink);
-                }
-            }
+void DisplayDigit(const Paper& p, int x, int y, int digit, int scale, Color ink) {
+    const auto& lines = kDisplayDigits[digit];
+    for (int row = 0; row < 14; ++row) {
+        for (int col = 0; col < 9; ++col) {
+            if (lines[row] & (1 << (8 - col)))
+                p.Fill(x + col * scale, y + row * scale, scale, scale, ink);
         }
-        x += 10 * scale;
     }
 }
 
-// Draw the original 16 px glyphs on a 24 px grid. Shared cell boundaries
-// keep even the one-pixel strokes in 簿 visible.
-void Wordmark(const Paper& p, const char* label) {
-    int x = 46;
+void LargeNumerals(const Paper& p, int x, int y, int value, int scale, Color ink) {
+    DisplayDigit(p, x, y, value / 10, scale, ink);
+    DisplayDigit(p, x + 10 * scale, y, value % 10, scale, ink);
+}
+
+// Shared cell boundaries preserve the single-pixel strokes on the 24 px grid.
+void Text24(const Paper& p, int x, int y, const char* label, Color ink) {
     while (*label) {
         lv_font_glyph_dsc_t glyph{};
         if (!lv_font_get_glyph_dsc(kBody, &glyph, utf8_next(&label), 0)) continue;
@@ -134,7 +133,7 @@ void Wordmark(const Paper& p, const char* label) {
                     const int bit = row * row_bits + col;
                     if (!(bitmap[bit / 8] & (0x80 >> (bit % 8)))) continue;
                     const int dx = col * 3 / 2, dy = row * 3 / 2;
-                    p.Fill(x + dx, 8 + dy, (col + 1) * 3 / 2 - dx, (row + 1) * 3 / 2 - dy, WHITE);
+                    p.Fill(x + dx, y + dy, (col + 1) * 3 / 2 - dx, (row + 1) * 3 / 2 - dy, ink);
                 }
             }
         }
@@ -226,7 +225,7 @@ void Header(const Paper& p, PlannerView view, int date, const DeviceIndicators& 
     p.Fill(19, 8, 3, 6, WHITE);
     p.Fill(29, 8, 3, 6, WHITE);
     p.Fill(20, 22, 11, 3, BLACK);
-    Wordmark(p, browsing_dates ? "翻日期" : "日程簿");
+    Text24(p, 46, 8, browsing_dates ? "翻日历" : "日程簿", WHITE);
     if (date) {
         p.Fill(128, 12, 1, 16, WHITE);
         p.Text(139, 12, std::to_string(date / 10000), kBody, YELLOW);
@@ -526,12 +525,33 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
     constexpr int grid_w = 384;
     constexpr int header = 88;
     constexpr int top = 111;
+    // All weekday names and dates share an axis. The right side of each cell
+    // is reserved for its count, even when the day has nothing scheduled.
+    struct DayCounts { int open, total; bool anniversary; };
+    DayCounts counts[31]{};
+    int max_open = 0;
+    for (int n = 0; n < days; ++n) {
+        const auto day = Between(tasks, first + n, first + n);
+        const int total = day.TodoCount();
+        counts[n] = {day.Open(), total, day.Count() > total};
+        max_open = std::max(max_open, counts[n].open);
+    }
+    // Keep dates centered whenever possible. In a dense month reserve enough
+    // room for the largest badge in every column, including three-digit counts.
+    auto badge_width_for = [](int open) { return open < 10 ? 12 : open < 100 ? 20 : 24; };
+    const int max_badge_width = badge_width_for(max_open);
+    auto date_axis = [max_badge_width](int width) {
+        return std::min(width / 2, width - 3 - max_badge_width - 12);
+    };
     for (int col = 0; col < 7; ++col) {
         const int left = kMargin + col * grid_w / 7;
         const int width = (col + 1) * grid_w / 7 - col * grid_w / 7;
-        p.Fill(left, header, width, top - header, col >= 5 ? RED : BLACK);
-        p.Text(left + (width - 16) / 2, header + 4, kWeekdays[col], kBody, WHITE);
-        if (col >= 5) p.Fill(left, top, width, bottom - top, YELLOW);
+        const int axis = left + date_axis(width);
+        const bool weekend = col >= 5;
+        p.Fill(left, header, width, top - header, weekend ? YELLOW : BLACK);
+        p.Text(axis - 8, header + 4, kWeekdays[col], kBody, weekend ? BLACK : WHITE);
+        for (int row = 1; row <= rows; ++row)
+            p.Rule(left + 1, left + width - 2, top + row * (bottom - top) / rows - 1);
     }
     for (int number = 1; number <= days; ++number) {
         const int slot = offset + number - 1;
@@ -542,28 +562,45 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
         const int y = top + row * (bottom - top) / rows;
         const int height = (row + 1) * (bottom - top) / rows - row * (bottom - top) / rows;
         const int d = first + number - 1;
-        const auto day = Between(tasks, d, d);
+        const auto& day = counts[number - 1];
         const bool is_today = d == today;
         const Color ink = is_today ? WHITE : BLACK;
-        if (is_today) p.Fill(x, y, width, height, RED);
-        if (focus && d == std::max(first, focus->date)) {
-            DrawRectBorder(p.fb, p.w, {x, y, width, height}, 2, ink);
-        }
-        const int label_y = y + (height - 16) / 2;
-        p.Text(x + 6, label_y, std::to_string(number), kBody, ink);
-        if (day.Count() > day.TodoCount())
-            p.Fill(x+6, y+height-5, 12, 2, is_today ? YELLOW : RED);
-        const int pending = day.Open();
-        if (pending) {
-            const std::string count = std::to_string(pending);
-            const int count_x = x + width - 4 - MeasureTextWidth(count.c_str(), kBody);
-            p.Fill(count_x - 6, label_y + 6, 4, 4, is_today ? YELLOW : RED);
-            p.Text(count_x, label_y, count, kBody, ink);
-        } else if (day.TodoCount()) {
-            Check(p, x + width - 18, label_y + 2, true, ink, is_today ? RED : (col >= 5 ? YELLOW : WHITE));
+        const Color paper = is_today ? RED : WHITE;
+        if (is_today) p.Fill(x + 1, y, width - 2, height - 1, paper);
+        if (focus && d == std::max(first, focus->date))
+            DrawRectBorder(p.fb, p.w, {x + 1, y, width - 2, height - 1}, 1, ink);
+
+        const int axis = x + date_axis(width);
+        const int digit_y = y + std::max(3, (height - 14) / 2 - 3);
+        if (number < 10) DisplayDigit(p, axis - 4, digit_y, number, 1, ink);
+        else LargeNumerals(p, axis - 9, digit_y, number, 1, ink);
+        if (day.anniversary) p.Fill(x + 4, digit_y + 3, 2, 8, is_today ? YELLOW : RED);
+
+        if (day.open) {
+            const std::string label = std::to_string(day.open);
+            const int badge_width = badge_width_for(day.open);
+            const int left = x + width - 3 - badge_width;
+            const int badge_y = y + height - 19;
+            const Color badge_ink = is_today ? BLACK : WHITE;
+            p.Fill(left, badge_y, badge_width, 16, is_today ? YELLOW : BLACK);
+            if (day.open < 100) {
+                p.Text(left + 2, badge_y, label, kBody, badge_ink);
+            } else {
+                int pen = left + 2;
+                for (char digit : label) {
+                    DrawSmallDigit(p.fb, p.w, pen, badge_y + 2, digit, badge_ink);
+                    pen += 7;
+                }
+            }
+        } else if (day.total) {
+            const int left = x + width - 13;
+            const int mark_y = y + height - 14;
+            for (int dy = 0; dy < 2; ++dy) {
+                DrawLine(p.fb, p.w, {left, mark_y + 3 + dy}, {left + 3, mark_y + 6 + dy}, ink);
+                DrawLine(p.fb, p.w, {left + 3, mark_y + 6 + dy}, {left + 9, mark_y + dy}, ink);
+            }
         }
     }
-    for (int row = 1; row <= rows; ++row) p.Rule(kMargin, 391, top + row * (bottom - top) / rows - 1);
 }
 
 void ClockSetup(const Paper& p) {
@@ -879,15 +916,69 @@ void DrawDesktopMenu(uint8_t* fb, int width, int height, DesktopMenuItem cursor,
     DrawFooterHints(fb, width, height, {{"上下", "选择"}, {"BOOT", "打开"}, {"长按上", "返回"}});
 }
 
+void DrawDueReminder(uint8_t* fb, int width, int height, const reminder::Notice& notice,
+                     size_t index, size_t count) {
+    if (!fb || width != 400 || height != 300) return;
+    const Paper p{fb, width, height};
+    SetFramebufferHeightHint(height);
+    p.Fill(0, 0, width, height, WHITE);
+    p.Fill(0, 0, width, 40, BLACK);
+    p.Fill(12, 11, 4, 18, YELLOW);
+    p.Text(24, 12, "到期提醒", kBody, WHITE);
+    if (count > 1) p.Right(width - 14, 12, std::to_string(index + 1) + " / " + std::to_string(count), YELLOW);
+
+    const bool interval = notice.end_date > 0 && notice.end_minutes >= 0;
+    const Color time_ink = notice.calendar ? BLACK : WHITE;
+    p.Fill(0, 40, width, 82, notice.calendar ? YELLOW : RED);
+    p.Text(16, 48, notice.calendar ? "日程开始" : interval ? "待办开始" : "待办提醒", kBody, time_ink);
+    const int minute = std::clamp(notice.minutes, 0, 1439);
+    LargeNumerals(p, 16, 74, minute / 60, 3, time_ink);
+    p.Fill(79, 84, 4, 4, time_ink);
+    p.Fill(79, 101, 4, 4, time_ink);
+    LargeNumerals(p, 89, 74, minute % 60, 3, time_ink);
+    if (planner::ValidDate(notice.date)) {
+        p.Right(384, 68, std::to_string(notice.date / 10000) + "." + MonthDay(notice.date), time_ink);
+        p.Right(384, 95, std::string("星期") + kWeekdays[planner::Weekday(notice.date)], time_ink);
+    }
+
+    // Use 24 px for titles that fit in three lines, retaining the whole text
+    // at the normal 16 px size for long titles (up to 120 UTF-8 bytes).
+    constexpr int title_width = 368;
+    constexpr int large_line_width = title_width * 2 / 3;
+    const char* title = notice.title.c_str();
+    const char* tail = title;
+    for (int n = 0; n < 3 && *tail; ++n) tail = LineEnd(tail, large_line_width);
+    const bool large = !*tail;
+    for (int line = 0; *title && line < (large ? 3 : 4); ++line) {
+        const char* end = LineEnd(title, large ? large_line_width : title_width);
+        const std::string text(title, end);
+        if (large) Text24(p, 16, 132 + line * 26, text.c_str(), BLACK);
+        else p.Text(16, 132 + line * 19, text);
+        title = end;
+    }
+    if (interval) {
+        std::string end;
+        if (notice.end_date != notice.date) {
+            if (notice.end_date / 10000 != notice.date / 10000) end = std::to_string(notice.end_date / 10000) + ".";
+            end += MonthDay(notice.end_date) + " ";
+        }
+        p.Text(16, 212, "结束  " + end + TimeLabel(notice.end_minutes), kBody, RED);
+    }
+    p.Rule(16, 383, 239);
+    p.Text(16, 248, "稍后自动收起，完成后可在清单勾选");
+    if (count > 1) DrawFooterHints(fb, width, height, {{"上下", "切换"}, {"BOOT", "收起"}, {"长按上", "收起"}});
+    else DrawFooterHints(fb, width, height, {{"BOOT", "收起"}, {"长按上", "收起"}});
+}
+
 void DrawKeyHelp(uint8_t* fb, int width, int height, int page, const DeviceIndicators& indicators) {
     struct HelpPage {
         const char* title;
         const char* lines[6];
     };
     static constexpr HelpPage pages[] = {
-        {"日程簿", {"上下键选择本日、本周或本月的事项", "短按 BOOT 勾选待办，网页可编辑日历",
-                    "双击 BOOT 切换到翻日期，再双击退出", "翻日期时上下键翻日、周或月",
-                    "翻日期时短按 BOOT 切换日、周、月", "停用 20 秒回到选待办；长按上回今天"}},
+        {"日程簿", {"下键选首项，上键选末项", "选中后短按 BOOT 勾选或撤销",
+                    "双击 BOOT 切换到翻日历，再双击退出", "翻日历时上下键翻日、周或月",
+                    "翻日历时短按 BOOT 切换日、周、月", "长按上或静置 20 秒，回今天并取消选中"}},
         {"设置与桌面", {"设置页上下键切换标签", "短按 BOOT 进入该标签的选项",
                         "上下键选一项，短按 BOOT 执行", "长按上键逐级返回",
                         "长按下键打开桌面菜单", "同时长按上下键进入 Wi-Fi 配网"}},

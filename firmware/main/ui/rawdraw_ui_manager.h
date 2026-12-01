@@ -122,6 +122,7 @@ enum class RefreshIntent {
     FastBwDeferredInteraction,
     // Establish a readable two-ink menu when entering from native color.
     FastBwMenuEntry,
+    FastBwPlannerFocus,
 };
 
 enum class PersistentRestoreKind : uint8_t {
@@ -471,12 +472,8 @@ public:
     void SetSlideshowIntervalChangedCallback(std::function<void(int)> callback) {
         slideshow_interval_changed_cb_ = std::move(callback);
     }
-    // Advances to the next fullscreen photo. Returns false when the gallery is
-    // not in a state that can advance (dialog open, no photos). With
-    // return_to_slideshow, a memory-card gallery or an idle page such as
-    // Settings is first switched back to the fullscreen slideshow; pages that
-    // own a running service (AP transfer, Wi-Fi config) are never taken.
-    bool AdvanceGallerySlideshow(bool return_to_slideshow = false);
+    // An idle gallery card can enter fullscreen. Other pages and overlays own their screen.
+    bool AdvanceGallerySlideshow(bool allow_fullscreen);
     // retained_fullscreen: the glass shows retained_index fullscreen, so a
     // slideshow with nothing to advance to leaves it alone.
     bool PrepareGallerySlideshowFrame(int retained_index, bool advance,
@@ -490,7 +487,9 @@ public:
     bool ShowLowBatteryNotice(int battery_level);
     // Empty lines clear it: with a fast refresh after a key (by_key), else in
     // the colour refresh the page owes (see EndTransientRefresh()).
-    void SetReminderNotice(const std::vector<std::string>& lines, bool by_key = false);
+    void AddReminderNotice(reminder::Notice notice);
+    void ClearReminderNotice(bool by_key);
+    bool HasReminderNotice() const { return !reminders_.empty(); }
     bool PrepareGalleryInteractiveWakeFrame(
         int retained_index, bool retained_fullscreen,
         const rawdraw::ButtonEvent& wake_event);
@@ -626,7 +625,7 @@ private:
     // Voice wakeup overlay state
     rawdraw::VoiceWakeupState voice_wakeup_state_;
 
-    std::vector<std::string> reminder_lines_;
+    std::vector<reminder::Notice> reminders_;
     size_t reminder_index_ = 0;
 
     // Global quick switch overlay

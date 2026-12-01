@@ -30,11 +30,13 @@ constexpr bool MenuNeedsPreflash(bool entering, bool glass_known, uint8_t glass_
 enum class RecoveryMode : uint8_t {
     Quality,
     DeferredInteraction,
+    PlannerFocus,  // The UI supplies the unfocused frame when interaction expires.
 };
 
 constexpr uint32_t RecoveryDelayMs(RecoveryMode mode,
                                    uint32_t quality_ms,
                                    uint32_t deferred_ms) {
+    if (mode == RecoveryMode::PlannerFocus) return 0;
     return mode == RecoveryMode::DeferredInteraction ? deferred_ms : quality_ms;
 }
 

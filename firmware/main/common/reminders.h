@@ -1,10 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 class AudioCodec;
 
 namespace reminder {
+struct Notice {
+    std::string title;
+    bool calendar;
+    int date, minutes;
+    int end_date, end_minutes;
+};
+
+void NoteNoticeNavigation();
 // How a due reminder is announced. The on-screen notice is shown in every mode.
 // Voice plays the synthesized clip when one is cached and the chime otherwise;
 // only Voice fetches clips, so the other two never wake the radio for audio.

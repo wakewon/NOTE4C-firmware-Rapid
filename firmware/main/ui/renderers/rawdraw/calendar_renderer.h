@@ -16,8 +16,9 @@ public:
     bool TasksChanged() const;
     bool BulletinChanged() const;
     int64_t BoardDeadline() const { return board_deadline_; }
-    bool DateModeExpired() const;
-    bool BrowsingDates() const { return date_mode_until_us_ != 0; }
+    bool InteractionExpired() const;
+    bool Interacting() const { return interaction_until_us_ != 0; }
+    bool BrowsingDates() const { return browsing_calendar_; }
     void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
     // Shows `date` (0 or today = follow the clock, negative = stay where the
     // view is) with a one-line notice until the next key press. Used when a voice
@@ -32,7 +33,8 @@ private:
     PlannerView view_ = PlannerView::Day;
     // Zero follows the local clock, including midnight rollover.
     int browse_date_ = 0;
-    int64_t date_mode_until_us_ = 0;
+    bool browsing_calendar_ = false;
+    int64_t interaction_until_us_ = 0;
     uint32_t selected_id_ = 0;
     int loaded_day_ = 0;
     bool selected_draft_ = false;
@@ -54,6 +56,8 @@ private:
     bool result_moved_view_ = false;
 
     void LoadTasks();
+    int SelectedIndex(const std::vector<const planner::Task*>& items) const;
+    void Select(const planner::Task& item);
 };
 
 }  // namespace rawdraw

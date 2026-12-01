@@ -13,6 +13,8 @@
 #include "audio_service.h"
 #include "device_state.h"
 
+namespace reminder { struct Notice; }
+
 namespace ui {
 class RawDrawUiManager;
 enum class RawDrawPageId;
@@ -48,7 +50,7 @@ public:
 
     void Schedule(std::function<void()>&& callback);
     void PowerDownUnusedAudio();
-    void ShowReminderNotice(const std::vector<std::string>& lines);
+    void ShowReminderNotice(reminder::Notice notice);
     void PlaySound(const std::string_view& sound);
     void PlaySound(const std::string_view& sound, int duration_ms);
     void MuteSound();
@@ -159,7 +161,7 @@ private:
     int network_sync_interval_minutes_ = 0;
     int64_t network_sync_deadline_us_ = 0;
     int64_t wifi_connect_deadline_us_ = 0;
-    int64_t interactive_sleep_deadline_us_ = 0;
+    int64_t interactive_idle_since_us_ = 0;
     int64_t external_power_probe_deadline_us_ = 0;
     int64_t display_freshness_probe_deadline_us_ = 0;
     // esp_timer time of the last physical button action (or of the start of

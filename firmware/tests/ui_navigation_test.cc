@@ -126,6 +126,49 @@ int main(){
     drawBoard(next_slot);assert(first!=fb);
     assert(std::equal(first.begin(),first.begin()+220*100,fb.begin()));
     assert(bulletin::Publish("",60,now) && bulletin::Current(now).text.empty());
+    // December 12: both the date and its badge read 12, on opposite
+    // backgrounds. Check the independent quantity against the body font.
+    std::vector<planner::Task> dozen(12,{1,20261212,-1,"待办"});
+    DrawPlanner(fb.data(),400,300,PlannerView::Month,20261212,20261201,dozen);
+    auto twelve=fb;
+    constexpr int saturday_right=8+6*384/7;
+    constexpr int badge_left=saturday_right-3-20, badge_top=111+2*(294-111)/5-19;
+    DrawRect(twelve.data(),400,{badge_left,badge_top,20,16},BLACK);
+    DrawText(twelve.data(),400,badge_left+2,badge_top,"12",&planner_pixel_16,WHITE,300);
+    assert(twelve==fb);
+    // In four-, five- and six-week months a three-digit badge fits next to
+    // a two-digit date, even with both the selection and notice footers open.
+    for (int first_date : {20210201,20261201,20260801}) {
+        const int date=first_date+17, month=first_date/100%100;
+        const int offset=planner::Weekday(first_date);
+        const int rows=(offset+planner::DaysInMonth(first_date/10000,month)+6)/7;
+        const int slot=offset+17,col=slot%7,row=slot/7;
+        std::vector<planner::Task> busy;
+        for (int i=0;i<123;++i) busy.push_back({uint32_t(i+1),date,-1,"安排"});
+        const int left=8+col*384/7, right=8+(col+1)*384/7;
+        const int bottom=kFooterTop-6-30;
+        const int top=111+row*(bottom-111)/rows, end=111+(row+1)*(bottom-111)/rows;
+        const int badge_y=end-19, badge_x=right-3-24;
+        for (bool today : {false,true}) {
+            DrawPlanner(fb.data(),400,300,PlannerView::Month,date,today?date:first_date,busy,0,"已保存");
+            const Color paper=today?YELLOW:BLACK, ink=today?BLACK:WHITE;
+            auto expected=fb;
+            DrawRect(expected.data(),400,{badge_x,badge_y,24,16},paper);
+            int pen=badge_x+2;
+            for(char digit:std::string("123")) {
+                DrawSmallDigit(expected.data(),400,pen,badge_y+2,digit,ink);
+                pen+=7;
+            }
+            assert(expected==fb);
+            bool date_visible=false;
+            for(int y=top+3;y<end-3;++y) {
+                assert(get_pixel(fb.data(),400,badge_x-1,y)==(today?RED:WHITE));
+                for(int x=left+5;x<badge_x-1;++x)
+                    date_visible|=get_pixel(fb.data(),400,x,y)==(today?WHITE:BLACK);
+            }
+            assert(date_visible && ssd2683_fast_bw::SemanticIsFastBlack(paper)!=ssd2683_fast_bw::SemanticIsFastBlack(ink));
+        }
+    }
     int glyphs=0;for(unsigned ch=0;ch<=65535;++ch){
         lv_font_glyph_dsc_t d{};if(!lv_font_get_glyph_dsc(&planner_pixel_16,&d,ch,0))continue;
         assert(d.box_h==16 && (d.box_w==8||d.box_w==16) && d.adv_w==d.box_w);
@@ -201,20 +244,27 @@ int main(){
         CalendarRenderer cal;cal.Init(400,300);cal.ShowResult(20260311,"",false);
         auto render=[&]{cal.Render(fb.data(),400,300);};
         auto press=[&](K::Type k){cal.HandleInput({k});render();};
-        render();press(K::kUpClick);press(K::kBootClick);assert(last_toggle==items.back()->id);
+        render(); const auto unfocused_period=fb;
+        last_toggle=0;press(K::kBootClick);assert(!last_toggle && fb!=unfocused_period);
+        cal.Init(400,300);cal.ShowResult(20260311,"",false);render();assert(fb==unfocused_period);
+        press(K::kUpClick);press(K::kBootClick);assert(last_toggle==items.back()->id);
         press(K::kDownClick);press(K::kBootClick);assert(last_toggle==items.front()->id);
         press(K::kBootDoubleClick);assert(cal.BrowsingDates()); auto date_frame=fb;
-        clock_us+=19000000;assert(!cal.DateModeExpired());
+        clock_us+=19000000;assert(!cal.InteractionExpired());
         press(K::kDownClick);assert(fb!=date_frame);
-        clock_us+=19999999;assert(!cal.DateModeExpired());++clock_us;assert(cal.DateModeExpired());render();
-        assert(!cal.DateModeExpired());
-        last_toggle=0;press(K::kBootClick);
-        assert(last_toggle==(v==PlannerView::Day?4:0));
+        clock_us+=19999999;assert(!cal.InteractionExpired());++clock_us;assert(cal.InteractionExpired());render();
+        assert(!cal.Interacting() && !cal.BrowsingDates());
+        const auto settled=fb;
+        cal.Init(400,300);render();assert(fb==settled);
+        last_toggle=0;press(K::kBootClick);assert(!last_toggle);
+        press(K::kUpLongPress);assert(fb==settled && !cal.Interacting());
         press(K::kBootDoubleClick);press(K::kBootClick);assert(test_view==((int)v+1)%3 && cal.BrowsingDates());
         press(K::kBootDoubleClick);assert(!cal.BrowsingDates());press(K::kUpLongPress);
     }
     CalendarRenderer cal;test_view=0;cal.Init(400,300);cal.ShowResult(20260311,"",false);cal.Render(fb.data(),400,300);
-    fixture.erase(fixture.begin()+1);++version;last_toggle=0;cal.HandleInput({K::kBootClick});assert(last_toggle==0);
+    cal.HandleInput({K::kDownClick});cal.Render(fb.data(),400,300);
+    const auto selected = PlannerPeriodTasks(PlannerView::Day,20260311,fixture).front()->id;
+    std::erase_if(fixture,[&](const auto& t){ return t.id == selected; });++version;last_toggle=0;cal.HandleInput({K::kBootClick});assert(last_toggle==0);
     fixture.clear();++version;cal.Render(fb.data(),400,300);cal.HandleInput({K::kBootClick});assert(last_toggle==0);
     cal.HandleInput({K::kBootDoubleClick});assert(cal.BrowsingDates());cal.HandleInput({K::kUpLongPress});assert(!cal.BrowsingDates());
     // Matching projection IDs from different stores must toggle the correct record.
@@ -223,7 +273,7 @@ int main(){
     calendar_fixture.front().event_key="other-store-1";
     ++version; test_view=0; last_toggle=0;
     CalendarRenderer mixed; mixed.Init(400,300); mixed.ShowResult(20260311,"",false);
-    mixed.Render(fb.data(),400,300); mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300);
+    mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300); mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300);
     mixed.HandleInput({K::kBootClick}); assert(!last_toggle && !fixture.front().done && planner::last_event=="other-store-1");
     mixed.HandleInput({K::kUpClick}); mixed.HandleInput({K::kBootClick}); assert(last_toggle==1);
     fixture.clear();
@@ -231,9 +281,37 @@ int main(){
                       {2,20260311,-1,"提交表单",false,0,20260312,0,false,planner::ItemKind::Checklist}};
     ++version;last_toggle=0;
     CalendarRenderer cloud;cloud.Init(400,300);cloud.ShowResult(20260311,"",false);
-    cloud.Render(fb.data(),400,300);cloud.HandleInput({K::kBootClick});
+    cloud.Render(fb.data(),400,300);cloud.HandleInput({K::kDownClick});cloud.HandleInput({K::kBootClick});
     assert(outlook::last_check==2 && !last_toggle);
     cloud.HandleInput({K::kDownClick});cloud.Render(fb.data(),400,300);
     outlook::last_check=0;cloud.HandleInput({K::kBootClick});assert(!outlook::last_check && !last_toggle);
-    puts("Day/week/month item navigation, focus wrap, cross-midnight end, view cycling, timeout extension, retained period, empty/deleted tasks, settings tabs and help passed");
+    fixture={{27,planner::Today(),-1,"静置测试"}};
+    fixture.front().undated=true;calendar_fixture.clear();++version;
+    CalendarRenderer standby;standby.Init(400,300);
+    auto draw=[&]{standby.Render(fb.data(),400,300);};
+    draw();const auto desktop=fb;
+    standby.HandleInput({K::kDownClick});draw();assert(fb!=desktop);
+    clock_us+=19000000;standby.HandleInput({K::kDownClick});draw();
+    clock_us+=19999999;assert(!standby.InteractionExpired());++clock_us;
+    last_toggle=0;standby.HandleInput({K::kBootClick});draw();
+    assert(!last_toggle && fb!=desktop);
+    standby.HandleInput({K::kUpLongPress});draw();assert(fb==desktop && !standby.Interacting());
+    standby.HandleInput({K::kDownClick});draw();clock_us+=20000001;draw();assert(fb==desktop);
+    standby.HandleInput({K::kUpClick});draw();standby.Init(400,300);draw();assert(fb==desktop);
+
+    reminder::Notice point{"寄出样品", false, 20261201, 540, 0, -1};
+    DrawDueReminder(fb.data(),400,300,point,0,1);
+    assert(std::any_of(fb.begin()+150*100,fb.begin()+156*100,[](uint8_t v){return v!=0x55;}));
+    assert(get_pixel(fb.data(),400,160,84)==RED && get_pixel(fb.data(),400,79,84)==WHITE);
+    assert(ssd2683_fast_bw::SemanticIsFastBlack(RED) && !ssd2683_fast_bw::SemanticIsFastBlack(WHITE));
+    const auto single=fb;
+    reminder::Notice span{std::string(120,'W'),true,20261231,1410,20270101,15};
+    DrawDueReminder(fb.data(),400,300,span,1,2);
+    assert(get_pixel(fb.data(),400,160,84)==YELLOW && get_pixel(fb.data(),400,79,84)==BLACK);
+    expect_line(16,132,std::string(46,'W').c_str(),BLACK);
+    expect_line(16,170,std::string(28,'W').c_str(),BLACK);
+    expect_line(16,212,"结束  2027.01.01 00:15",RED);
+    expect_line(16,248,"稍后自动收起，完成后可在清单勾选",BLACK);
+    assert(!std::equal(single.begin()+kFooterTop*100,single.end(),fb.begin()+kFooterTop*100));
+    puts("Planner idle and focus, navigation, help, reminders, settings and fonts passed");
 }

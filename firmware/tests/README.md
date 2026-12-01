@@ -28,8 +28,10 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread \
 ```
 
 Coverage includes all 21,824 glyphs, day/week/month selection and completion,
-cross-day deduplication, date-mode timeout and extension, disappearing tasks,
-empty lists, settings tab/option focus, navigation wrap and help rendering.
+cross-day deduplication, unfocused page entry, long-UP deselection, idle return to today,
+deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
+single / grouped reminders with long titles and cross-year end times. Month grids cover
+four to six weeks, full-width counts, highlighted dates and both display palettes.
 
 ## Outlook calendar snapshots
 
