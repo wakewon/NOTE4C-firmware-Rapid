@@ -24,9 +24,13 @@ constexpr uint32_t kMagic = 0x314e4c50;  // PLN1, little-endian
 constexpr uint32_t kVoiceMagic = 0x324e4c50;  // PLN2 adds the source memo ID.
 constexpr uint32_t kIntervalMagic = 0x334e4c50;  // PLN3 adds end time and a delivery flag.
 constexpr uint32_t kCompletedMagic = 0x344e4c50;  // PLN4 adds the civil completion day.
-constexpr size_t kMaxBytes = 16 + kMaxTasks * (26 + kMaxTitleBytes);
+constexpr uint32_t kCloudMagic = 0x354e4c50;      // PLN5 stores routing and durable pending changes.
+constexpr uint32_t kLinkedMagic = 0x364e4c50;  // PLN6 adds the independent Outlook binding.
+constexpr size_t kMaxKey = 1024;
+constexpr size_t kMaxBytes = 16 + kMaxTasks * (38 + kMaxTitleBytes + kMaxKey);
 struct Snapshot {
     uint32_t revision = 0;
+    bool official_baseline = false;
     std::vector<Task> tasks;
 };
 
@@ -80,14 +84,19 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
     const uint8_t* tail = end;
     if (Checksum(pos, size - 4) != Take(tail, 4)) return SlotState::Damaged;
     const auto magic = Take(pos, 4);
-    const bool interval = magic == kIntervalMagic || magic == kCompletedMagic;
+    const bool linked = magic == kLinkedMagic;
+    const bool cloud = linked || magic == kCloudMagic;
+    const bool dated = cloud || magic == kCompletedMagic;
+    const bool interval = dated || magic == kIntervalMagic;
     if (magic != kMagic && magic != kVoiceMagic && !interval) return SlotState::Damaged;
     snapshot.revision = Take(pos, 4);
+    if (linked && end-pos < 3) return SlotState::Damaged;
+    snapshot.official_baseline = linked && Take(pos,1);
     const size_t count = Take(pos, 2);
     if (!snapshot.revision || count > kMaxTasks) return SlotState::Damaged;
     snapshot.tasks.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-        const int fixed_bytes = magic == kCompletedMagic ? 26 : interval ? 22 : magic == kVoiceMagic ? 16 : 12;
+        const int fixed_bytes = linked ? 38 : cloud ? 34 : dated ? 26 : interval ? 22 : magic == kVoiceMagic ? 16 : 12;
         if (end - pos < fixed_bytes) return SlotState::Damaged;
         Task task;
         task.id = Take(pos, 4);
@@ -100,10 +109,41 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
             task.end_date = static_cast<int>(end_date);
             task.end_minutes = int(Take(pos, 2)) - 1;
         }
-        if (magic == kCompletedMagic) {
+        if (dated) {
             const auto completed = Take(pos, 4);
             if (completed > 99991231 || (completed && !ValidDate(completed))) return SlotState::Damaged;
             task.completed_date = static_cast<int>(completed);
+        }
+        if (cloud) {
+            task.cloud_id = Take(pos, 4);
+            const auto delivery = Take(pos, 1), kind = Take(pos, 1), changes = Take(pos, 1),
+                       undated = Take(pos, 1);
+            if (delivery > unsigned(Delivery::CalendarReceipt) || kind > unsigned(ItemKind::Calendar) ||
+                changes > 15 || undated > 1)
+                return SlotState::Damaged;
+            task.delivery = Delivery(delivery);
+            task.kind = ItemKind(kind);
+            task.changes = changes;
+            task.undated = undated;
+        }
+        if (linked) {
+            const auto state = Take(pos,1), hidden = Take(pos,1), n = Take(pos,2);
+            if (state > unsigned(CalendarLink::Linked) || hidden > 1 || n > kMaxKey || end-pos < int(n)+2)
+                return SlotState::Damaged;
+            task.calendar = CalendarLink(state);
+            task.outside_calendar = hidden;
+            task.event_key.assign(reinterpret_cast<const char*>(pos),n);
+            pos += n;
+        } else if (cloud && task.kind == ItemKind::Calendar) {
+            if (task.delivery == Delivery::CalendarReceipt) {
+                task.calendar = CalendarLink::Linked;
+                task.outside_calendar = task.changes != 0;
+                task.delivery = Delivery::Local;
+            } else {
+                task.calendar = task.delivery == Delivery::Sending ? CalendarLink::Sending : CalendarLink::Create;
+                task.delivery = Delivery::Create;
+            }
+            task.changes = 0;
         }
         const unsigned flags = Take(pos, 1);
         const size_t length = Take(pos, 1);
@@ -147,12 +187,23 @@ bool Save(const Snapshot& snapshot) {
     std::vector<uint8_t> data;
     const bool has_voice = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.source_memo != 0; });
-    const bool dated = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
-        [](const Task& t) { return t.completed_date != 0; });
+    const bool linked = snapshot.official_baseline || std::any_of(snapshot.tasks.begin(),snapshot.tasks.end(),[](const Task& t){
+        return t.calendar != CalendarLink::None;
+    });
+    const bool cloud = linked || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+                                   [](const Task &t) { return t.delivery != Delivery::Local; });
+    const bool dated = cloud || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
+                                            [](const Task &t) { return t.completed_date != 0; });
     const bool extended = dated || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.end_date || t.reminded; });
-    Put(data, dated ? kCompletedMagic : extended ? kIntervalMagic : (has_voice ? kVoiceMagic : kMagic), 4);
+    Put(data,
+        linked ? kLinkedMagic : cloud ? kCloudMagic
+        : dated    ? kCompletedMagic
+        : extended ? kIntervalMagic
+                   : (has_voice ? kVoiceMagic : kMagic),
+        4);
     Put(data, snapshot.revision, 4);
+    if (linked) Put(data,snapshot.official_baseline,1);
     Put(data, snapshot.tasks.size(), 2);
     for (const Task& task : snapshot.tasks) {
         Put(data, task.id, 4);
@@ -164,6 +215,20 @@ bool Save(const Snapshot& snapshot) {
             Put(data, task.end_minutes + 1, 2);
         }
         if (dated) Put(data, task.completed_date, 4);
+        if (cloud) {
+            Put(data, task.cloud_id, 4);
+            Put(data, unsigned(task.delivery), 1);
+            Put(data, unsigned(task.kind), 1);
+            Put(data, task.changes, 1);
+            Put(data, task.undated, 1);
+        }
+        if (linked) {
+            if (task.event_key.size() > kMaxKey) return false;
+            Put(data,unsigned(task.calendar),1);
+            Put(data,task.outside_calendar,1);
+            Put(data,task.event_key.size(),2);
+            data.insert(data.end(),task.event_key.begin(),task.event_key.end());
+        }
         Put(data, unsigned(task.done) | (unsigned(task.reminded) << 1), 1);
         Put(data, task.title.size(), 1);
         data.insert(data.end(), task.title.begin(), task.title.end());
@@ -187,8 +252,8 @@ bool Save(const Snapshot& snapshot) {
 }
 
 bool SameReminder(const Task& a, const Task& b) {
-    return a.title == b.title && a.date == b.date && a.minutes == b.minutes &&
-           a.end_date == b.end_date && a.end_minutes == b.end_minutes;
+    return a.title == b.title && a.undated == b.undated && (a.undated || a.date == b.date) &&
+           a.minutes == b.minutes && a.end_date == b.end_date && a.end_minutes == b.end_minutes;
 }
 
 Result Install(Snapshot& next) {
@@ -199,6 +264,19 @@ Result Install(Snapshot& next) {
     current = std::move(next);
     published_revision.store(current.revision);
     return Result::Saved;
+}
+
+// Calendar-only rows can always be reprojected from the Outlook snapshot.
+bool MakeRoom(Snapshot& snapshot, size_t count = 1) {
+    while (snapshot.tasks.size() + count > kMaxTasks) {
+        auto it = std::find_if(snapshot.tasks.rbegin(), snapshot.tasks.rend(), [](const Task& t) {
+            return t.kind == ItemKind::Calendar && t.calendar == CalendarLink::Linked &&
+                   t.delivery == Delivery::Local && !t.cloud_id && !t.source_memo && !t.done && !t.reminded;
+        });
+        if (it == snapshot.tasks.rend()) return false;
+        snapshot.tasks.erase(std::next(it).base());
+    }
+    return true;
 }
 
 Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) {
@@ -218,7 +296,7 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
         if (!ValidTask(task)) return Result::Invalid;
     }
     if (op == Operation::Add) {
-        if (next.tasks.size() >= kMaxTasks) return Result::Full;
+        if (!MakeRoom(next)) return Result::Full;
         next.tasks.push_back(task);
         next.tasks.back().id = next.revision;
         next.tasks.back().reminded = false;
@@ -226,18 +304,59 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
     } else {
         auto it = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.id == task.id; });
         if (it == next.tasks.end()) return Result::Missing;
+        if (it->outside_calendar || it->delivery == Delivery::Remove || it->delivery == Delivery::CalendarReceipt)
+            return Result::Missing;
+        if (op == Operation::Mirror) {
+            if (it->calendar != CalendarLink::None || !it->cloud_id || !NeedsCalendar(*it)) return Result::Invalid;
+            it->calendar = CalendarLink::Create;
+            return Install(next);
+        }
+        if (op == Operation::Retry) {
+            if (it->delivery != Delivery::Sending || it->cloud_id)
+                return Result::Invalid;
+            it->delivery = Delivery::Create;
+            return Install(next);
+        }
+        if (op != Operation::Check && (it->delivery == Delivery::Sending || it->calendar == CalendarLink::Sending ||
+            it->calendar == CalendarLink::Linked)) return Result::Conflict;
         if (op == Operation::Remove) {
-            next.tasks.erase(it);
+            if (it->cloud_id)
+                it->delivery = Delivery::Remove;
+            else
+                next.tasks.erase(it);
         } else if (op == Operation::Check) {
             if (it->done == task.done) return Result::Saved;
+            if (it->calendar == CalendarLink::Linked && it->delivery == Delivery::Local) it->delivery = Delivery::Create;
+            if (it->cloud_id) {
+                it->changes |= kDoneChanged;
+                it->delivery = Delivery::Edit;
+            }
             it->done = task.done;
             it->completed_date = task.done ? Today() : 0;
         } else {
+            if (it->kind != task.kind)
+                return Result::Invalid;
+            if (it->cloud_id && it->minutes >= 0 && task.minutes < 0) return Result::Invalid;
             if (SameReminder(*it, task) && it->done == task.done) return Result::Saved;
             const uint32_t source = it->source_memo;
             const bool reminded = it->reminded && it->date == task.date && it->minutes == task.minutes;
             const int completed = !task.done ? 0 : it->done ? it->completed_date : Today();
+            auto delivery = it->delivery;
+            const auto cloud_id = it->cloud_id;
+            uint8_t changes = it->changes;
+            if (it->cloud_id) {
+                if (it->title != task.title) changes |= kTitleChanged;
+                if (it->undated != task.undated || (!task.undated && it->date != task.date) ||
+                    it->minutes != task.minutes) changes |= kScheduleChanged;
+                if (it->done != task.done) changes |= kDoneChanged;
+                delivery = Delivery::Edit;
+            }
+            const auto calendar = it->delivery == Delivery::Local ? CalendarLink::None : task.calendar;
             *it = task;
+            it->calendar = calendar;
+            it->delivery = delivery;
+            it->cloud_id = cloud_id;
+            it->changes = changes;
             it->completed_date = completed;
             it->source_memo = source;
             it->reminded = reminded;
@@ -250,7 +369,16 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
 bool ReadTasks(std::vector<Task>& out, uint32_t* revision) {
     std::lock_guard<std::mutex> guard(mutex);
     if (!Load()) return false;
-    out = current.tasks;
+    out.clear();
+    const int today = Today();
+    for (const auto &row : current.tasks) {
+        if (row.outside_calendar || row.delivery == Delivery::Remove || row.delivery == Delivery::CalendarReceipt) continue;
+        auto &visible = out.emplace_back(row);
+        if (row.undated && today) visible.date = row.done && row.completed_date ? row.completed_date : today;
+    }
+    std::stable_sort(out.begin(), out.end(), [](const Task &a, const Task &b) {
+        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
+    });
     if (revision) *revision = current.revision;
     return true;
 }
@@ -277,9 +405,9 @@ Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks) {
     if (!Load()) return Result::StorageError;
     if (std::any_of(current.tasks.begin(), current.tasks.end(),
             [source_memo](const Task& t) { return t.source_memo == source_memo; })) return Result::Saved;
-    if (current.tasks.size() + tasks.size() > kMaxTasks) return Result::Full;
     if (tasks.size() > UINT32_MAX - current.revision) return Result::StorageError;
     Snapshot next = current;
+    if (!MakeRoom(next, tasks.size())) return Result::Full;
     for (const auto& task : tasks) {
         auto& added = next.tasks.emplace_back(task);
         added.source_memo = source_memo;
@@ -300,9 +428,16 @@ Result CompleteTasks(const std::vector<Task>& expected) {
         auto it = std::find_if(next.tasks.begin(), next.tasks.end(),
             [&](const Task& t) { return t.id == want.id; });
         if (it == next.tasks.end()) return Result::Missing;
-        if (!SameReminder(*it, want)) return Result::Conflict;
+        if (it->outside_calendar || it->delivery == Delivery::Remove ||
+            it->delivery == Delivery::Sending || !SameReminder(*it, want))
+            return Result::Conflict;
         if (!it->done) {
             changed = true;
+            if (it->calendar == CalendarLink::Linked && it->delivery == Delivery::Local) it->delivery = Delivery::Create;
+            if (it->cloud_id) {
+                it->changes |= kDoneChanged;
+                it->delivery = Delivery::Edit;
+            }
             it->done = true;
             it->completed_date = Today();
         }
@@ -318,7 +453,10 @@ Result MaintainCompleted(int today) {
     std::lock_guard lock(mutex);
     if (!Load()) return Result::StorageError;
     const int cutoff = AddMonths(today, -1);
-    const auto expired = [cutoff](const Task& t) {
+    const auto expired = [cutoff](const Task &t) {
+        if (t.delivery == Delivery::CalendarReceipt)
+            return t.date < cutoff && (!t.end_date || t.end_date < cutoff);
+        if (t.delivery != Delivery::Clean && t.delivery != Delivery::Local) return false;
         return t.done && t.completed_date && t.completed_date < cutoff &&
                !IntersectsDates(t, cutoff, 99991231);
     };
@@ -334,6 +472,278 @@ Result MaintainCompleted(int today) {
         if (undated(t)) t.completed_date = today;
     ++next.revision;
     return Install(next);
+}
+
+bool ReadSyncRows(std::vector<Task> &out) {
+    std::lock_guard lock(mutex);
+    if (!Load()) return false;
+    out = current.tasks;
+    return true;
+}
+
+bool ReadReminderTasks(std::vector<Task> &out, uint32_t *version) {
+    std::lock_guard lock(mutex);
+    if (!Load()) return false;
+    out.clear();
+    for (const auto &task : current.tasks) {
+        if (!task.outside_calendar && task.delivery != Delivery::Remove && task.minutes >= 0)
+            out.push_back(task);
+    }
+    if (version) *version = current.revision;
+    return true;
+}
+
+bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::string& key) {
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX || key.size() > kMaxKey) return false;
+    Snapshot next = current;
+    for (auto& t : next.tasks)
+        if (t.id == expected.id && t.calendar == expected.calendar && SameReminder(t, expected)) {
+            t.calendar = state;
+            t.event_key = key;
+            ++next.revision;
+            return Install(next) == Result::Saved;
+        }
+    return false;
+}
+
+// Local IDs never depend on Graph page order. A missing event may simply have moved
+// beyond the subscription window. Only an explicitly deleted event queues a cloud delete.
+bool ReconcileCalendar(const std::vector<Task>& events, int window_start) {
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    for (auto& t : next.tasks) {
+        if (t.calendar != CalendarLink::Linked) continue;
+        // The Graph window advancing past a due date must not dismiss an overdue task.
+        if (window_start && t.kind == ItemKind::Todo && !t.done &&
+            (t.end_date ? t.end_date : t.date) < window_start)
+            continue;
+        t.outside_calendar = true;
+    }
+    for (const auto& e : events) {
+        if (e.event_key.empty() || e.event_key.size() > kMaxKey || !ValidTask(e)) return false;
+        auto it = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) {
+            return t.calendar != CalendarLink::None &&
+                   (t.event_key == e.event_key || (e.id && t.id == e.id && t.event_key.empty()));
+        });
+        if (it == next.tasks.end()) continue;
+        if (it->delivery == Delivery::Remove) continue;
+        if (e.kind == ItemKind::Holiday) {
+            it->outside_calendar = true;
+            continue;
+        }
+        Task updated = *it;
+        updated.calendar = CalendarLink::Linked;
+        updated.event_key = e.event_key;
+        updated.outside_calendar = false;
+        updated.title = e.title;
+        updated.date = e.date;
+        updated.minutes = e.minutes;
+        updated.end_date = e.end_date;
+        updated.end_minutes = e.end_minutes;
+        if (updated.kind == ItemKind::Todo && updated.minutes < 0 && e.end_date == AddDays(e.date, 1)) {
+            updated.end_date = 0;
+            updated.end_minutes = -1;
+        }
+        if (!SameReminder(*it, updated)) {
+            if (updated.cloud_id) {
+                updated.delivery = Delivery::Edit;
+                updated.changes |= kDetailsChanged;
+            }
+            if (updated.date != it->date || updated.minutes != it->minutes) updated.reminded = false;
+        }
+        if (updated.delivery == Delivery::Local && e.delivery == Delivery::Create)
+            updated.delivery = Delivery::Create;
+        *it = std::move(updated);
+    }
+    std::erase_if(next.tasks, [&](Task& t) {
+        if (t.calendar != CalendarLink::Linked || !t.outside_calendar) return false;
+        return !t.cloud_id && t.delivery == Delivery::Local && !t.source_memo;
+    });
+    for (auto e : events) {
+        if (e.kind == ItemKind::Holiday) continue;
+        if (e.delivery == Delivery::Local && next.tasks.size() >= kMaxTasks - 8) continue;
+        if (std::any_of(next.tasks.begin(), next.tasks.end(),
+                        [&](const Task& t) { return t.event_key == e.event_key; }))
+            continue;
+        if (next.revision >= UINT32_MAX - 1 || !MakeRoom(next)) break;
+        e.id = ++next.revision;
+        e.calendar = CalendarLink::Linked;
+        next.tasks.push_back(std::move(e));
+    }
+    if (next.tasks == current.tasks) return true;
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+bool CalendarDeleted(const std::string& key) {
+    std::lock_guard lock(mutex);
+    if (key.empty() || !Load() || current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    auto it =
+        std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.event_key == key; });
+    if (it == next.tasks.end()) return true;
+    if (it->cloud_id || it->delivery == Delivery::Sending) {
+        it->calendar = CalendarLink::None;
+        it->event_key.clear();
+        it->outside_calendar = true;
+        it->delivery = Delivery::Remove;
+    } else
+        next.tasks.erase(it);
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision) {
+    if (event.event_key.empty() || event.kind != ItemKind::Calendar || !ValidTask(event)) return false;
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    if (expected_revision && expected_revision != next.revision) return false;
+    auto it = std::find_if(next.tasks.begin(), next.tasks.end(),
+                           [&](const Task& t) { return t.event_key == event.event_key; });
+    if (it == next.tasks.end()) {
+        if (!MakeRoom(next)) return false;
+        next.tasks.push_back(event);
+        it = std::prev(next.tasks.end());
+        it->id = next.revision + 1;
+        it->calendar = CalendarLink::Linked;
+    }
+    if (it->outside_calendar || it->delivery == Delivery::Remove) return false;
+    if (it->done == done) return true;
+    it->done = done;
+    it->completed_date = done ? Today() : 0;
+    if (it->delivery == Delivery::Local) it->delivery = Delivery::Create;
+    if (it->cloud_id) {
+        it->delivery = Delivery::Edit;
+        it->changes |= kDoneChanged;
+    }
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+bool MemoRecorded(uint32_t memo) {
+    std::lock_guard lock(mutex);
+    return memo && Load() && std::any_of(current.tasks.begin(), current.tasks.end(), [memo](const Task &t) {
+               return t.source_memo == memo;
+           });
+}
+
+bool StoreSyncResult(const Task &expected, Delivery state, uint32_t cloud_id) {
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    auto it =
+        std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task &t) { return t.id == expected.id; });
+    if (it == next.tasks.end()) return false;
+    Task compare = *it;
+    compare.reminded = expected.reminded; // Reminder playback can finish during a network request.
+    if (compare != expected) return false;
+    if (state == Delivery::Remove) {
+        next.tasks.erase(it);
+    } else {
+        it->cloud_id = cloud_id;
+        it->delivery = state;
+        it->changes = state == Delivery::Edit ? kDetailsChanged | kDoneChanged : 0;
+    }
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+bool ResetOfficialBaseline() {
+    std::lock_guard lock(mutex);
+    if (!Load()) return false;
+    if (!current.official_baseline) return true;
+    if (current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    next.official_baseline = false;
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+// Apply a complete, validated, device-scoped download in one generation.
+bool ImportOfficial(const std::vector<Task>& rows, int today) {
+    std::lock_guard lock(mutex);
+    if (!Load() || !ValidDate(today)) return false;
+    Snapshot next = current;
+    next.official_baseline = true;
+    const int cutoff = AddMonths(today, -1);
+    std::erase_if(next.tasks, [&](const Task& t) {
+        return t.calendar == CalendarLink::None && t.delivery == Delivery::Clean && t.cloud_id &&
+               std::none_of(rows.begin(), rows.end(),
+                            [&](const Task& r) { return r.cloud_id == t.cloud_id; });
+    });
+    for (auto& t : next.tasks) {
+        if (t.calendar != CalendarLink::None && t.delivery == Delivery::Clean && t.cloud_id &&
+            std::none_of(rows.begin(), rows.end(), [&](const Task& r) { return t.cloud_id == r.cloud_id; })) {
+            t.cloud_id = 0;
+            t.delivery = Delivery::Local;
+            t.done = false;
+            t.completed_date = 0;
+        }
+    }
+    for (const auto& remote : rows) {
+        if (!remote.cloud_id || !ValidTask(remote)) return false;
+        auto it = std::find_if(next.tasks.begin(), next.tasks.end(),
+                               [&](const Task& t) { return t.cloud_id == remote.cloud_id; });
+        if (it != next.tasks.end() && it->delivery != Delivery::Clean && it->delivery != Delivery::Edit)
+            continue;
+        Task value = remote;
+        value.delivery = Delivery::Clean;
+        if (it != next.tasks.end()) {
+            if (it->calendar != CalendarLink::None) {
+                const bool locally_checked = (it->changes & kDoneChanged) != 0;
+                if (!locally_checked) {
+                    if (!it->done || !it->completed_date || !remote.done)
+                        it->completed_date = remote.completed_date;
+                    it->done = remote.done;
+                }
+                // Outlook owns the linked title and interval. The official side owns completion.
+                if (it->calendar == CalendarLink::Linked && !it->outside_calendar) {
+                    if (it->title != remote.title) it->changes |= kTitleChanged;
+                    if (it->date != remote.date || remote.undated ||
+                        (it->minutes >= 0 && it->minutes != remote.minutes))
+                        it->changes |= kScheduleChanged;
+                    if (it->changes) it->delivery = Delivery::Edit;
+                }
+                continue;
+            }
+            value.id = it->id;
+            value.source_memo = it->source_memo;
+            if (it->delivery == Delivery::Edit) {
+                value.delivery = it->delivery;
+                value.changes = it->changes;
+                if (it->changes & kTitleMask) value.title = it->title;
+                if (it->changes & kScheduleMask) {
+                    value.undated = it->undated;
+                    value.date = it->date;
+                    value.minutes = it->minutes;
+                }
+                if (it->changes & kDoneChanged) {
+                    value.done = it->done;
+                    value.completed_date = it->completed_date;
+                }
+            }
+            if (it->undated && value.undated) value.date = it->date;
+            value.reminded = it->reminded && SameReminder(*it, value);
+            if (it->done && value.done && it->completed_date) value.completed_date = it->completed_date;
+            *it = std::move(value);
+        } else {
+            if (value.done && value.completed_date && value.completed_date < cutoff &&
+                (value.undated || value.date < cutoff))
+                continue;
+            if (next.revision == UINT32_MAX || !MakeRoom(next)) return false;
+            if (current.official_baseline && !value.done && NeedsCalendar(value))
+                value.calendar = CalendarLink::Create;
+            value.id = ++next.revision;
+            next.tasks.push_back(std::move(value));
+        }
+    }
+    if (current.official_baseline && next.tasks == current.tasks) return true;
+    if (next.revision == UINT32_MAX) return false;
+    ++next.revision;
+    return Install(next) == Result::Saved;
 }
 
 Result MarkReminded(const Task& expected) {

@@ -26,7 +26,7 @@ bool InCacheWindow(const planner::Task& task, int64_t now) {
 }
 std::string SpeechText(const planner::Task& task) {
     char prefix[65];
-    snprintf(prefix, sizeof(prefix), "%s，%d点%02d分，", task.end_date ? "日程开始" : "待办提醒",
+    snprintf(prefix, sizeof(prefix), "%s，%d点%02d分，", (task.kind == planner::ItemKind::Calendar || (task.delivery == planner::Delivery::Local && task.end_date && task.calendar == planner::CalendarLink::None)) ? "日程开始" : "待办提醒",
              task.minutes / 60, task.minutes % 60);
     return std::string(prefix) + task.title;
 }

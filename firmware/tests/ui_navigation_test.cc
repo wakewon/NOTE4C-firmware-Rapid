@@ -36,6 +36,8 @@ namespace time_zone { int OffsetMinutes() { return 480; } }
 namespace planner {
 bool ReadTasks(std::vector<Task>& dest,uint32_t* rev) {dest=fixture;*rev=version;return true;}
 uint32_t Revision() {return version;}
+std::string last_event;
+bool CheckCalendarEvent(const Task& t,bool done,uint32_t) { last_event = done ? t.event_key : ""; return true; }
 bool SetDone(uint32_t id,bool value) {for(auto& t:fixture) if(t.id==id){ t.done=value;last_toggle=id;++version;return true;} return false;}
 }
 extern const lv_font_t SourceHanSansSC_Regular_slim{},SourceHanSansSC_Medium_slim{};
@@ -63,7 +65,10 @@ int main(){
     web.SetInstructionContent("网页管理", ssid, "", "http://192.0.2.1/", "", true);
     web.Render(fb.data(), 400, 300);
     expect_line(20, 84, ssid.c_str(), BLACK);
-    expect_line(20, 216, "日历编辑码  01234567", RED);
+    expect_line(20, 216, "网页编辑码  01234567", RED);
+    web.SetInstructionContent("网页管理", "InkScreen-AP", "temporary", "http://192.168.4.1/", "", false);
+    web.Render(fb.data(), 400, 300);
+    expect_line(20, 216, "网页编辑码  01234567", RED);
     assert(DescribePlannerDay(20261130).seasonal == "大雪 7天后");
     assert(DescribePlannerDay(20261207).seasonal == "大雪" && DescribePlannerDay(20261207).occasion);
     assert(DescribePlannerDay(20260217).seasonal == "春节");
@@ -76,6 +81,16 @@ int main(){
             DrawPlanner(fb.data(),400,300,PlannerView::Day,date,date,{},-1,notice);
         }
     }
+    std::vector<planner::Task> priority{
+        {1,20261130,-1,"昨日截止"}, {2,20261201,-1,"今天交表"}, {3,20261201,540,"晨会",false,0,20261201,615,false,planner::ItemKind::Calendar},
+        {4,20261201,480,"八点截止"}, {5,20261201,-1,"想读的书"}, {6,20261201,-1,"已完成",true},
+        {7,20261201,-1,"生日",false,0,20261202,0,false,planner::ItemKind::Holiday}};
+    priority[4].undated = true;
+    auto ordered = PlannerPeriodTasks(PlannerView::Day,20261201,priority,20261201,500);
+    std::vector<uint32_t> ids;
+    for (auto* task : ordered) ids.push_back(task->id);
+    assert((ids == std::vector<uint32_t>{1,4,2,3,5,6,7}));
+    assert(PlannerPeriodTasks(PlannerView::Day,20261202,priority,20261201,500).empty());
     // A bulletin preempts the board for its first slot. Normal turns resume
     // at the half hour. A single permanent entry never needs a timer wake.
     auto now=int64_t(1800000000);
@@ -94,8 +109,8 @@ int main(){
     bulletin::Message late{"晚到的资讯",next_slot-1,next_slot+3600};
     assert(bulletin::Index(next_slot,2,late)==0);
     assert(bulletin::NextChange(next_slot,1,late)==late.received+1800);
-    std::vector<planner::Task> exhibits{{2,20261207,-1,"全天活动一",false,0,20261208,0,false,planner::ItemKind::Calendar},
-                                       {3,20261207,-1,"全天活动二",false,0,20261208,0,false,planner::ItemKind::Calendar}};
+    std::vector<planner::Task> exhibits{{2,20261207,-1,"全天活动一",false,0,20261208,0,false,planner::ItemKind::Holiday},
+                                       {3,20261207,-1,"全天活动二",false,0,20261208,0,false,planner::ItemKind::Holiday}};
     auto drawBoard=[&](int64_t t){DrawPlanner(fb.data(),400,300,PlannerView::Day,20261207,20261207,exhibits,-1,{},false,{},false,{t,live,false});};
     drawBoard(now);auto first=fb;drawBoard(now+1);assert(first==fb);
     drawBoard(next_slot);assert(first!=fb);
@@ -190,16 +205,17 @@ int main(){
     fixture.erase(fixture.begin()+1);++version;last_toggle=0;cal.HandleInput({K::kBootClick});assert(last_toggle==0);
     fixture.clear();++version;cal.Render(fb.data(),400,300);cal.HandleInput({K::kBootClick});assert(last_toggle==0);
     cal.HandleInput({K::kBootDoubleClick});assert(cal.BrowsingDates());cal.HandleInput({K::kUpLongPress});assert(!cal.BrowsingDates());
-    // The cloud and local stores can both assign ID 1. Only the local row can toggle.
+    // Matching projection IDs from different stores must toggle the correct record.
     fixture={{1,20260311,-1,"设备待办"}};
     calendar_fixture={{1,20260311,90,"只读会议",false,0,20260311,120,false,planner::ItemKind::Calendar}};
+    calendar_fixture.front().event_key="other-store-1";
     ++version; test_view=0; last_toggle=0;
     CalendarRenderer mixed; mixed.Init(400,300); mixed.ShowResult(20260311,"",false);
     mixed.Render(fb.data(),400,300); mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300);
-    mixed.HandleInput({K::kBootClick}); assert(!last_toggle && !fixture.front().done);
+    mixed.HandleInput({K::kBootClick}); assert(!last_toggle && !fixture.front().done && planner::last_event=="other-store-1");
     mixed.HandleInput({K::kUpClick}); mixed.HandleInput({K::kBootClick}); assert(last_toggle==1);
     fixture.clear();
-    calendar_fixture={{1,20260311,-1,"全天展览",false,0,20260312,0,false,planner::ItemKind::Calendar},
+    calendar_fixture={{1,20260311,-1,"纪念日",false,0,20260312,0,false,planner::ItemKind::Holiday},
                       {2,20260311,-1,"提交表单",false,0,20260312,0,false,planner::ItemKind::Checklist}};
     ++version;last_toggle=0;
     CalendarRenderer cloud;cloud.Init(400,300);cloud.ShowResult(20260311,"",false);

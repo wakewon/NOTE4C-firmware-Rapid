@@ -2,6 +2,7 @@
 #include "common/voice_memos.h"
 #include "common/reminders.h"
 #include "common/outlook_sync.h"
+#include "common/official_todos.h"
 #include "common/almanac.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
@@ -52,19 +53,21 @@ constexpr char kSlideshowIntervalKey[] = "slide_min";
 constexpr int kSettingsRestartIndex = 1;
 constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
-constexpr int kSettingsReminderVolumeIndex = 5;
-constexpr int kSettingsOutlookIndex = 6;
-constexpr int kSettingsSlideshowIndex = 9;
-constexpr int kSettingsNetworkSyncIndex = 11;
-constexpr int kSettingsWifiIndex = 12;
-constexpr int kSettingsHttpServerIndex = 13;
-constexpr int kSettingsLanIpIndex = 14;
+constexpr int kSettingsReminderVolumeIndex = 6;
+constexpr int kSettingsOutlookIndex = 7;
+constexpr int kSettingsOfficialIndex = 9;
+constexpr int kSettingsSlideshowIndex = 11;
+constexpr int kSettingsNetworkSyncIndex = 13;
+constexpr int kSettingsWifiIndex = 14;
+constexpr int kSettingsHttpServerIndex = 15;
+constexpr int kSettingsLanIpIndex = 16;
 
 const char* ReminderSoundLabel(reminder::Sound sound) {
     switch (sound) {
         case reminder::Sound::Voice: return "语音播报";
         case reminder::Sound::Chime: return "响铃";
-        case reminder::Sound::Silent: return "静音";
+        case reminder::Sound::Silent: return "仅屏显";
+        case reminder::Sound::Off: return "关闭";
     }
     return "";
 }
@@ -722,6 +725,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     InitializeLocalClockFromRtc();
     reminder::LoadSettings();
     outlook::Init();
+    official::Init();
 
     const bool charger_wakeup =
         (wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0 ||
@@ -1064,16 +1068,15 @@ void Application::Initialize(bool display_stall_recovery_boot,
         items.push_back({"时区", time_zone::Label(time_zone::OffsetMinutes()) + " 网页设置", nullptr,
                          rawdraw::SettingsItemType::Normal, false});
         items.push_back({"日程", "", nullptr, rawdraw::SettingsItemType::Section, false});
-        items.push_back({"待办提醒", ReminderSoundLabel(reminder::GetSound()), nullptr,
-                         rawdraw::SettingsItemType::Action, false,
-                         [sr]() {
-                             const auto next = static_cast<reminder::Sound>(
-                                 (static_cast<int>(reminder::GetSound()) + 1) % 3);
-                             reminder::SetSound(next);
-                             sr->UpdateItem(kSettingsReminderSoundIndex, ReminderSoundLabel(next));
-                             // Let the chime be heard when it becomes the sound.
-                             if (next == reminder::Sound::Chime) reminder::Preview();
-                         }});
+        for (bool calendar : {false,true}) {
+            items.push_back({calendar ? "日程提醒" : "待办提醒", ReminderSoundLabel(reminder::GetSound(calendar)), nullptr,
+                             rawdraw::SettingsItemType::Action, false, [sr,calendar]() {
+                auto next = static_cast<reminder::Sound>((int(reminder::GetSound(calendar))+1)%4);
+                reminder::SetSound(next,calendar);
+                sr->UpdateItem(kSettingsReminderSoundIndex + int(calendar),ReminderSoundLabel(next));
+                if (next == reminder::Sound::Chime) reminder::Preview(calendar);
+            }});
+        }
         items.push_back({"提醒音量", ReminderVolumeLabel(reminder::GetVolume()), nullptr,
                          rawdraw::SettingsItemType::Action, false,
                          [sr]() {
@@ -1091,6 +1094,13 @@ void Application::Initialize(bool display_stall_recovery_boot,
         items.push_back({"Outlook 日历", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
         items.push_back({"登录网址", outlook::VerificationSite(), nullptr, rawdraw::SettingsItemType::Normal, false});
+        items.push_back(
+            {"官方待办", official::Status(), nullptr, rawdraw::SettingsItemType::Action, false, [this]() {
+                 official::RequestSync();
+                 if (official::Due() && !wifi_connected_.load() && wifi_enabled_.load() &&
+                     !wifi_connect_deadline_us_)
+                     StartInteractiveWifiAttempt();
+             }});
         items.push_back({"相册", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"轮播间隔", FormatMinutesLabel(slideshow_interval), nullptr,
                          rawdraw::SettingsItemType::Action, false,
@@ -1205,16 +1215,14 @@ void Application::Initialize(bool display_stall_recovery_boot,
         items.push_back({"关于", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"固件", PROJECT_VER, nullptr, rawdraw::SettingsItemType::Normal, false});
         sr->SetItems(items);
-        for (const auto& [index, label] : {std::pair{kSettingsRestartIndex, "重启"},
-                                           std::pair{kSettingsTimeZoneIndex, "时区"},
-                                           std::pair{kSettingsReminderSoundIndex, "待办提醒"},
-                                           std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
-                                           std::pair{kSettingsSlideshowIndex, "轮播间隔"},
-                                           std::pair{kSettingsOutlookIndex, "Outlook 日历"},
-                                           std::pair{kSettingsNetworkSyncIndex, "定时联网"},
-                                           std::pair{kSettingsWifiIndex, "Wi-Fi"},
-                                           std::pair{kSettingsHttpServerIndex, "局域网服务"},
-                                           std::pair{kSettingsLanIpIndex, "局域网IP"}}) {
+        for (const auto &[index, label] :
+             {std::pair{kSettingsRestartIndex, "重启"}, std::pair{kSettingsTimeZoneIndex, "时区"},
+              std::pair{kSettingsReminderSoundIndex, "待办提醒"},
+              std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
+              std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "Outlook 日历"},
+              std::pair{kSettingsOfficialIndex, "官方待办"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
+              std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "局域网服务"},
+              std::pair{kSettingsLanIpIndex, "局域网IP"}}) {
             if (items[index].label != label) {
                 ESP_LOGE(kTag, "Settings index %d is '%s', expected '%s'", index,
                          items[index].label.c_str(), label);
@@ -1903,7 +1911,8 @@ void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminder
     cache_connection_extended_ = false;
     network_session_connected_ = false;
     scheduled_network_jobs_pending_ = sync_clock ? kScheduledNetworkJobTimeSync : 0;
-    if (outlook::Due() || almanac::Due(CurrentLocalDateKey()/10000)) scheduled_network_jobs_pending_ |= kScheduledNetworkJobCalendar;
+    if (outlook::Due() || official::Due() || almanac::Due(CurrentLocalDateKey() / 10000))
+        scheduled_network_jobs_pending_ |= kScheduledNetworkJobCalendar;
     if (cache_reminders) {
         scheduled_network_jobs_pending_ |= kScheduledNetworkJobReminderCache;
         reminder::NoteConnectionAttempt();
@@ -2106,8 +2115,9 @@ void Application::ShowLowBatteryNoticeBeforeSleep() {
 void Application::EnterLowPowerSleep(const char* reason) {
     // A reminder a few seconds out is waited for here: a timer wake that the
     // RC clock brought in early would otherwise sleep a second and boot again.
-    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy() || outlook::Busy() || reminder::Busy() ||
-        reminder::DueWithin(kReminderWaitSeconds)) return;
+    if (sleep_phase_ != SleepPhase::Awake || voice::MemoBusy() || official::Busy() || outlook::Busy() ||
+        reminder::Busy() || reminder::DueWithin(kReminderWaitSeconds))
+        return;
     pending_sleep_reason_ = reason ? reason : "unspecified";
     input_ready_.store(false, std::memory_order_release);
     scheduled_wake_accepts_input_.store(false, std::memory_order_release);
@@ -2251,8 +2261,9 @@ void Application::UpdateLowPowerWait(bool display_busy) {
     if (awake_lock_ == nullptr) {
         return;
     }
-    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() && !outlook::Busy() && !reminder::Busy() &&
-                        !quiet_recovery_ && !ZectrixIsExternalPowerPresent();
+    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() &&
+                        !official::Busy() && !outlook::Busy() && !reminder::Busy() && !quiet_recovery_ &&
+                        !ZectrixIsExternalPowerPresent();
     if (!wanted) {
         EndLowPowerWait(display_busy ? "conditions changed" : "panel idle");
         return;
@@ -2506,8 +2517,8 @@ void Application::OnSntpSynchronized() {
 bool Application::NetworkInUse(int64_t now_us) const {
     auto* ui = rawdraw_ui_manager_.get();
     return network_sync_pending_ || wifi_connect_deadline_us_ > 0 || voice::MemoWorkerBusy() ||
-           outlook::Busy() || reminder::CacheBusy() || web_management_waiting_wifi_ || lan_service_waiting_wifi_ ||
-           IsLocalHttpServiceRunning(ui) ||
+           official::Busy() || outlook::Busy() || reminder::CacheBusy() || web_management_waiting_wifi_ ||
+           lan_service_waiting_wifi_ || IsLocalHttpServiceRunning(ui) ||
            (network_initialized_ && WifiManager::GetInstance().IsConfigMode()) ||
            (ui && ui->GetCurrentPage() == ui::RawDrawPageId::APTransfer) ||
            (sntp_wait_started_us_ > 0 && now_us - sntp_wait_started_us_ < kSntpHoldUs);
@@ -2600,6 +2611,9 @@ void Application::Run() {
             }
             if (external_power_present_) {
                 auto action=outlook::PollUsb();
+                if (action == outlook::UsbAction::Official && !wifi_connected_.load() && wifi_enabled_.load() &&
+                    !wifi_connect_deadline_us_)
+                    StartInteractiveWifiAttempt();
                 if (action==outlook::UsbAction::Sync) RequestOutlookSync();
                 if (action==outlook::UsbAction::Web && rawdraw_ui_manager_) {
                     if (wifi_connected_.load()) {
@@ -2612,14 +2626,22 @@ void Application::Run() {
             const bool online = wifi_connected_.load(std::memory_order_acquire);
             if (outlook::TakeStationRequest() && !online && wifi_enabled_.load() &&
                 !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) StartInteractiveWifiAttempt();
-            outlook::Tick(online && (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar)));
+            const bool sync_network =
+                online &&
+                (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar));
+            if (!outlook::Busy() && !voice::MemoBusy()) official::Tick(sync_network);
+            outlook::Tick(
+                !official::Busy() && online &&
+                (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar)));
             if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar) &&
-                !outlook::Busy() && !outlook::Due() && !almanac::Due(CurrentLocalDateKey()/10000)) {
+                !official::Busy() && !outlook::Busy() && !outlook::Due() && !official::Due() &&
+                !almanac::Due(CurrentLocalDateKey() / 10000)) {
                 CompleteScheduledNetworkJob(kScheduledNetworkJobCalendar);
             }
             if (rawdraw_ui_manager_ && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
                 auto* settings = rawdraw_ui_manager_->GetSettingsRenderer();
                 bool changed = settings && settings->UpdateItem(kSettingsOutlookIndex, outlook::Status());
+                if (settings) changed |= settings->UpdateItem(kSettingsOfficialIndex, official::Status());
                 if (settings) changed |= settings->UpdateItem(kSettingsOutlookIndex + 1, outlook::VerificationSite());
                 if (changed)
                     rawdraw_ui_manager_->RequestActivePageRefresh(ui::RefreshIntent::FastBwDeferredInteraction);
@@ -2745,9 +2767,9 @@ void Application::Run() {
             }
         }
 
-        if (external_power_present_ && planner_home_ && !outlook::Busy() && !scheduler_timer_wake_ &&
-            sleep_phase_ == SleepPhase::Awake && !display_busy && rawdraw_ui_manager_ &&
-            rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
+        if (external_power_present_ && planner_home_ && !official::Busy() && !outlook::Busy() &&
+            !scheduler_timer_wake_ && sleep_phase_ == SleepPhase::Awake && !display_busy &&
+            rawdraw_ui_manager_ && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings &&
             !rawdraw_ui_manager_->IsQuickSwitchOpen() && now_us - last_input_us_ >= kInteractiveAwakeUs) {
             rawdraw_ui_manager_->SwitchPage(rawdraw_ui_manager_->HomePage());
         }
@@ -2841,8 +2863,10 @@ void Application::Run() {
                         continue;
                     }
                     if (metadata.contract.restore_kind == ui::PersistentRestoreKind::Planner &&
-                        displayed_calendar_revision != outlook::Revision() + almanac::Revision()) {
-                        displayed_calendar_revision = outlook::Revision() + almanac::Revision();
+                        displayed_calendar_revision !=
+                            outlook::Revision() + almanac::Revision() + official::Revision()) {
+                        displayed_calendar_revision =
+                            outlook::Revision() + almanac::Revision() + official::Revision();
                         if (rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
                                 s_retained_schedule.selected_photo_index, s_retained_schedule.gallery_fullscreen != 0)) {
                             display_invalidation_refresh_requested_ = true;
@@ -3009,8 +3033,8 @@ void Application::StopSound() {
 bool Application::CanEnterSleepMode() const {
     auto* display = Board::GetInstance().GetDisplay();
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
-    return !network_sync_pending_ && !voice::MemoBusy() && !outlook::Busy() && !reminder::Busy() &&
-           !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
+    return !network_sync_pending_ && !voice::MemoBusy() && !official::Busy() && !outlook::Busy() &&
+           !reminder::Busy() && !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
            (lcd == nullptr || !lcd->IsRefreshPending());
 }
 

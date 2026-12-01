@@ -164,10 +164,10 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     Fill(fb, width, 8, 168, 384, 34, RED);
     Text(fb, width, height, 20, 177, FitText(url, 360), WHITE);
 
-    if (local_network_) {
+    {
         const auto pin = outlook::EditorPin();
         if (!pin.empty()) {
-            Text(fb, width, height, 20, 216, "日历编辑码  " + pin, RED);
+            Text(fb, width, height, 20, 216, "网页编辑码  " + pin, RED);
             Text(fb, width, height, 20, 244, FitText(state_hint, width - 40), BLACK);
             return;
         }

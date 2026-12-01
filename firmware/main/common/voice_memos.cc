@@ -6,6 +6,7 @@
 #include "boards/zectrix-s3-epaper-4.2/FT/factory_test_service.h"
 #include "reminders.h"
 #include "voice_provider.h"
+#include "voice_contract.h"
 #include "voice_settings.h"
 #include "voice_store.h"
 #include "wifi_manager.h"
@@ -125,7 +126,7 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
     const bool already_added = std::any_of(tasks.begin(), tasks.end(), [&](const planner::Task& task) {
         return task.source_memo == memo.id;
     });
-    if (already_added) {
+    if (already_added || planner::MemoRecorded(memo.id)) {
         for (const auto& task : tasks) if (task.source_memo == memo.id) added.push_back(task);
         saved_notice = "事项已在日程中";
     } else {
@@ -135,9 +136,22 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
             return "转写保存失败，请重试";
         ProviderConfig config;
         std::string error;
-        if (!LoadProviderConfig(config, error)) return error.empty() ? "请先配置语音服务" : error;
-        if (!Connected(config)) return "已暂存，联网后选择重试";
+        bool provider_ready = false;
+        auto connect = [&] {
+            if (provider_ready) return true;
+            if (!LoadProviderConfig(config, error)) {
+                if (error.empty()) error = "请先配置语音服务";
+                return false;
+            }
+            if (!Connected(config)) {
+                error = "已暂存，联网后选择重试";
+                return false;
+            }
+            provider_ready = true;
+            return true;
+        };
         if (memo.transcript.empty()) {
+            if (!connect()) return error;
             SetActivity(Activity::Transcribing);
             store::Buffer wav;
             size_t bytes = 0;
@@ -149,6 +163,24 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
         }
 
         SetActivity(Activity::Extracting);
+        // Resolve named reopen commands on the device, including a saved transcript
+        // being retried offline. Match against the current revision after transcription.
+        uint32_t current_revision;
+        if (!planner::ReadTasks(tasks, &current_revision)) return "日程存储不可用，请重试";
+        planner::Task target;
+        const auto command = contract::ResolveReopen(memo.transcript, tasks, target);
+        if (command == contract::ReopenResult::Ambiguous) return "请说出要恢复的唯一事项名称";
+        if (command == contract::ReopenResult::Matched) {
+            const bool was_done = target.done;
+            target.done = false;
+            const auto result = planner::ChangeTask(planner::Operation::Check, target, current_revision);
+            if (result != planner::Result::Saved) return "事项有变化，请重新核对";
+            saved_notice = (was_done ? "已恢复未完成 · " : "原已是未完成 · ") + target.title;
+            completed = true;
+            added.push_back(std::move(target));
+            return store::Remove(memo) ? "" : "状态已保存，暂存清理待重试";
+        }
+        if (!connect()) return error;
         struct tm local{};
         time_t recorded = memo.created;
         const int date = LocalDate(recorded);
@@ -157,7 +189,8 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
         // sees the day's unfinished items, numbered, and may only name those.
         std::vector<planner::Task> open;
         for (const auto* task : planner::TasksOnDate(tasks, date)) {
-            if (!task->done && open.size() < kMaxListedTasks) open.push_back(*task);
+            if (task->kind != planner::ItemKind::Holiday && !task->done && open.size() < kMaxListedTasks)
+                open.push_back(*task);
         }
         Intent intent;
         if (!ExtractIntent(config, memo.transcript, date, local.tm_hour * 60 + local.tm_min, open, intent, error))
@@ -177,8 +210,11 @@ std::string Process(Memo& memo, std::string& saved_notice, std::vector<planner::
             const auto result = planner::AddMemoTasks(memo.id, intent.add);
             if (result != planner::Result::Saved)
                 return result == planner::Result::Full ? "日程已满，清理后重试" : "事项写入失败，请重试";
-            saved_notice = intent.add.size() == 1 ? "已加入日程 · " + intent.add.front().title
-                                                  : "已加入日程 · 共 " + std::to_string(intent.add.size()) + " 项";
+            const auto calendars = std::count_if(intent.add.begin(), intent.add.end(), [](const auto &t) {
+                return t.kind == planner::ItemKind::Calendar;
+            });
+            saved_notice = "已存 " + std::to_string(intent.add.size() - calendars) + " 待办 " +
+                           std::to_string(calendars) + " 日程";
             added = std::move(intent.add);
         }
     }
@@ -253,7 +289,10 @@ bool Start(bool recording, uint32_t id) {
         if (reminder_audio.load()) { Notice("正在播放提醒，播完后再按住录音"); return false; }
         if (state.memos.size() >= store::kMaxMemos) { Notice("待处理已满，请先处理或删除"); return false; }
         std::vector<planner::Task> tasks;
-        if (!planner::ReadTasks(tasks)) { Notice("日程存储不可用，请重试"); return false; }
+        if (!planner::ReadSyncRows(tasks)) {
+            Notice("日程存储不可用，请重试");
+            return false;
+        }
         // A deleted recording can still own a live task. Reusing its ID
         // would make a genuinely new dictation look like a committed retry.
         do { id = esp_random(); }

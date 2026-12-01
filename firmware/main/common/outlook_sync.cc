@@ -1,4 +1,7 @@
 #include "outlook_sync.h"
+#include "official_todos.h"
+#include "board.h"
+#include "voice_contract.h"
 #include "outlook_calendar.h"
 #include "almanac.h"
 #include "time_zone.h"
@@ -74,7 +77,16 @@ bool LoadCache() {
     Subscriptions saved;
     if (split != data.npos && !DecodeSubscriptions(data.substr(0, split), saved)) return false;
     loaded = Decode(split == data.npos ? data : data.substr(split + 1), cached);
-    if (loaded) subscriptions = std::move(saved);
+    if (loaded) {
+        for (auto &source : saved.sources)
+            if (source.role == 2) source.role = 1;
+        for (auto &event : cached) {
+            event.labels.clear();
+            event.done = false;
+            event.completed_date = 0;
+        }
+        subscriptions = std::move(saved);
+    }
     return loaded;
 }
 
@@ -373,6 +385,7 @@ void Worker(void* arg) {
         const auto r =
             Http(EventUrl(edit.key, edit.calendar), edit.payload, access, "UTC", method, edit.etag);
         wrote = r.status == (edit.op == "create" ? 201 : edit.op == "delete" ? 204 : 200);
+        if (wrote && edit.op == "delete" && !planner::CalendarDeleted(edit.key)) error = "清单删除待核对";
         if (wrote && edit.op == "create") {
             Json saved(cJSON_Parse(r.body.c_str()), cJSON_Delete);
             std::lock_guard lock(mutex);
@@ -386,6 +399,56 @@ void Worker(void* arg) {
                 error = "云端日程已更改，请刷新";
             else
                 error = "写入失败 HTTP " + std::to_string(r.status);
+        }
+    }
+    bool needs_directory = false, missing_destination = false;
+    std::vector<planner::Task> drafts;
+    size_t delivered = 0;
+    if (error.empty() && !access.empty() && (edit.op.empty() || edit.op == "sync") &&
+        planner::ReadSyncRows(drafts)) {
+        for (auto task : drafts) {
+            using planner::CalendarLink;
+            if (task.calendar != CalendarLink::Create && task.calendar != CalendarLink::Sending)
+                continue;
+            auto dest = std::find_if(prefs.sources.begin(), prefs.sources.end(),
+                                     [](const Source &s) { return s.primary && (s.role == 1 || s.role == 4) && s.writable; });
+            if (dest == prefs.sources.end()) {
+                needs_directory = prefs.sources.empty();
+                missing_destination = !needs_directory;
+                break;
+            } // Fetch the calendar directory before routing a draft.
+            const auto job = official::JobId(Board::GetInstance().GetUuid(), task.id);
+            const bool all = task.minutes < 0;
+            const int end = all && !task.end_date ? planner::AddDays(task.date, 1) : task.end_date;
+            const int offset = time_zone::OffsetMinutes();
+            const auto request =
+                "{\"op\":\"create\",\"job\":\"" + job + "\",\"type\":" + std::to_string(int(all)) +
+                ",\"start\":" + std::to_string(task.date) + ",\"m\":" + std::to_string(all ? 0 : task.minutes) +
+                ",\"end\":" + std::to_string(end) + ",\"n\":" + std::to_string(all ? 0 : task.end_minutes) +
+                ",\"offset\":" + std::to_string(offset) +
+                ",\"title\":" + voice::contract::JsonString(task.title) + "}";
+            Mutation create;
+            if (!PrepareMutation(request, {}, offset, create, error)) break;
+            if (task.calendar == CalendarLink::Create) {
+                if (!planner::UpdateCalendarLink(task, CalendarLink::Sending)) {
+                    error = "日程草稿已更改";
+                    break;
+                }
+                task.calendar = CalendarLink::Sending;
+            }
+            auto r = Http(EventUrl("", dest->id), create.payload, access, "UTC", HTTP_METHOD_POST);
+            if (r.status != 201) {
+                if (r.status == 401) access_until = 0;
+                error = "Outlook 日程待重试";
+                break;
+            }
+            Json response(cJSON_Parse(r.body.c_str()),cJSON_Delete);
+            const auto key = Field(response.get(),"id");
+            if (key.empty() || !planner::UpdateCalendarLink(task,CalendarLink::Linked,key)) {
+                error = "日历回执待重试";
+                break;
+            }
+            if (++delivered == 4) break;
         }
     }
     if (error.empty() && !access.empty()) {
@@ -412,12 +475,35 @@ void Worker(void* arg) {
                   &prefs, time_zone::OffsetMinutes(), cached)) {
             std::lock_guard lock(mutex);
             if (!InstallLocked(std::move(events), std::move(prefs))) error = "日历缓存保存失败";
+            else {
+                std::vector<planner::Task> projected, linked;
+                AppendToPlanner(cached, time_zone::OffsetMinutes(), projected);
+                const auto installation = Board::GetInstance().GetUuid();
+                for (auto& t : projected) {
+                    const auto& e = cached[t.id - 1];
+                    if (t.kind == planner::ItemKind::Checklist) continue;
+                    t.id = 0;
+                    if (e.transaction.size() == 32) {
+                        char* end = nullptr;
+                        const auto id = strtoul(e.transaction.c_str() + 24, &end, 16);
+                        if (id && !*end && e.transaction == official::JobId(installation, id)) t.id = id;
+                    }
+                    // A newly created event in the device Outlook editor also gets an official checkbox.
+                    if (e.mirror || (wrote && edit.op == "create" && e.key == written_id))
+                        t.delivery = planner::Delivery::Create;
+                    linked.push_back(std::move(t));
+                }
+                if (!planner::ReconcileCalendar(linked, planner::AddDays(planner::Today(), -8)))
+                    error = "日历清单缓存待重试";
+            }
         }
     }
     {
         std::lock_guard lock(mutex);
-        retry_after = time(nullptr) + (error.empty() ? 3600 : 900);
+        retry_after =
+            time(nullptr) + (error.empty() ? ((delivered == 4 || needs_directory) ? 2 : 3600) : 90);
         message = error.empty() ? "已同步 " + std::to_string(cached.size()) + " 项" : error;
+        if (missing_destination && error.empty()) message = "请订阅可写的默认日历以发送草稿";
         if (!edit.op.empty()) {
             write_state = (wrote || (fetch_only && error.empty())) ? "saved" : "failed";
             if (wrote && !error.empty()) message = "云端已保存，缓存待刷新";
@@ -493,7 +579,12 @@ bool SetClient(const std::string& id) {
 }
 bool Forget() {
     std::lock_guard lock(mutex);
-    if (running) return false;
+    std::vector<planner::Task> rows;
+    if (running || !planner::ReadSyncRows(rows) || std::any_of(rows.begin(), rows.end(), [](const auto &t) {
+            return t.calendar == planner::CalendarLink::Sending;
+        }))
+        return false;
+    if (!planner::ReconcileCalendar({})) return false;
     Nvs store(NVS_READWRITE);
     if (!store.h || nvs_erase_all(store.h) || nvs_commit(store.h)) return false;
     active_slot = -1;
@@ -539,7 +630,17 @@ UsbAction PollUsb() {
     for (int i = 0; i < n; ++i) {
         if (buf[i] == '\n' || buf[i] == '\r') {
             if (!overflow) {
-                if (line.starts_with("calendar client ")) {
+                if (line.starts_with("todo bind ")) {
+                    auto split = line.find(' ', 10);
+                    bool ok = split != line.npos &&
+                              official::Configure(line.substr(split + 1), line.substr(10, split - 10));
+                    printf("Official binding: %s\n", ok ? "saved" : "rejected");
+                } else if (line == "todo sync") {
+                    official::RequestSync();
+                    request = UsbAction::Official;
+                } else if (line == "todo status") {
+                    printf("Official status: %s\n", official::Status().c_str());
+                } else if (line.starts_with("calendar client ")) {
                     printf("Outlook: %s\n", SetClient(line.substr(16)) ? "client saved" : "client rejected");
                 } else if (line == "calendar sync") {
                     request = UsbAction::Sync;
@@ -553,7 +654,7 @@ UsbAction PollUsb() {
             }
             overflow = false;
             line.clear();
-        } else if (line.size() < 80)
+        } else if (line.size() < 548)
             line += buf[i];
         else
             overflow = true;
@@ -607,16 +708,38 @@ std::string EditorState(bool with_events) {
         cJSON_AddNumberToObject(root.get(), "publicCoverage", almanac::Coverage(year));
         const auto meta = EncodeSubscriptions(subscriptions);
         if (meta.empty() || !cJSON_AddRawToObject(root.get(), "subscriptions", meta.c_str())) return {};
-        const auto events = Encode(cached);
+        std::vector<planner::Task> rows;
+        uint32_t version = 0;
+        if (!planner::ReadTasks(rows,&version) || !cJSON_AddNumberToObject(root.get(),"planner_revision",version))
+            return {};
+        Events visible = cached;
+        for (auto& e : visible) {
+            auto item = std::find_if(rows.begin(),rows.end(),[&](const auto& t){return t.event_key == e.key;});
+            if (item != rows.end() && !e.reference && !e.holiday) {
+                e.done = item->done;
+                e.completed_date = item->completed_date;
+            }
+        }
+        const auto events = Encode(visible);
         if (events.empty() || !cJSON_AddRawToObject(root.get(), "events", events.c_str())) return {};
     }
     std::unique_ptr<char, decltype(&cJSON_free)> data(cJSON_PrintUnformatted(root.get()), cJSON_free);
     return data ? data.get() : "";
 }
+bool CheckEvent(const std::string& key, bool done, uint32_t expected_revision) {
+    std::lock_guard lock(mutex);
+    if (key.empty() || !LoadCache() || planner::Revision() != expected_revision) return false;
+    auto it = std::find_if(cached.begin(), cached.end(), [&](const auto& e) { return e.key == key; });
+    if (it == cached.end() || it->reference || it->holiday) return false;
+    std::vector<planner::Task> event;
+    AppendToPlanner({*it}, time_zone::OffsetMinutes(), event);
+    return planner::CheckCalendarEvent(event.front(), done, expected_revision);
+}
+
 bool Submit(const std::string& json, std::string& error) {
     std::lock_guard lock(mutex);
     if (json == last_command && (write_state == "saved" || write_state == "pending")) return true;
-    if (running || requested_until) {
+    if (running || requested_until || official::Busy()) {
         error = "设备正在同步，请稍后重试";
         return false;
     }
@@ -630,9 +753,14 @@ bool Submit(const std::string& json, std::string& error) {
     }
     Mutation m;
     if (!PrepareMutation(json, cached, time_zone::OffsetMinutes(), m, error)) return false;
+    if (m.op == "check") {
+        error = "待办请使用官方待办页";
+        return false;
+    }
     if (m.op == "subscriptions") {
         auto prefs = subscriptions;
-        if (!SelectSubscriptions(json, prefs)) {
+        if (!SelectSubscriptions(json, prefs) || std::any_of(prefs.sources.begin(), prefs.sources.end(),
+                                                             [](const Source &s) { return s.role == 2; })) {
             error = "订阅已更改或选项无效";
             return false;
         }
@@ -733,6 +861,17 @@ void Tick(bool online) {
         }
     }
     auto now = time(nullptr);
+    static uint32_t checked_revision = 0;
+    if (!refresh.empty() && checked_revision != planner::Revision()) {
+        std::vector<planner::Task> rows;
+        if (planner::ReadSyncRows(rows)) {
+            checked_revision = planner::Revision();
+            if (std::any_of(rows.begin(), rows.end(), [](const auto &t) {
+                    return t.calendar == planner::CalendarLink::Create;
+                }))
+                retry_after = std::min<int64_t>(retry_after, time(nullptr) + 1);
+        }
+    }
     const bool manual = requested_until != 0;
     if (!online || now < 1577836800) return;
     if (!manual && (refresh.empty() || (retry_after > now && retry_after - now <= 3600))) {
@@ -781,7 +920,24 @@ uint32_t Revision() { return revision.load(); }
 bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) {
     std::lock_guard lock(mutex);
     if (!LoadCache()) return false;
-    AppendToPlanner(cached, offset, tasks);
+    std::vector<planner::Task> projected;
+    AppendToPlanner(cached, offset, projected);
+    const auto installation = Board::GetInstance().GetUuid();
+    for (auto& e : projected) {
+        const auto& transaction = cached[e.id - 1].transaction;
+        const auto existing = std::find_if(tasks.begin(), tasks.end(), [&](const auto& row) {
+            if (!row.event_key.empty()) return row.event_key == e.event_key;
+            return row.calendar != planner::CalendarLink::None && transaction.size() == 32 &&
+                   transaction == official::JobId(installation, row.id);
+        });
+        if (existing == tasks.end())
+            tasks.push_back(std::move(e));
+        else if (e.kind == planner::ItemKind::Holiday)
+            *existing = std::move(e);
+    }
+    std::stable_sort(tasks.begin(), tasks.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
+    });
     rev = revision.load();
     return true;
 }

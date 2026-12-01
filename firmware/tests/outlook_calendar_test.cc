@@ -26,6 +26,15 @@ int main() {
     Events events;
     std::string error;
     assert(Fetch(get, 20261130, events, error) && events.size() == 3);
+    Events classified;
+    auto classified_get = [&](const std::string& url,const std::string& zone) {
+        auto json = get(url,zone);
+        const auto subject = json.find("\"subject\":\"定期会议\"");
+        if (subject != json.npos) json.insert(subject,"\"categories\":[\"NOTE4C Reference\"],");
+        return json;
+    };
+    assert(Fetch(classified_get,20261130,classified,error));
+    for (const auto& e : classified) assert(e.reference == (e.key == "repeat1" || e.key == "h1"));
     Events cached;
     assert(Decode(Encode(events), cached) && cached == events);
     assert(!Decode("[{}", cached) && cached == events);

@@ -33,7 +33,7 @@ std::string Escape(const std::string& s) {
 
 bool HolidayCalendar(std::string name) {
     std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
-    for (auto word : {"holiday", "节日", "節日", "假日", "假期", "节假", "節假"})
+    for (auto word : {"birthday", "生日", "誕生日", "纪念日", "紀念日", "anniversar", "holiday", "节日", "節日", "假日", "假期", "节假", "節假"})
         if (name.find(word) != name.npos) return true;
     return false;
 }
@@ -64,16 +64,6 @@ bool ParseStamp(const char* s, int& date, int& minute, bool round_end) {
 
 bool Stamp(const cJSON* row, const char* key, int& date, int& minute, bool round_end) {
     return ParseStamp(Str(cJSON_GetObjectItemCaseSensitive(row, key), "dateTime"), date, minute, round_end);
-}
-
-std::string Title(std::string s) {
-    for (char& c : s)
-        if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
-    if (s.find_first_not_of(' ') == s.npos) return "无标题";
-    if (s.size() <= planner::kMaxTitleBytes) return s;
-    size_t n = planner::kMaxTitleBytes - strlen("…");
-    while ((static_cast<unsigned char>(s[n]) & 0xc0) == 0x80) --n;
-    return s.substr(0, n) + "…";
 }
 
 bool Valid(const Event& e) {
@@ -155,7 +145,7 @@ bool DecodeSubscriptions(const std::string& data, Subscriptions& subs) {
     for (auto row = rows->child; row; row = row->next) {
         const auto* role = cJSON_GetObjectItemCaseSensitive(row, "role");
         if (!cJSON_IsNumber(role) || role->valueint != role->valuedouble || role->valueint < 0 ||
-            role->valueint > 2)
+            role->valueint > 4)
             return false;
         Source s{Str(row, "id"), Str(row, "name"), role->valueint,
                  cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "writable")) != 0,
@@ -233,24 +223,34 @@ bool Fetch(const GetPage& get, int today, Events& result, std::string& error, Su
         if (!source.role) continue;
         if (!ok) break;
         const std::string base = std::string(graph) + "me/calendars/" + Escape(id);
-        const auto query = "/calendarView?startDateTime=" + IsoDate(source.role == 2 ? checklist_from : from) +
-                           "T00:00:00Z&endDateTime=" + IsoDate(until) +
-                           "T00:00:00Z&$top=16&$select=id,subject,start,end,isAllDay,isCancelled,"
-                           "originalStartTimeZone,isOrganizer,changeKey,categories,lastModifiedDateTime";
+        const auto query =
+            "/calendarView?startDateTime=" + IsoDate(source.role == 2 ? checklist_from : from) +
+            "T00:00:00Z&endDateTime=" + IsoDate(until) +
+            "T00:00:00Z&$top=16&$select=id,subject,start,end,isAllDay,isCancelled,"
+            "originalStartTimeZone,isOrganizer,changeKey,categories,lastModifiedDateTime,transactionId";
         ok = EachPage(get, base + query, [&](const cJSON* row) {
             if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "isCancelled"))) return true;
             const auto flag = cJSON_GetObjectItemCaseSensitive(row, "isAllDay");
             Event e;
+            e.transaction = Str(row, "transactionId");
             e.key = Str(row, "id");
-            e.title = Title(Str(row, "subject"));
+            e.title = planner::DisplayTitle(Str(row, "subject"));
             e.all_day = cJSON_IsTrue(flag);
             e.holiday = holiday && e.all_day;
+            e.reference = holiday || source.role == 3;
+            const auto* categories = cJSON_GetObjectItemCaseSensitive(row, "categories");
+            if (cJSON_IsArray(categories)) {
+                for (auto c = categories->child; c; c = c->next)
+                    if (cJSON_IsString(c) && std::string_view(c->valuestring) == "NOTE4C Reference")
+                        e.reference = true;
+            }
+            e.mirror = !e.reference && source.role == 4;
             if (writable && !holiday && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "isOrganizer"))) {
                 e.etag = Str(row, "@odata.etag");
                 const std::string change = Str(row, "changeKey");
                 if (e.etag.empty() && !change.empty()) e.etag = "W/\"" + change + "\"";
             }
-            if (source.role == 2 && !e.etag.empty()) {
+            if (source.role == 2 && !e.reference && !e.etag.empty()) {
                 auto* cats = cJSON_GetObjectItemCaseSensitive(row, "categories");
                 if (!cJSON_IsArray(cats)) return false;
                 std::unique_ptr<char, decltype(&cJSON_free)> labels(cJSON_PrintUnformatted(cats), cJSON_free);
@@ -432,6 +432,10 @@ std::string Encode(const Events& events) {
         Json row(cJSON_CreateObject(), cJSON_Delete);
         if (!row || !cJSON_AddStringToObject(row.get(), "id", e.key.c_str()) ||
             !cJSON_AddStringToObject(row.get(), "title", e.title.c_str()) ||
+            (!e.transaction.empty() &&
+             !cJSON_AddStringToObject(row.get(), "transaction", e.transaction.c_str())) ||
+            (e.reference && !cJSON_AddTrueToObject(row.get(),"reference")) ||
+            (e.mirror && !cJSON_AddTrueToObject(row.get(),"mirror")) ||
             !cJSON_AddStringToObject(row.get(), "etag", e.etag.c_str()) ||
             !cJSON_AddStringToObject(row.get(), "labels", e.labels.c_str()) ||
             !cJSON_AddBoolToObject(row.get(), "done", e.done) ||
@@ -461,6 +465,9 @@ bool Decode(const std::string& data, Events& events) {
         auto type = number("type");
         Event e{Str(row, "id"), Str(row, "title"), number("start"), number("m"),     number("end"),
                 number("n"),    type > 0,          type == 2,       Str(row, "etag")};
+        e.transaction = Str(row, "transaction");
+        e.reference = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row,"reference"));
+        e.mirror = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row,"mirror"));
         e.labels = Str(row, "labels");
         e.done = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(row, "done"));
         if (cJSON_GetObjectItemCaseSensitive(row, "completed_date")) {
@@ -478,17 +485,21 @@ void AppendToPlanner(const Events& events, int offset, std::vector<planner::Task
     uint32_t id = 0;
     for (const auto& e : events) {
         planner::Task task{++id, e.start, e.minute, e.title, false, 0, e.end, e.end_minute};
+        task.event_key = e.key;
         task.done = e.done;
         task.completed_date = e.completed_date;
         task.kind = !e.labels.empty() ? planner::ItemKind::Checklist
-                    : e.holiday       ? planner::ItemKind::Holiday
+                    : (e.holiday || e.reference) ? planner::ItemKind::Holiday
                                       : planner::ItemKind::Calendar;
         if (e.all_day)
             task.minutes = -1;
         else {
             Shift(task.date, task.minutes, offset);
             Shift(task.end_date, task.end_minutes, offset);
-            if (task.date == task.end_date && task.minutes == task.end_minutes) task.end_date = 0;
+            if (task.date == task.end_date && task.minutes == task.end_minutes) {
+                task.end_date = 0;
+                task.end_minutes = -1;
+            }
         }
         tasks.push_back(std::move(task));
     }

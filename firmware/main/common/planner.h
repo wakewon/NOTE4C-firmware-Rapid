@@ -7,7 +7,15 @@
 
 namespace planner {
 
+enum class CalendarLink : uint8_t { None, Create, Sending, Linked };
 enum class ItemKind { Todo, Calendar, Holiday, Checklist };
+
+// Local is the default for records from earlier firmware. Only new routed items are published.
+enum class Delivery : uint8_t { Local, Create, Sending, Clean, Edit, Remove, CalendarReceipt };
+// Bit 0 denotes both fields (including initial creation and earlier pending records).
+constexpr unsigned kDetailsChanged = 1, kDoneChanged = 2, kTitleChanged = 4, kScheduleChanged = 8;
+constexpr unsigned kTitleMask = kDetailsChanged | kTitleChanged;
+constexpr unsigned kScheduleMask = kDetailsChanged | kScheduleChanged;
 
 // Dates are local civil dates (YYYYMMDD). -1 is an all-day task.
 struct Task {
@@ -20,8 +28,16 @@ struct Task {
     int end_date = 0;          // Local date and minute of the exclusive interval end.
     int end_minutes = -1;      // No end date/time for a point reminder or all-day task.
     bool reminded = false;
-    ItemKind kind = ItemKind::Todo;  // Calendar rows exist only in the display snapshot.
-    int completed_date = 0;  // Local civil day the task was checked, zero if unknown.
+    ItemKind kind = ItemKind::Todo; // Includes local calendar drafts waiting for Outlook.
+    int completed_date = 0;         // Civil completion day, zero if unknown.
+    Delivery delivery = Delivery::Local;
+    uint32_t cloud_id = 0; // Zectrix ID; independent of the stable local row ID.
+    uint8_t changes = 0;
+    bool undated = false;
+    CalendarLink calendar = CalendarLink::None;
+    std::string event_key{};
+    bool outside_calendar = false;
+    bool operator==(const Task &) const = default;
 };
 
 constexpr size_t kMaxTasks = 96;
@@ -35,6 +51,20 @@ int MondayOfWeek(int date);
 int AddDays(int date, int days);
 int AddMonths(int date, int months);
 bool ValidTask(const Task& task);
+std::string DisplayTitle(std::string title);
+bool RouteNew(Task &task, const std::string &type); // auto, todo or calendar
+bool ReadSyncRows(std::vector<Task> &out);
+bool StoreSyncResult(const Task &expected, Delivery state, uint32_t cloud_id = 0);
+bool ResetOfficialBaseline();
+bool ImportOfficial(const std::vector<Task> &rows, int today);
+bool MemoRecorded(uint32_t memo);
+bool ReadReminderTasks(std::vector<Task> &out, uint32_t *revision = nullptr);
+bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::string& key = {});
+bool ReconcileCalendar(const std::vector<Task>& events, int window_start = 0);
+bool CalendarDeleted(const std::string& key);
+bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision = 0);
+bool Overdue(const Task& task, int today, int minute);
+bool NeedsCalendar(const Task& task);
 bool IntersectsDates(const Task& task, int first, int last);
 // The input snapshot is sorted by the store. Pointers borrow from that snapshot.
 std::vector<const Task*> TasksOnDate(const std::vector<Task>& tasks, int date);
@@ -45,7 +75,7 @@ bool ReadTasks(std::vector<Task>& out, uint32_t* revision = nullptr);
 uint32_t Revision();
 bool SetDone(uint32_t id, bool done);
 
-enum class Operation { Add, Edit, Check, Remove };
+enum class Operation { Add, Edit, Check, Remove, Retry, Mirror };
 enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
 
 // expected_revision protects a browser edit from overwriting intervening

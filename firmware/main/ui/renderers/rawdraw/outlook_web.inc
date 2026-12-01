@@ -12,8 +12,8 @@ select,input,button{font:inherit;padding:7px;border:1px solid #a99f90;border-rad
 .primary{color:white;background:#9d2923}label{display:block;margin-bottom:7px}input:not([type=checkbox]){width:100%}
 .dates{display:grid;grid-template-columns:1fr 1fr;gap:8px}.event{padding:9px 0;border-bottom:1px solid #cec7bb}.event strong{overflow-wrap:anywhere}
 small{color:#5c584f}.buttons{justify-content:flex-start;flex-wrap:wrap}#msg{min-height:1.6em;color:#852820}
-</style><main><header><h1>Outlook 日历</h1><a href="/planner">本机待办</a></header>
-<form id="unlock"><label>设备网页管理屏幕上的日历编辑码<input id="pin" inputmode="numeric" maxlength="8" required autocomplete="off"></label>
+</style><main><header><h1>Outlook 日历</h1><a href="/planner">日程待办</a></header>
+<form id="unlock"><label>设备屏幕上的网页编辑码<input id="pin" inputmode="numeric" maxlength="8" required autocomplete="off"></label>
 <button class="primary">打开日历</button></form><p id="msg" role="status"></p>
 <section id="content" hidden><details><summary>订阅日历与同步范围</summary><form id="subscriptions">
 <label>从今天起同步未来 <select id="months" aria-label="同步月数"></select></label>
@@ -36,9 +36,9 @@ function subscriptions(d){
  for(const s of prefs.sources){
   const label=document.createElement('label'), role=document.createElement('select');
   label.textContent=s.name+(s.writable?'':'（只读）');role.dataset.id=s.id;
-  role.add(new Option('不订阅',0));role.add(new Option('日程',1));if(s.writable)role.add(new Option('清单',2));
+  role.add(new Option('不订阅',0));role.add(new Option('可勾选日程',1));role.add(new Option('节日、生日与纪念日',3));role.add(new Option('同步到官方待办',4));
   role.value=s.role;label.append(role);sources.append(label);
-  if(s.role && s.writable)target.add(new Option(s.name+(s.role===2?' · 清单':''),s.id,false,s.primary));
+  if(s.role && s.writable)target.add(new Option(s.name,s.id,false,s.primary));
  }
  if([...target.options].some(o=>o.value===previous))target.value=previous;
  if(!prefs.sources.length)sources.textContent='请先从 Outlook 刷新日历目录。';
@@ -79,8 +79,12 @@ async function load(){
   row.className=e.done?'event done':'event';title.textContent=e.title;const v=local(e);
   meta.textContent=[v.start,e.type?'全天':v.m,'至',v.end,e.type?'':v.n,e.type===2?'节假日':''].join(' ');
   row.append(title,meta);
+  if(!e.reference && e.type!==2)row.append(button(e.done?'撤销完成':'标记完成',async()=>{
+    if(writing)return;writing=true;
+    try{await api('/api/tasks',{op:'event_check',key:e.id,done:!e.done,revision:d.planner_revision});await load();$('msg').textContent='完成状态已保存'}
+    catch(err){$('msg').textContent=err.message}finally{writing=false}
+  }));
   if(e.etag){const controls=document.createElement('div');controls.className='buttons';
-   if(e.labels)controls.append(button(e.done?'撤销完成':'标记完成',()=>submit({op:'check',id:e.id,etag:e.etag,done:!e.done})));
    controls.append(button('编辑',()=>{if(!writing){fill(e);$('title').focus()}}),button('删除',()=>{if(!writing&&confirm('从 Outlook 删除「'+e.title+'」？'))submit({op:'delete',id:e.id,etag:e.etag})}));row.append(controls)}
   const folded = e.done && e.completed_date > 0 && e.completed_date <= d.fold_cutoff;
     (folded ? older : list).append(row);

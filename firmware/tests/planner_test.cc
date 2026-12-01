@@ -109,8 +109,9 @@ static void TestIntervalsAndDelivery() {
     Task midnight = night;
     midnight.end_minutes = 0;
     assert(ValidTask(midnight) && !IntersectsDates(midnight, 20270101, 20270101));
+    assert(ValidTask({0,20261231,-1,"全天待办",false,0,20270101,0}));
     for (const Task& bad : std::vector<Task>{
-             {0,20261231,-1,"全天无终点",false,0,20270101,0},
+             {0,20261231,-1,"全天结束日期无效",false,0,20261231,0},
              {0,20261231,120,"起止相同",false,0,20261231,120},
              {0,20261231,120,"结束过早",false,0,20261230,120},
              {0,20261231,120,"结束日期错误",false,0,20260229,120},

@@ -7,6 +7,7 @@
 #include "application.h"
 #include "common/photo_storage.h"
 #include "common/planner.h"
+#include "common/official_todos.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
 #include "common/outlook_sync.h"
@@ -319,6 +320,7 @@ void ApTransferServer::RunStartSequence() {
 
     running_ = true;
     starting_ = false;
+    outlook::OpenEditorSession(true);
     ready_mode_.store(TransferMode::kAp, std::memory_order_release);
     NotifyState(kApStarted, GetApIp());
 }
@@ -559,6 +561,8 @@ bool ApTransferServer::StartHttpServer() {
         {.uri="/api/outlook/events", .method=HTTP_POST, .handler=OutlookEventsHandler, .user_ctx=this},
         {.uri="/api/outlook", .method=HTTP_GET, .handler=OutlookConfigHandler, .user_ctx=this},
         {.uri="/api/outlook", .method=HTTP_POST,.handler=OutlookConfigHandler, .user_ctx=this},
+        {.uri="/api/official", .method=HTTP_GET, .handler=OfficialConfigHandler, .user_ctx=this},
+        {.uri="/api/official", .method=HTTP_POST, .handler=OfficialConfigHandler, .user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_GET,    .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/api/tasks",  .method=HTTP_POST,   .handler=PlannerTasksHandler,.user_ctx=this},
         {.uri="/upload",     .method=HTTP_POST,   .handler=UploadHandler,      .user_ctx=this},
@@ -697,13 +701,14 @@ esp_err_t ApTransferServer::OutlookPageHandler(httpd_req_t* req) {
     return SendPage(req,page,sizeof(page)-1);
 }
 
-bool ApTransferServer::AllowCalendarEditor(httpd_req_t* req) {
+bool ApTransferServer::AllowCalendarEditor(httpd_req_t *req, bool allow_ap) {
     char pin[12]{};
     const auto& ip=GetApIp();
-    if (!IsLanMode() || (!VoiceHeaderIs(req,"Host",ip.c_str()) && !VoiceHeaderIs(req,"Host",(ip+":80").c_str())) ||
-        ((req->method==HTTP_POST || httpd_req_get_hdr_value_len(req,"Origin")) &&
-         !VoiceHeaderIs(req,"Origin",("http://"+ip).c_str()) &&
-         !VoiceHeaderIs(req,"Origin",("http://"+ip+":80").c_str()))) {
+    if ((!IsLanMode() && !(allow_ap && IsApMode())) ||
+        (!VoiceHeaderIs(req, "Host", ip.c_str()) && !VoiceHeaderIs(req, "Host", (ip + ":80").c_str())) ||
+        ((req->method == HTTP_POST || httpd_req_get_hdr_value_len(req, "Origin")) &&
+         !VoiceHeaderIs(req, "Origin", ("http://" + ip).c_str()) &&
+         !VoiceHeaderIs(req, "Origin", ("http://" + ip + ":80").c_str()))) {
         VoiceReply(req,"403 Forbidden",R"({"error":"请使用设备显示的局域网地址"})");return false;
     }
     if(httpd_req_get_hdr_value_str(req,"X-Calendar-Pin",pin,sizeof(pin)) || !outlook::AllowEditor(pin)){
@@ -880,7 +885,26 @@ esp_err_t ApTransferServer::PlannerPageHandler(httpd_req_t* req) {
     return SendPage(req, page, sizeof(page) - 1);
 }
 
+esp_err_t ApTransferServer::OfficialConfigHandler(httpd_req_t *req) {
+    auto *self = static_cast<ApTransferServer *>(req->user_ctx);
+    if (!self || !self->AllowHotspotConfig(req, "X-Note4c-Official"))
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请通过设备配置热点绑定官方待办"})");
+    if (req->method == HTTP_GET)
+        return VoiceReply(req, "200 OK", (std::string(R"({"csrf":")") + self->voice_csrf_ + R"("})").c_str());
+    if (!VoiceHeaderIs(req, "Content-Type", "application/json"))
+        return VoiceReply(req, "415 Unsupported Media Type", R"({"error":"需要 JSON 请求"})");
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 1024, true), cJSON_Delete);
+    const auto *key = VoiceString(body.get(), "key");
+    const auto *device = VoiceString(body.get(), "device");
+    if (!key || !device || !official::Configure(key, device))
+        return VoiceReply(req, "409 Conflict",
+                          R"({"error":"请检查密钥和设备 ID，已有同步记录时须使用原设备 ID"})");
+    return VoiceReply(req, "200 OK", R"({"ok":true})");
+}
+
 esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
+    auto *self = static_cast<ApTransferServer *>(req->user_ctx);
+    if (!self || !self->AllowCalendarEditor(req, true)) return ESP_OK;
     auto reply = [req](const char* status, const char* json) {
         httpd_resp_set_status(req, status);
         SendJson(req, json);
@@ -902,7 +926,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                  static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch,
                  planner::AddDays(planner::Today(), -3));
         std::string response(prefix);
-        char fields[180];
+        char fields[320];
         char escaped[2 * planner::kMaxTitleBytes + 8];
         bool first = true;
         for (const auto& task : tasks) {
@@ -916,10 +940,22 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                      task.end_date, task.end_minutes, task.done ? "true" : "false", task.completed_date);
             response += fields;
             response += escaped;
+            const bool calendar = task.kind == planner::ItemKind::Calendar;
+            const bool bound = task.calendar == planner::CalendarLink::Linked;
+            const bool dual = task.calendar != planner::CalendarLink::None;
+            const char* source = dual ? (task.delivery == planner::Delivery::Local ? "outlook" : "both") :
+                task.delivery == planner::Delivery::Local ? "local" : "official";
+            const char* state = task.delivery == planner::Delivery::Sending ? "sending" :
+                (dual && !bound) ? "queued" : task.delivery == planner::Delivery::Clean ? "synced" :
+                task.delivery == planner::Delivery::Local ? "local" : "queued";
+            snprintf(fields,sizeof(fields),R"(,"source":"%s","state":"%s","kind":"%s","linked":%s,"can_mirror":%s,"undated":%s)",
+                     source,state,calendar ? "calendar" : "todo",bound?"true":"false",
+                     !dual && task.cloud_id && planner::NeedsCalendar(task) ? "true":"false",task.undated?"true":"false");
+            response += fields;
             response += '}';
             first = false;
         }
-        response += "]}";
+        response += R"(],"official_status":")" + official::Status() + R"("})";
         return reply("200 OK", response.c_str());
     }
 
@@ -950,11 +986,30 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         return reply("202 Accepted", R"({"success":true})");
     }
 
+    if (strcmp(op->valuestring, "sync") == 0) {
+        official::RequestSync();
+        return reply("202 Accepted", R"({"success":true})");
+    }
+    if (strcmp(op->valuestring,"event_check") == 0) {
+        const auto* key = VoiceString(body.get(),"key");
+        const auto* done = cJSON_GetObjectItemCaseSensitive(body.get(),"done");
+        int64_t version;
+        if (!key || !cJSON_IsBool(done) || !integer("revision",0,UINT32_MAX,version) ||
+            !outlook::CheckEvent(key,cJSON_IsTrue(done),version))
+            return reply("409 Conflict",R"({"error":"日程已变化或仅供展示，请刷新"})");
+        official::RequestSync();
+        return reply("200 OK",R"({"success":true})");
+    }
     planner::Operation operation;
     if (strcmp(op->valuestring, "add") == 0) operation = planner::Operation::Add;
     else if (strcmp(op->valuestring, "edit") == 0) operation = planner::Operation::Edit;
+    else if (strcmp(op->valuestring, "mirror") == 0) operation = planner::Operation::Mirror;
     else if (strcmp(op->valuestring, "check") == 0) operation = planner::Operation::Check;
-    else if (strcmp(op->valuestring, "remove") == 0) operation = planner::Operation::Remove;
+    else if (strcmp(op->valuestring, "retry") == 0) {
+        if (official::Busy()) return reply("409 Conflict", R"({"error":"正在同步，请稍后重试"})");
+        operation = planner::Operation::Retry;
+    } else if (strcmp(op->valuestring, "remove") == 0)
+        operation = planner::Operation::Remove;
     else return reply("400 Bad Request", R"({"error":"操作无效"})");
 
     int64_t revision, id = 0;
@@ -964,7 +1019,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     }
     planner::Task task;
     task.id = static_cast<uint32_t>(id);
-    if (operation != planner::Operation::Remove) {
+    if (operation != planner::Operation::Remove && operation != planner::Operation::Retry && operation != planner::Operation::Mirror) {
         const cJSON* done = cJSON_GetObjectItemCaseSensitive(body.get(), "done");
         if (!cJSON_IsBool(done)) return reply("400 Bad Request", R"({"error":"完成状态无效"})");
         task.done = cJSON_IsTrue(done);
@@ -972,11 +1027,12 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     if (operation == planner::Operation::Add || operation == planner::Operation::Edit) {
         int64_t date, minutes;
         const cJSON* title = cJSON_GetObjectItemCaseSensitive(body.get(), "title");
-        if (!cJSON_IsString(title) || !integer("date", 10101, 99991231, date) ||
+        if (!cJSON_IsString(title) || !integer("date", 0, 99991231, date) ||
             !integer("minutes", -1, 1439, minutes)) {
             return reply("400 Bad Request", R"({"error":"请检查事项、日期及时间"})");
         }
-        task.date = static_cast<int>(date);
+        task.undated = date == 0;
+        task.date = task.undated ? 20000101 : static_cast<int>(date);
         task.minutes = static_cast<int>(minutes);
         task.title = title->valuestring;
         if (cJSON_GetObjectItemCaseSensitive(body.get(), "end_date") ||
@@ -1001,14 +1057,52 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                 }
             }
         }
+        const auto *type_field = cJSON_GetObjectItemCaseSensitive(body.get(), "kind");
+        const char *kind = VoiceString(body.get(), "kind");
+        if (type_field && !kind) return reply("400 Bad Request", R"({"error":"事项类型无效"})");
+        std::string route = kind ? kind : "auto";
+        bool legacy = false;
+        if (operation == planner::Operation::Edit) {
+            std::vector<planner::Task> entries;
+            if (!planner::ReadSyncRows(entries))
+                return reply("503 Service Unavailable", R"({"error":"设备存储读取失败"})");
+            for (const auto &entry : entries)
+                if (entry.id == task.id) {
+                    if (entry.calendar == planner::CalendarLink::Linked)
+                        return reply("409 Conflict",R"({"error":"标题和时间请在 Outlook 日历编辑器修改"})");
+                    legacy = entry.delivery == planner::Delivery::Local;
+                    const char *existing = legacy                                      ? "local"
+                                           : entry.kind == planner::ItemKind::Calendar ? "calendar"
+                                                                                       : "todo";
+                    if (route != "auto" && route != existing)
+                        return reply("400 Bad Request", R"({"error":"已有事项的同步目标不能更改"})");
+                    if (entry.cloud_id && entry.minutes >= 0 && task.minutes < 0)
+                        return reply("400 Bad Request",
+                                     R"({"error":"官方接口不能清除已有提醒时间，可以修改时间或另建一项"})");
+                    route = existing;
+                    break;
+                }
+        }
+        if (!legacy && !planner::RouteNew(task, route))
+            return reply(
+                "400 Bad Request",
+                R"({"error":"请检查起止日期和时间，全天事项只需日期，定时日程需要完整起止"})");
+
     }
     switch (planner::ChangeTask(operation, task, static_cast<uint32_t>(revision))) {
-        case planner::Result::Saved: return reply("200 OK", R"({"success":true})");
-        case planner::Result::Conflict: return reply("409 Conflict", R"({"error":"任务已更改"})");
-        case planner::Result::Invalid: return reply("400 Bad Request", R"({"error":"事项或日期无效"})");
-        case planner::Result::Full: return reply("422 Unprocessable Content", R"({"error":"已达 96 项上限"})");
-        case planner::Result::Missing: return reply("404 Not Found", R"({"error":"待办已删除"})");
-        default: return reply("503 Service Unavailable", R"({"error":"无法写入设备存储"})");
+    case planner::Result::Saved:
+        official::RequestSync();
+        return reply("200 OK", R"({"success":true})");
+    case planner::Result::Conflict:
+        return reply("409 Conflict", R"({"error":"任务已更改"})");
+    case planner::Result::Invalid:
+        return reply("400 Bad Request", R"({"error":"事项或日期无效"})");
+    case planner::Result::Full:
+        return reply("422 Unprocessable Content", R"({"error":"已达 96 项上限"})");
+    case planner::Result::Missing:
+        return reply("404 Not Found", R"({"error":"待办已删除"})");
+    default:
+        return reply("503 Service Unavailable", R"({"error":"无法写入设备存储"})");
     }
 }
 

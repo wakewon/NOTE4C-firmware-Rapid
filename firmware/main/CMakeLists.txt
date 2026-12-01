@@ -59,6 +59,8 @@ set(SOURCES
     "common/planner_store.cc"
     "common/outlook_calendar.cc"
     "common/outlook_sync.cc"
+    "common/official_todos.cc"
+    "common/official_sync.cc"
     "common/almanac.cc"
     "common/calendar_bulletin.cc"
     "common/reminder_schedule.cc"

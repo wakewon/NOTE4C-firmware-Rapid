@@ -28,21 +28,29 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 #clock-state{margin:6px 0;font-variant-numeric:tabular-nums}
 </style></head><body><main>
 <header><h1>日程手册</h1><nav aria-label="设备管理"><a href="/">设备首页</a><a href="/gallery">相册传图</a></nav></header>
-<form id="editor"><h2 id="form-title">添加事项</h2>
+<form id="unlock"><label>设备屏幕上的网页编辑码<input id="pin" type="password" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" autocomplete="off" required></label><div class="actions"><button class="primary">打开事项</button></div></form>
+<form id="editor" hidden><h2 id="form-title">添加事项</h2>
 <label>事项<input id="title" type="text" required maxlength="120" autocomplete="off" placeholder="待办内容"></label>
-<div class="dates"><label>日期<input id="date" type="date" min="0001-01-01" max="9999-12-31" required></label>
-<label><span id="time-label">提醒时间（留空为全天）</span><input id="time" type="time"></label></div>
+<label>事项类型<select id="kind"><option value="auto">自动判断</option><option value="todo">待办</option><option value="calendar">日程</option><option value="local" hidden>本机原有事项</option></select></label>
+<small>只填日期即可建立全天待办。全天和区间事项同时进入 Outlook 和极趣云，完成状态在极趣云同步。</small>
+<div class="dates"><label>日期<input id="date" type="date" min="0001-01-01" max="9999-12-31"></label>
+<label><span id="time-label">提醒时间（可选）</span><input id="time" type="time"></label></div>
 <label><input id="interval" type="checkbox" aria-controls="ends"> 设置结束时间</label>
-<div id="ends" class="dates" hidden><label>结束日期<input id="end-date" type="date" min="0001-01-01" max="9999-12-31"></label>
-<label>结束时间<input id="end-time" type="time"></label></div>
+<div id="ends" class="dates" hidden><label><span id="end-day-label">结束日期</span><input id="end-date" type="date" min="0001-01-01" max="9999-12-31"></label>
+<label id="end-clock">结束时间<input id="end-time" type="time"></label></div>
 <div class="actions"><button id="save" class="primary" type="submit" disabled>保存事项</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
 <div class="summary"><h2>全部事项</h2><button id="reload">刷新</button></div>
+<p><small id="sync-status"></small> <button id="sync" hidden>同步官方待办</button></p>
 <p id="status" role="status" aria-live="polite"></p><div id="tasks"></div>
 <details id="history" hidden><summary id="history-label"></summary><div id="older"></div></details>
 <footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
 <label>时区<select id="zone"></select></label>
 <div class="actions"><button id="save-zone" type="button">保存时区</button></div>
 <small>设备联网后自动校准时间，无需手动设置。时区为固定偏移，不随夏令时切换。</small></footer>
+<footer><h2>极趣云待办</h2><details><summary>绑定官方待办列表</summary><p>打开设备的「语音配置热点」，连接后填写极趣云 API Key 和该账号名下的设备 ID。</p>
+<label>设备 ID<input id="official-device" autocomplete="off" placeholder="AA:BB:CC:DD:EE:FF" maxlength="17"></label>
+<label>API Key<input id="official-key" type="password" autocomplete="off" maxlength="512"></label>
+<div class="actions"><button id="bind">保存绑定</button><button id="unbind">停用同步</button></div><p id="official-result" role="status"></p></details></footer>
 <footer><h2>Outlook 日历</h2><p><a href="/calendar">打开 Outlook 日历编辑器</a></p>
 <p>进入「设置 → 日程 → Outlook 日历」登录或同步。设备通过 Wi-Fi 自动读取日历。</p>
 <details><summary>账号配置</summary><p>打开「设置 → 网络 → 语音配置热点」，连接热点后从本页保存 Microsoft Entra 应用 ID。</p>
@@ -52,6 +60,21 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 </main><script>
 'use strict';
 const el=id=>document.getElementById(id);
+async function bind(disable){
+  if(disable && !confirm('停用官方待办同步？设备将保留已缓存的事项。'))return;
+  const key=el('official-key'), device=el('official-device'), msg=el('official-result');
+  if(!disable && (!key.value || !device.value.trim())){msg.textContent='请填写设备 ID 和 API Key';return}
+  const headers={'X-Note4c-Official':'1'};
+  try{
+    let r=await fetch('/api/official',{headers,cache:'no-store'}), data=await r.json();
+    if(!r.ok)throw Error(data.error);
+    r=await fetch('/api/official',{method:'POST',headers:{...headers,'Content-Type':'application/json','X-Note4c-CSRF':data.csrf},
+      body:JSON.stringify({key:disable?'':key.value.trim(),device:device.value.trim()})});
+    data=await r.json();if(!r.ok)throw Error(data.error);
+    msg.textContent=disable?'已停用同步':'已保存绑定，设备联网后将核对列表归属并同步。';
+  }catch(e){msg.textContent=e.message}finally{key.value=''}
+}
+el('bind').onclick=()=>bind(false);el('unbind').onclick=()=>bind(true);
 async function configureOutlook(op){
   if(op==='forget'&&!confirm('解除本机的 Outlook 绑定并清除已下载的日历？'))return;
   const msg=el('outlook-result'), headers={'X-Note4c-Outlook':'1'};
@@ -79,15 +102,19 @@ function timeText(minutes){
 }
 function updateInterval(){
   const active=el('interval').checked;
+  const allDay=active && !el('time').value;
+  el('end-clock').hidden=allDay;
+  el('end-day-label').textContent=allDay?'结束日期（不含当天）':'结束日期';
   el('ends').hidden=!active;
-  el('time-label').textContent=active?'开始时间':'提醒时间（留空为全天）';
-  el('time').required=active;
+  el('time-label').textContent=active?'开始时间':'提醒时间（可选）';
+  el('time').required=active && !allDay;
   el('end-date').required=active;
-  el('end-time').required=active;
+  el('end-time').required=active && !allDay;
   if(active&&!el('end-date').value)el('end-date').value=el('date').value;
 }
 function resetEditor(){
   draftChanged=false;editId=0;el('form-title').textContent='添加事项';el('title').value='';el('time').value='';
+  el('kind').disabled=false;el('kind').value='auto';
   el('date').value=localNow().toISOString().slice(0,10);
   el('interval').checked=false;el('end-date').value='';el('end-time').value='';updateInterval();
   el('cancel').hidden=true;
@@ -96,7 +123,8 @@ function edit(item){
   if(busy || (draftChanged && !confirm('放弃当前草稿并编辑选中的待办？')))return;
   draftChanged=false;editId=item.id;editDone=item.done;editRevision=revision;
   el('form-title').textContent='编辑事项';el('title').value=item.title;
-  el('date').value=dateText(item.date);el('time').value=timeText(item.minutes);
+  el('kind').value=item.source==='local'?'local':item.kind;el('kind').disabled=true;
+  el('date').value=item.undated?'':dateText(item.date);el('time').value=timeText(item.minutes);
   el('interval').checked=!!item.end_date;
   el('end-date').value=item.end_date?dateText(item.end_date):'';
   el('end-time').value=item.end_date?timeText(item.end_minutes):'';updateInterval();
@@ -109,19 +137,40 @@ function render(tasks,cutoff){
   for(const item of tasks){
     const row=document.createElement('div');row.className=item.done?'task done':'task';
     const check=document.createElement('input');check.type='checkbox';check.checked=item.done;
+    check.hidden=false;
     check.setAttribute('aria-label',item.title+' 完成状态');
     check.onchange=()=>{check.checked=item.done;mutate({op:'check',id:item.id,done:!item.done,revision})};
     const body=document.createElement('div');body.className='item';
     const title=document.createElement('strong');title.textContent=item.title;
-    const when=document.createElement('time');when.textContent=dateText(item.date)+' · '+(timeText(item.minutes)||'全天');
-    if(item.end_date){
+    const when=document.createElement('time');when.textContent=(item.undated?'':dateText(item.date)+(item.minutes>=0?' · '+timeText(item.minutes):' · 全天'));
+    if(item.end_date && item.minutes<0){
+      when.textContent+=' 至 '+dateText(item.end_date)+'（不含）';
+    }else if(item.end_date){
       when.textContent+=' — '+(item.end_date===item.date?'':dateText(item.end_date)+' · ')+timeText(item.end_minutes);
     }
-    body.append(title,when);
+    const meta=document.createElement('small');
+    meta.textContent=(when.textContent?' · ':'')+({local:'本机',official:'极趣云',outlook:'Outlook',both:'Outlook · 极趣云'}[item.source])+
+        ({queued:' · 待同步',sending:' · 等待云端确认',synced:'',local:''}[item.state]);
+    body.append(title,when,meta);
     const change=document.createElement('button');change.textContent='编辑';change.onclick=()=>edit(item);
     const remove=document.createElement('button');remove.textContent='删除';
     remove.onclick=()=>{if(!busy && confirm('删除「'+item.title+'」？'))mutate({op:'remove',id:item.id,revision})};
     row.append(check,body,change,remove);
+    if(item.linked) {
+      change.textContent='打开日历';change.onclick=()=>{location.href='/calendar'};remove.hidden=true;
+    }
+    if(item.can_mirror){
+      const link=document.createElement('button');link.textContent='加入日历';
+      link.onclick=()=>mutate({op:'mirror',id:item.id,revision});row.append(link);
+    }
+    if(item.state==='sending'){
+      change.disabled=true;remove.disabled=true;
+      if(item.source==='official'||item.source==='both'){
+        const retry=document.createElement('button');retry.textContent='核对后重试';
+        retry.onclick=()=>{if(confirm('已在官方列表核对，并确认创建未成功？'))mutate({op:'retry',id:item.id,revision})};
+        row.append(retry);
+      }
+    }
     const folded = item.done && item.completed_date > 0 && item.completed_date <= cutoff;
     (folded ? older : list).append(row);
   }
@@ -129,10 +178,14 @@ function render(tasks,cutoff){
   el('history-label').textContent='三天前及更早完成（'+older.childElementCount+'）';
 }
 async function load(){
-  const res=await fetch('/api/tasks',{cache:'no-store'});
-  if(!res.ok)throw Error('读取失败，请检查设备连接后刷新。');
+  const res=await fetch('/api/tasks',{cache:'no-store',headers:{'X-Calendar-Pin':el('pin').value}});
+  if(!res.ok){
+    if(res.status===403){revision=null;el('editor').hidden=true;el('unlock').hidden=false;el('sync').hidden=true;render([],0);el('sync-status').textContent=''}
+    throw Error((await res.json()).error||'读取失败，请检查设备连接。');
+  }
   const data=await res.json();revision=data.revision;
   if(data.utc_offset!==offset){offset=data.utc_offset;if(!editId&&!draftChanged)resetEditor()}
+  el('sync-status').textContent=data.official_status;el('editor').hidden=false;el('unlock').hidden=true;el('sync').hidden=false;
   showClock(data.epoch);
   render(data.tasks,data.fold_cutoff);el('save').disabled=false;
   return data.tasks;
@@ -144,14 +197,19 @@ async function mutate(command){
   const fields=['title','date','time','interval','end-date','end-time','save','cancel'];
   if(writingDraft)fields.forEach(id=>el(id).disabled=true);
   try{
-    const res=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command)});
+    const res=await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json','X-Calendar-Pin':el('pin').value},body:JSON.stringify(command)});
     if(res.status===409){
       const latest=await load();
       if(command.op==='edit'){
         const item=latest.find(task=>task.id===editId);
         if(!item){
-          editId=0;el('form-title').textContent='另存为新待办';
-          throw Error('原待办已删除，草稿已保留，可另存为新待办。');
+          if(el('kind').value==='calendar'){
+            resetEditor();throw Error('这条草稿已离开待同步列表，请在 Outlook 日历编辑器核对后再编辑。');
+          }
+          editId=0;el('kind').disabled=false;
+          if(el('kind').value==='local')el('kind').value='auto';
+          el('form-title').textContent='另存为新事项';
+          throw Error('原事项已删除，草稿已保留，可选择保存位置后另存。');
         }
         editRevision=revision;editDone=item.done;
       }
@@ -160,7 +218,7 @@ async function mutate(command){
     if(!res.ok){const e=await res.json();throw Error(e.error||'保存失败')}
     if(command.op==='timezone'){el('status').textContent='时区已保存';setTimeout(reload,800);return}
     if(command.op==='add'||command.op==='edit'||(command.op==='remove' && command.id===editId))resetEditor();
-    await load();el('status').textContent='已保存';
+    await load();el('status').textContent=command.op==='sync'?'已请求同步，请稍后刷新查看结果。':'已保存到设备';
   }catch(err){el('status').textContent=err.message}
   finally{
     if(writingDraft)fields.forEach(id=>el(id).disabled=false);
@@ -175,15 +233,19 @@ el('editor').onsubmit=event=>{
   const civilDate=id=>Number(el(id).value.replaceAll('-',''));
   const minute=id=>{const t=el(id).value;return t?Number(t.slice(0,2))*60+Number(t.slice(3,5)):-1};
   const date=civilDate('date'), minutes=minute('time'), interval=el('interval').checked;
-  const end_date=interval?civilDate('end-date'):0, end_minutes=interval?minute('end-time'):-1;
-  if(interval&&(minutes<0||end_minutes<0||end_date<date||(end_date===date&&end_minutes<=minutes))){
+  const allDay=interval && minutes<0;
+  const end_date=interval?civilDate('end-date'):0, end_minutes=allDay?0:interval?minute('end-time'):-1;
+  if(interval&&(allDay ? end_date<=date : minutes<0||end_minutes<0||end_date<date||(end_date===date&&end_minutes<=minutes))){
     el('status').textContent='结束时间须晚于开始时间。跨天时请调整结束日期。';return;
   }
-  mutate({op:editId?'edit':'add',id:editId,title,date,minutes,end_date,end_minutes,done:editId?editDone:false,
+  const kind=el('kind').value;
+  if(!date && (minutes>=0 || interval || kind==='calendar')){el('status').textContent='请先选择日期。';return}
+  if(kind==='calendar' && minutes>=0 && !interval){el('status').textContent='定时日程需要起止时间。';return}
+  mutate({kind,op:editId?'edit':'add',id:editId,title,date,minutes,end_date,end_minutes,done:editId?editDone:false,
           revision:editId?editRevision:revision});
 };
 el('editor').oninput=()=>{draftChanged=true};
-el('interval').onchange=updateInterval;
+el('interval').onchange=el('kind').onchange=el('time').oninput=updateInterval;
 el('cancel').onclick=resetEditor;
 async function reload(){
   if(busy)return;busy=true;
@@ -201,5 +263,7 @@ for(const [m,place] of Object.entries(ZONES).sort((a,b)=>a[0]-b[0])){
 }
 el('zone').value=String(offset);
 el('save-zone').onclick=()=>mutate({op:'timezone',utc_offset:Number(el('zone').value)});
-resetEditor();reload();
+el('unlock').onsubmit=e=>{e.preventDefault();reload()};
+el('sync').onclick=()=>mutate({op:'sync'});
+resetEditor();
 </script></body></html>)PLANNER"

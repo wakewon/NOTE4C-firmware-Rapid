@@ -59,12 +59,45 @@ int AddMonths(int date, int offset) {
     return year_value * 10000 + month_value * 100 + std::min(date % 100, DaysInMonth(year_value, month_value));
 }
 
+std::string DisplayTitle(std::string s) {
+    for (char& c : s)
+        if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+    if (s.find_first_not_of(' ') == s.npos) return "无标题";
+    if (s.size() <= kMaxTitleBytes) return s;
+    size_t n = kMaxTitleBytes - (sizeof("…") - 1);
+    while ((static_cast<unsigned char>(s[n]) & 0xc0) == 0x80) --n;
+    return s.substr(0, n) + "…";
+}
+
+bool NeedsCalendar(const Task& t) {
+    return !t.undated && (t.kind == ItemKind::Calendar || t.minutes < 0 || t.end_date);
+}
+
+bool Overdue(const Task& t, int today, int minute) {
+    if (t.kind != ItemKind::Todo || t.done || t.undated || !ValidDate(today)) return false;
+    if (t.end_date) return t.end_date < today || (t.end_date == today && t.end_minutes <= minute);
+    return t.date < today || (t.date == today && t.minutes >= 0 && t.minutes < minute);
+}
+
+bool RouteNew(Task &t, const std::string &type) {
+    if (type != "auto" && type != "todo" && type != "calendar") return false;
+    const bool calendar = type == "calendar" || (type == "auto" && t.end_date);
+    if (calendar && (t.undated || (t.minutes >= 0 && !t.end_date))) return false;
+    t.kind = calendar ? ItemKind::Calendar : ItemKind::Todo;
+    t.delivery = Delivery::Create;
+    t.calendar = NeedsCalendar(t) ? CalendarLink::Create : CalendarLink::None;
+    return ValidTask(t);
+}
+
 bool ValidTask(const Task& task) {
+    if (task.undated && (task.kind != ItemKind::Todo || task.minutes >= 0 || task.end_date)) return false;
     if (!ValidDate(task.date) || task.minutes < -1 || task.minutes >= 1440 ||
         task.title.empty() || task.title.size() > kMaxTitleBytes ||
         task.title.find_first_not_of(' ') == std::string::npos) return false;
     if (task.end_date == 0) {
         if (task.end_minutes != -1) return false;
+    } else if (task.minutes == -1) {
+        if (!ValidDate(task.end_date) || task.end_date <= task.date || task.end_minutes != 0) return false;
     } else if (!ValidDate(task.end_date) || task.minutes < 0 || task.end_minutes < 0 ||
                task.end_minutes >= 1440 || task.end_date < task.date ||
                (task.end_date == task.date && task.end_minutes <= task.minutes)) {

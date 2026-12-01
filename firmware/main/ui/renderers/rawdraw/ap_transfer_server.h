@@ -124,7 +124,7 @@ private:
     static esp_err_t GalleryPageHandler(httpd_req_t* req);
     static esp_err_t VoicePageHandler(httpd_req_t* req);
     static esp_err_t OutlookPageHandler(httpd_req_t* req);
-    bool AllowCalendarEditor(httpd_req_t* req);
+    bool AllowCalendarEditor(httpd_req_t *req, bool allow_ap = false);
     static esp_err_t CalendarBulletinHandler(httpd_req_t* req);
     static esp_err_t OutlookEventsHandler(httpd_req_t* req);
     static esp_err_t OutlookConfigHandler(httpd_req_t* req);
@@ -133,6 +133,7 @@ private:
     static esp_err_t IndexHandler(httpd_req_t* req);
     static esp_err_t UploadHandler(httpd_req_t* req);
     static esp_err_t PlannerPageHandler(httpd_req_t* req);
+    static esp_err_t OfficialConfigHandler(httpd_req_t *req);
     static esp_err_t PlannerTasksHandler(httpd_req_t* req);
     static esp_err_t StatusHandler(httpd_req_t* req);
     static esp_err_t SettingsHandler(httpd_req_t* req);

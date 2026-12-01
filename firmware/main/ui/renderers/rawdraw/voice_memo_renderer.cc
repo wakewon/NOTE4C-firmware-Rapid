@@ -319,7 +319,7 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         return;
     }
     if (screen_ == Screen::Saved && !state_.added.empty()) {
-        Band(c, state_.completed ? "已完成待办" : "已加入日程", std::to_string(state_.added.size()) + " 项");
+        Band(c, state_.completed ? (state_.added.front().done ? "已完成事项" : "已恢复未完成") : "已加入日程", std::to_string(state_.added.size()) + " 项");
         for (size_t i = 0; i < std::min<size_t>(4, state_.added.size()); ++i) {
             const int y = 79 + 47 * i;
             const auto& item = state_.added[i];

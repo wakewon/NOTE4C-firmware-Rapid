@@ -53,10 +53,12 @@ int64_t window_checked_at = 0, window_changes_at = 0;
 bool has_provider = false, mock_provider = false;
 bool previous_station = false, previous_local = false;
 std::atomic<uint8_t> sound_mode{static_cast<uint8_t>(Sound::Voice)};
+std::atomic<uint8_t> calendar_mode{static_cast<uint8_t>(Sound::Voice)};
 std::atomic<int> volume{70};
 constexpr char kNamespace[] = "reminder";
 
-bool VoiceMode() { return sound_mode.load() == static_cast<uint8_t>(Sound::Voice); }
+Sound Mode(const planner::Task& task) { return GetSound(task.kind == planner::ItemKind::Calendar); }
+bool VoiceMode() { return GetSound() == Sound::Voice || GetSound(true) == Sound::Voice; }
 bool ValidVolume(int percent) {
     return std::find(std::begin(kVolumeLevels), std::end(kVolumeLevels), percent) != std::end(kVolumeLevels);
 }
@@ -112,7 +114,10 @@ void LoadPlan(int64_t now) {
     const bool had_snapshot = loaded;
     const bool changed = !loaded || planner::Revision() != version;
     if (changed) {
-        if (!planner::ReadTasks(tasks, &version)) { loaded = false; return; }
+        if (!planner::ReadReminderTasks(tasks, &version)) {
+            loaded = false;
+            return;
+        }
         loaded = true;
     }
     CheckConfig();
@@ -126,7 +131,7 @@ void LoadPlan(int64_t now) {
     window_changes_at = std::numeric_limits<int64_t>::max();
     std::vector<std::string> wanted;
     for (const auto& t : tasks) {
-        if (!has_provider || t.done || t.reminded || t.minutes < 0) continue;
+        if (Mode(t) != Sound::Voice || !has_provider || t.done || t.reminded || t.minutes < 0) continue;
         const auto start = StartEpoch(t);
         if (start < now - kGrace) continue;
         if (start > now + kHorizon) {
@@ -168,10 +173,10 @@ void Fetch(void* pointer) {
             voice::ProviderConfig cfg;
             if (!HasAudioProvider(cfg)) break;
             std::vector<planner::Task> latest;
-            if (!planner::ReadTasks(latest)) break;
+            if (!planner::ReadReminderTasks(latest)) break;
             const auto name = CacheName(task);
             const auto still_current = [&](const planner::Task& t) {
-                return t.id == task.id && InCacheWindow(t,time(nullptr)) && CacheName(t) == name;
+                return Mode(t) == Sound::Voice && t.id == task.id && InCacheWindow(t,time(nullptr)) && CacheName(t) == name;
             };
             if (std::none_of(latest.begin(), latest.end(), still_current)) { ++completed; continue; }
             std::vector<int16_t> pcm;
@@ -181,7 +186,7 @@ void Fetch(void* pointer) {
                 break;
             }
             if (permission_version != voice::ProviderConfigRevision()) break;
-            if (!planner::ReadTasks(latest)) break;
+            if (!planner::ReadReminderTasks(latest)) break;
             if (std::none_of(latest.begin(), latest.end(), still_current)) { ++completed; continue; }
             if (!cache::Save(batch->order, name, pcm, FreeBudget())) break;
             if (permission_version != voice::ProviderConfigRevision()) {
@@ -204,7 +209,7 @@ void StartCache(int64_t now) {
     auto batch = std::make_unique<Batch>();
     batch->order = candidates;
     for (const auto& task : tasks) {
-        if (!InCacheWindow(task,now)) continue;
+        if (Mode(task) != Sound::Voice || !InCacheWindow(task,now)) continue;
         const auto name = CacheName(task);
         if (!cache::Has(catalog, name) && std::find(candidates.begin(), candidates.end(), name) != candidates.end())
             batch->jobs.push_back(task);
@@ -269,7 +274,7 @@ void Deliver(void* pointer) {
         if (job->sound == Sound::Voice && HasAudioProvider(config)) cache::Load(CacheName(*task), clip);
         // Claim the exact still-live occurrence durably immediately before the
         // two side effects. A reset must not replay a notification in a loop.
-        const auto result = IsDue(*task,time(nullptr)) ? planner::MarkReminded(*task) : planner::Result::Invalid;
+        const auto result = Mode(*task) != Sound::Off && IsDue(*task,time(nullptr)) ? planner::MarkReminded(*task) : planner::Result::Invalid;
         if (result == planner::Result::Saved || result == planner::Result::StorageError) {
             if (result == planner::Result::StorageError) {
                 Application::GetInstance().Schedule([missed = *task]{ RememberUncommitted(missed); });
@@ -340,7 +345,8 @@ void Tick(bool station_connected, bool local_service) {
         RetryMarks(now);
         for (const auto& t : tasks) {
             if (!IsDue(t,now) || FindUncommitted(t)) continue;
-            const auto sound = GetSound();
+            const auto sound = Mode(t);
+            if (sound == Sound::Off) continue;
             // A silent notice does not need the speaker, so a recording in
             // progress does not hold it back.
             const bool audible = sound != Sound::Silent;
@@ -364,15 +370,18 @@ void Tick(bool station_connected, bool local_service) {
 void LoadSettings() {
     Settings settings(kNamespace, false);
     const int mode = settings.GetInt("sound", static_cast<int>(Sound::Voice));
-    if (mode >= 0 && mode <= static_cast<int>(Sound::Silent)) sound_mode.store(static_cast<uint8_t>(mode));
+    if (mode >= 0 && mode <= static_cast<int>(Sound::Off)) sound_mode.store(static_cast<uint8_t>(mode));
+    const int cal = settings.GetInt("calendar_sound",sound_mode.load());
+    calendar_mode.store(cal >= 0 && cal <= int(Sound::Off) ? cal : sound_mode.load());
     const int percent = settings.GetInt("volume", 70);
     if (ValidVolume(percent)) volume.store(percent);
 }
-Sound GetSound() { return static_cast<Sound>(sound_mode.load()); }
-void SetSound(Sound sound) {
-    if (sound == GetSound()) return;
-    sound_mode.store(static_cast<uint8_t>(sound));
-    Settings(kNamespace, true).SetInt("sound", static_cast<int>(sound));
+Sound GetSound(bool calendar) { return static_cast<Sound>((calendar ? calendar_mode : sound_mode).load()); }
+void SetSound(Sound sound, bool calendar) {
+    if (sound == GetSound(calendar)) return;
+    (calendar ? calendar_mode : sound_mode).store(static_cast<uint8_t>(sound));
+    Settings(kNamespace,true).SetInt(calendar ? "calendar_sound" : "sound",int(sound));
+    InvalidateSchedule();
     // Turning voice back on may find clips to fetch at the next connection.
     if (sound == Sound::Voice) permit_connected_retry = true;
     ESP_LOGI(kTag, "Reminder sound mode %d", static_cast<int>(sound));
@@ -384,7 +393,7 @@ void SetVolume(int percent) {
     Settings(kNamespace, true).SetInt("volume", percent);
 }
 bool PlayRecordingTone(AudioCodec& codec, bool start) {
-    if (GetSound() == Sound::Silent || codec.output_enabled()) return false;
+    if (GetSound() >= Sound::Silent || codec.output_enabled()) return false;
     ApplyVolume(codec);
     codec.EnableOutput(true);
     if (!codec.output_enabled()) return false;
@@ -404,8 +413,8 @@ bool PlayRecordingTone(AudioCodec& codec, bool start) {
     return true;
 }
 
-bool Preview() {
-    if (GetSound() == Sound::Silent || playing.load() || !voice::TryClaimReminderAudio()) return false;
+bool Preview(bool calendar) {
+    if (GetSound(calendar) >= Sound::Silent || playing.load() || !voice::TryClaimReminderAudio()) return false;
     playing.store(true);
     if (xTaskCreate(PlayPreview, "reminder_demo", 4096, nullptr, 4, nullptr) == pdPASS) return true;
     playing.store(false);
@@ -427,7 +436,7 @@ bool DueWithin(int seconds) {
     if (now < kFirstValidEpoch || !loaded) return false;
     return std::any_of(tasks.begin(), tasks.end(), [&](const planner::Task& t) {
         const auto when = StartEpoch(t);
-        return !t.done && !t.reminded && when > now && when <= now + seconds && !FindUncommitted(t);
+        return Mode(t) != Sound::Off && !t.done && !t.reminded && when > now && when <= now + seconds && !FindUncommitted(t);
     });
 }
 bool CacheBusy() { return fetching.load(); }
@@ -455,9 +464,9 @@ int NextWakeSeconds(bool wifi_enabled) {
     if (wifi_enabled && !tasks.empty()) CheckConfig();
     for (const auto& t : tasks) {
         const auto when = StartEpoch(t);
-        if (t.done || t.reminded || !when || when < now-kGrace || FindUncommitted(t)) continue;
+        if (Mode(t) == Sound::Off || t.done || t.reminded || !when || when < now-kGrace || FindUncommitted(t)) continue;
         next = std::min(next, std::max(now+1, when));
-        if (!wifi_enabled || !has_provider || mock_provider || !VoiceMode() || when <= now) continue;
+        if (!wifi_enabled || !has_provider || mock_provider || Mode(t) != Sound::Voice || when <= now) continue;
         const auto start_window = when - kHorizon;
         if (start_window <= now) {
             const auto name = CacheName(t);

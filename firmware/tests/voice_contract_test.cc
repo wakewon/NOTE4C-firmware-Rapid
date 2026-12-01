@@ -174,6 +174,51 @@ void TestCompletion() {
     assert(error == "请说明要添加的事项，或要完成哪一项");
 }
 
+void TestNamedReopen() {
+    using voice::contract::ReopenResult;
+    using voice::contract::ResolveReopen;
+    std::vector<planner::Task> tasks{{1,20261201,-1,"提交报销",true},
+        {2,20261201,540,"设计评审",true,0,20261201,600,false,planner::ItemKind::Calendar},
+        {3,20261201,-1,"评审纪念日",true,0,0,-1,false,planner::ItemKind::Holiday}};
+    planner::Task match;
+    assert(ResolveReopen("请把报销改回未完成。",tasks,match)==ReopenResult::Matched && match.id==1);
+    assert(ResolveReopen("取消勾选「设计评审」",tasks,match)==ReopenResult::Matched && match.id==2);
+    assert(ResolveReopen("撤销设计评审的完成状态",tasks,match)==ReopenResult::Matched && match.id==2);
+    assert(ResolveReopen("把提交报销撤销",tasks,match)==ReopenResult::Matched && match.id==1);
+    assert(ResolveReopen("明天整理报销",tasks,match)==ReopenResult::Other);
+    for (auto command : {"撤销", "撤销刚才的操作", "不要撤销提交报销", "撤销评审纪念日", "撤销全部", "把不存在的事项改回未完成", "撤销这个"})
+        assert(ResolveReopen(command,tasks,match)==ReopenResult::Ambiguous);
+    tasks.push_back(tasks.front()); tasks.back().id=4; tasks.back().done=false;
+    assert(ResolveReopen("把提交报销改回未完成",tasks,match)==ReopenResult::Ambiguous);
+}
+
+void TestRouting() {
+    auto parse = [](const std::string &items, std::vector<planner::Task> &tasks) {
+        std::string error;
+        return voice::contract::ParseTasksResponse(Reply(R"({"status":"ready","items":[)" + items + "]}"),
+                                                   tasks, error);
+    };
+    const std::string todo =
+        R"({"kind":"todo","title":"买牛奶","date":null,"time":null,"end_date":null,"end_time":null})";
+    const std::string day =
+        R"({"kind":"calendar","title":"参展","date":"2028-02-29","time":null,"end_date":"2028-03-02","end_time":null})";
+    std::vector<planner::Task> tasks;
+    assert(parse(todo + "," + day, tasks) && tasks.size() == 2);
+    assert(tasks[0].undated && tasks[0].kind == planner::ItemKind::Todo);
+    assert(tasks[1].kind == planner::ItemKind::Calendar && tasks[1].minutes == -1 &&
+           tasks[1].end_date == 20280302);
+    assert(tasks[0].delivery == planner::Delivery::Create && tasks[1].delivery == planner::Delivery::Create);
+    assert(parse(With(day,"calendar","todo"),tasks) && tasks[0].calendar == planner::CalendarLink::Create);
+    for (auto bad : {With(todo, "todo", "calendar"), With(todo, "todo", "unknown"),
+                     With(todo, R"("time":null)", R"("time":"11:00")")}) {
+        assert(!parse(day + "," + bad, tasks) && tasks.empty());
+    }
+    auto point =
+        With(With(todo, R"("date":null)", R"("date":"2028-02-29")"), R"("time":null)", R"("time":"11:00")");
+    assert(parse(point, tasks) && tasks[0].minutes == 660);
+    assert(!parse(With(point, "todo", "calendar"), tasks));
+}
+
 void TestTranscriptAndWav() {
     std::string txt;
     assert(voice::contract::ParseTranscript(R"({"text":"明天取快递","duration_ms":5100})", txt));
@@ -257,6 +302,8 @@ void TestSpeechChunks() {
 
 int main() {
     TestCompletion();
+    TestRouting();
+    TestNamedReopen();
     TestTasks();
     TestModelResponseFormatting();
     TestIntervalWithNestedPoint();

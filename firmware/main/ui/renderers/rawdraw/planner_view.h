@@ -46,7 +46,7 @@ struct PlannerDayInfo {
 PlannerDayInfo DescribePlannerDay(int date);
 
 std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
-                                                    const std::vector<planner::Task>& tasks);
+                                                    const std::vector<planner::Task>& tasks, int today = 0, int minute = -1);
 
 struct BoardFrame {
     int64_t now=0;

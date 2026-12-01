@@ -34,6 +34,8 @@ private:
     int browse_date_ = 0;
     int64_t date_mode_until_us_ = 0;
     uint32_t selected_id_ = 0;
+    int loaded_day_ = 0;
+    bool selected_draft_ = false;
     planner::ItemKind selected_kind_ = planner::ItemKind::Todo;
     uint32_t bulletin_revision_=0;
     int64_t board_deadline_=0, manual_board_until_=0;

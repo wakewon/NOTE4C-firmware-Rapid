@@ -43,6 +43,18 @@ c++ -std=c++20 -fsanitize=address,undefined -I main -I managed_components/espres
 /tmp/note4c_outlook_test
 ```
 
+## Official todo synchronization
+
+Run from `firmware/` using the cJSON object from the Outlook test above. The simulated service loses both a successful create response and a completion response. The test verifies reconciliation, account scope, edits in both directions, deletions, calendar reminder updates and suppression after removal.
+
+```sh
+c++ -std=c++20 -fsanitize=address,undefined -pthread '-DPLANNER_DIRECTORY="."' \
+  -I main -I managed_components/espressif__cjson/cJSON tests/official_todos_test.cc \
+  main/common/official_todos.cc main/common/planner.cc main/common/planner_store.cc \
+  /tmp/note4c_outlook_json.o -o /tmp/note4c_official_test
+/tmp/note4c_official_test
+```
+
 ## Public calendar data
 
 The 2026 annual tables are stable fixtures. The second run reads the persisted cache from the first run. Run from `firmware/` after building the cJSON object above.

@@ -21,7 +21,7 @@ struct MemoState {
     std::string notice;
     uint32_t last_saved_memo = 0;
     std::vector<planner::Task> added;  // Most recent committed batch shown on the screen.
-    bool completed = false;            // `added` lists tasks this memo marked done.
+    bool completed = false;            // `added` lists items whose completion state was requested.
 };
 MemoState GetMemoState();
 uint32_t MemoRevision();

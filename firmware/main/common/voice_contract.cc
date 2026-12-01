@@ -256,18 +256,29 @@ bool ClockTime(const cJSON* value, int& minutes) {
 }
 
 bool ReadItem(const cJSON* item, planner::Task& task) {
-    if (!cJSON_IsObject(item) || cJSON_GetArraySize(item) != 5) return false;
+    const auto *kind = Field(item, "kind");
+    if (!cJSON_IsObject(item) || cJSON_GetArraySize(item) != (kind ? 6 : 5)) return false;
+    if (kind && String(kind) != "todo" && String(kind) != "calendar") return false;
     task.title = String(Field(item, "title"));
-    if (!ClockDate(String(Field(item, "date")), task.date)) return false;
+    task.undated = cJSON_IsNull(Field(item, "date"));
+    if (task.undated) {
+        // No due date is a supported inbox task. The stored day is only a display anchor.
+        if (String(kind) != "todo") return false;
+        task.date = 20000101;
+    } else if (!ClockDate(String(Field(item, "date")), task.date))
+        return false;
     const auto* start = Field(item, "time");
     if (!cJSON_IsNull(start) && !ClockTime(start, task.minutes)) return false;
     const auto* end_date = Field(item, "end_date");
     const auto* end_time = Field(item, "end_time");
     if (!cJSON_IsNull(end_date) || !cJSON_IsNull(end_time)) {
-        if (!ClockDate(String(end_date), task.end_date) || !ClockTime(end_time, task.end_minutes))
+        if (!ClockDate(String(end_date), task.end_date)) return false;
+        if (kind && task.minutes < 0 && cJSON_IsNull(end_time))
+            task.end_minutes = 0;
+        else if (!ClockTime(end_time, task.end_minutes))
             return false;
     }
-    return planner::ValidTask(task);
+    return planner::RouteNew(task, kind ? std::string(String(kind)) : "auto");
 }
 uint32_t Le32(const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -302,6 +313,79 @@ bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
 }
 
 namespace contract {
+// Only a named state change is accepted. An unqualified undo must never fall
+// through to the model and become a new task or a guessed completion.
+ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& tasks, planner::Task& match) {
+    auto normalize = [](View input) {
+        std::string out;
+        for (char c : input)
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') out.push_back(c);
+        return out;
+    };
+    const std::string text = normalize(transcript);
+    View name(text);
+    for (auto s : {View("。"), View("！"), View("."), View("!")})
+        if (name.ends_with(s)) name.remove_suffix(s.size());
+    if (name.starts_with("请")) name.remove_prefix(View("请").size());
+    if (name.starts_with("帮我")) name.remove_prefix(View("帮我").size());
+    bool command = false;
+    const bool names_target = name.starts_with("把") || name.starts_with("将");
+    for (auto prefix : {View("取消勾选"), View("撤销勾选"), View("撤销完成"), View("撤销")}) {
+        if (name.starts_with(prefix)) {
+            name.remove_prefix(prefix.size());
+            command = true;
+            break;
+        }
+    }
+    if (name.starts_with("把") || name.starts_with("将")) name.remove_prefix(View("把").size());
+    for (auto suffix : {View("的完成状态"), View("的完成标记"), View("的勾选"), View("改回未完成"),
+                        View("恢复为未完成"), View("标记为未完成"), View("改为未完成"), View("取消勾选")}) {
+        if (name.ends_with(suffix)) {
+            name.remove_suffix(suffix.size());
+            command = true;
+            break;
+        }
+    }
+    if (!command && names_target && name.ends_with("撤销")) {
+        name.remove_suffix(View("撤销").size());
+        command = true;
+    }
+    if (!command) {
+        for (auto word : {View("撤销"), View("取消勾选"), View("改回未完成"), View("恢复为未完成")})
+            if (name.find(word) != View::npos) return ReopenResult::Ambiguous;
+        return ReopenResult::Other;
+    }
+    if (name.starts_with("「") && name.ends_with("」") && name.size() >= 6)
+        name = name.substr(3, name.size() - 6);
+    if (name.starts_with("“") && name.ends_with("”") && name.size() >= 6)
+        name = name.substr(3, name.size() - 6);
+    for (auto pronoun : {View(""), View("它"), View("这个"), View("那个"), View("这条"), View("那条"),
+                         View("这件事"), View("那件事"), View("当前事项"), View("当前项目")})
+        if (name == pronoun) return ReopenResult::Ambiguous;
+    for (auto word :
+         {View("刚才"), View("上一步"), View("上一项"), View("上一条"), View("全部"), View("所有")})
+        if (name.find(word) != View::npos) return ReopenResult::Ambiguous;
+    const planner::Task* exact = nullptr;
+    const planner::Task* partial = nullptr;
+    size_t exact_count = 0, partial_count = 0;
+    for (const auto& t : tasks) {
+        if (t.kind != planner::ItemKind::Todo && t.kind != planner::ItemKind::Calendar) continue;
+        const auto title = normalize(t.title);
+        if (title == name) {
+            exact = &t;
+            ++exact_count;
+        }
+        if (name.size() >= 4 && title.find(name) != std::string::npos) {
+            partial = &t;
+            ++partial_count;
+        }
+    }
+    const auto* target = exact_count == 1 ? exact : (!exact_count && partial_count == 1 ? partial : nullptr);
+    if (!target) return ReopenResult::Ambiguous;
+    match = *target;
+    return ReopenResult::Matched;
+}
+
 bool ValidText(View text, size_t max_bytes) {
     return !text.empty() && text.size() <= max_bytes && Utf8(text) &&
            text.find_first_not_of(" \t\r\n") != View::npos &&
@@ -429,8 +513,9 @@ bool ParseIntentResponse(const std::string& body, const std::vector<planner::Tas
     for (const auto* item = items->child; item; item = item->next) {
         planner::Task task;
         if (!ReadItem(item, task)) return false;
-        const bool duplicate = std::any_of(parsed.begin(), parsed.end(), [&](const planner::Task& previous) {
-            return previous.title == task.title && previous.date == task.date &&
+        const bool duplicate = std::any_of(parsed.begin(), parsed.end(), [&](const planner::Task &previous) {
+            return previous.kind == task.kind && previous.undated == task.undated &&
+                   previous.title == task.title && previous.date == task.date &&
                    previous.minutes == task.minutes && previous.end_date == task.end_date &&
                    previous.end_minutes == task.end_minutes;
         });

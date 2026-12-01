@@ -13,6 +13,8 @@ struct Event {
     std::string labels{};  // JSON category array for calendar-backed checklists.
     bool done = false;
     int completed_date = 0;
+    std::string transaction{};
+    bool reference = false, mirror = false;
     bool operator==(const Event&) const = default;
 };
 constexpr size_t kMaxEvents = 256;
@@ -21,7 +23,7 @@ using Events = std::vector<Event>;
 using GetPage = std::function<std::string(const std::string& url, const std::string& timezone)>;
 struct Source {
     std::string id, name;
-    int role = 1;  // 0 hidden, 1 agenda, 2 checklist
+    int role = 1;  // 0 hidden, 1 agenda, 2 legacy checklist, 3 reference dates, 4 linked actions
     bool writable = false, primary = false;
     bool operator==(const Source&) const = default;
 };
