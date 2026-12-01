@@ -33,7 +33,7 @@ empty lists, settings tab/option focus, navigation wrap and help rendering.
 
 ## Outlook calendar snapshots
 
-From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, checklist category updates, and cache preservation on incomplete results. The UI test above also exercises an event and a local task with the same numeric ID.
+From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, read compatibility for legacy checklist categories, rejection of category writes, and cache preservation on incomplete results. The UI test above also exercises an event and a local task with the same numeric ID.
 
 ```sh
 cc -fsanitize=address,undefined -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4c_outlook_json.o
@@ -206,3 +206,32 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
 The fixture covers a cross-year overnight event containing two simultaneous
 point reminders, the 24-hour prefetch boundary, the late-delivery limit, silent
 all-day and completed items, file quotas and offline audio integrity.
+
+## Calendar and reminder provider selection
+
+The service suite uses the ESP application's actual CalDAV codec, Dida adapter and planner store. It checks namespaced account switches, explicit copy, Dida create recovery without user-visible tags, preservation of user labels, offline completion, date conversion, malformed responses, local retention and remote deletion. Run from `firmware/` with the host Expat development library installed.
+
+```sh
+cc -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/n4-agenda-json.o
+c++ -std=c++20 -fsanitize=address,undefined -pthread -DPLANNER_DIRECTORY='"."' \
+  -I main -I managed_components/espressif__cjson/cJSON tests/agenda_services_test.cc \
+  main/common/agenda_remote.cc main/common/dav_codec.cc main/common/planner_store.cc \
+  main/common/planner.cc main/common/official_todos.cc /tmp/n4-agenda-json.o -lexpat -o /tmp/n4-agenda-test
+/tmp/n4-agenda-test
+```
+
+### Independent migration of existing items
+
+Run from the firmware directory. This checks all four selections, legacy calendar intervals, independent destinations after reboot and atomic handling of a full store.
+
+```sh
+c++ -std=c++20 -pthread -DPLANNER_DIRECTORY='"."' -I main tests/agenda_migration_test.cc main/common/planner.cc main/common/planner_store.cc -o /tmp/note4c-migration
+/tmp/note4c-migration
+```
+
+### Web management session
+
+```sh
+c++ -std=c++20 -pthread -I main -I tests/stubs tests/management_session_test.cc main/common/management_session.cc -o /tmp/note4c-session
+/tmp/note4c-session
+```

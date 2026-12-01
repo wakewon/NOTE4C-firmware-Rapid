@@ -377,13 +377,17 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
         const int lines = focus ? 1 + extra_lines : 1;
         const int h = row_h + 16 * (lines - 1);
         const bool late = date == today && planner::Overdue(item,today,minute);
-        const Color paper = focus ? BLACK : late ? YELLOW : WHITE;
+        const Color paper = focus ? BLACK : WHITE;
         const Color ink = focus ? WHITE : BLACK;
-        p.Fill(x,y,right-x,h,paper);
+        p.Fill(x, y, right - x, h - 2, paper);
         ItemMark(p,x+4,y+5,item,ink,paper);
         int left = title_x;
         if (late) {
-            p.Text(left,y+4,"逾期",kBody,focus ? YELLOW : RED);
+            // A short dotted rail and a text label survive monochrome refresh.
+            const Color accent = focus ? WHITE : RED;
+            for (int dot = y + 3; dot < y + h - 3; dot += 4)
+                p.Fill(x, dot, 2, 2, accent);
+            p.Text(left, y + 4, "逾期", kBody, accent);
             left += 36;
         }
         const auto clock = When(item,date);

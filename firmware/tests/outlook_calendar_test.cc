@@ -108,12 +108,9 @@ int main() {
     assert(Decode(Encode(checks), reopened) && reopened == checks);
     assert(!CompletedExpired(checks[0], 20261130, 480));
     assert(CompletedExpired(checks[0], 20261201, 480));
-    assert(PrepareMutation(command(R"("op":"check","id":"fixture","etag":"W/\"v1\"","done":false)"), checks,
-                           480, edit, error));
-    assert(edit.payload == R"({"categories":["Blue"]})");
-    assert(PrepareMutation(command(R"("op":"check","id":"fixture","etag":"W/\"v1\"","done":true)"), checks,
-                           480, edit, error));
-    assert(edit.payload == R"({"categories":["Blue","NOTE4C Done"]})");
+    // Completion belongs to the selected reminder service, even with a cached legacy checklist.
+    assert(!PrepareMutation(command(R"("op":"check","id":"fixture","etag":"W/\"v1\"","done":true)"), checks,
+                            480, edit, error));
     items.clear();
     AppendToPlanner(checks, 480, items);
     assert(items.front().kind == planner::ItemKind::Checklist && items.front().done);

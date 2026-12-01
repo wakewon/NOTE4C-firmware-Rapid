@@ -112,7 +112,6 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     } else if (items.empty()) {
         selected_id_ = 0;
     }
-    if (result_notice_ == "等待同步清单") result_notice_ = outlook::CheckNotice();
     const bool failure = read_failed_ || save_failed_ || calendar_failed_;
     const std::string notice = read_failed_       ? "无法读取待办"
                                : calendar_failed_ ? "无法读取日历缓存"
@@ -200,7 +199,7 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
     if (key == ButtonEvent::kBootClick) {
         if ((*item)->kind == planner::ItemKind::Checklist) {
             const bool ok=outlook::RequestCheck((*item)->id,calendar_revision_,!(*item)->done);
-            result_notice_=ok ? "等待同步清单" : "设备正忙，请重试";
+            result_notice_=ok ? "已保存" : "设备正忙，请重试";
             result_is_error_=!ok;
             return true;
         }

@@ -75,7 +75,7 @@ const char* SettingsIconFor(const std::string& label) {
         {"系统", kFaGear},       {"相册", kFaImage},      {"网络", kFaWifi},
         {"关于", kFaInfo},       {"重启", kFaPower},      {"关机", kFaPower},
         {"轮播间隔", kFaClock},  {"定时联网", kFaSync},   {"Wi-Fi", kFaWifi},
-        {"局域网服务", kFaServer}, {"局域网IP", kFaMarker}, {"固件", kFaInfo},
+        {"网页管理", kFaServer}, {"局域网IP", kFaMarker}, {"固件", kFaInfo},
         {"音量", kFaVolume},     {"电池方向", kFaBattery}, {"存储", kFaDatabase},
         {"存储空间", kFaDatabase}, {"日期格式", kFaCalendar}, {"同步间隔", kFaSync},
         {"AI对话长度", kFaComment}, {"服务", kFaServer},   {"服务地址", kFaMarker},

@@ -1,5 +1,7 @@
 #include "common/official_todos.h"
 #include <cassert>
+#include <cJSON.h>
+#include <memory>
 #include <cstdio>
 #include <filesystem>
 #include <unistd.h>
@@ -15,6 +17,18 @@ int main(int argc, char **argv) {
         assert(after_boot[1].delivery == Delivery::Sending && after_boot[1].undated);
         return 0;
     }
+    // Exercise both generations of receipts, plus a normal acknowledged create.
+    const bool legacy = argc == 2 && std::string_view(argv[1]) == "--legacy";
+    const bool acknowledge = argc == 2 && std::string_view(argv[1]) == "--ack";
+    if (argc == 1) {
+        for (auto scenario : {"--legacy", "--ack"}) {
+            const auto child = fork();
+            assert(child >= 0);
+            if (!child) { execl(argv[0], argv[0], scenario, nullptr); _exit(1); }
+            int status;
+            assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        }
+    }
     const auto binary = std::filesystem::absolute(argv[0]);
     char temp[] = "/tmp/note4c-official-XXXXXX";
     assert(mkdtemp(temp) && chdir(temp) == 0);
@@ -23,7 +37,18 @@ int main(int argc, char **argv) {
     std::string remote, message;
     bool owned = true, bad = false, done = false;
     int posts = 0, toggles = 0;
-    std::string dateFields;
+    std::string dateFields, description, receipt;
+    using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+    auto quoted = [](const std::string& value) {
+        Json str(cJSON_CreateString(value.c_str()), cJSON_Delete);
+        std::unique_ptr<char, decltype(&cJSON_free)> raw(cJSON_PrintUnformatted(str.get()), cJSON_free);
+        return std::string(raw.get());
+    };
+    auto row = [&] {
+        return "{\"id\":51,\"title\":" + quoted(remote) + ",\"deviceId\":\"" + device +
+               "\",\"description\":" + quoted(description) + ",\"completed\":" +
+               (done ? "true" : "false") + dateFields + "}";
+    };
     auto ok = [](const std::string &data) { return Response{200, R"({"code":0,"data":)" + data + "}"}; };
     auto request = [&](std::string method, std::string path, std::string body) -> Response {
         if (path == "/devices")
@@ -32,16 +57,20 @@ int main(int argc, char **argv) {
             assert(path == "/todos?deviceId=00%3A00%3A00%3A00%3A00%3A01");
             if (bad)
                 return ok("[{}]");
-            return ok(remote.empty() ? "[]"
-                                     : "[{\"id\":51,\"title\":\"" + remote + "\",\"deviceId\":\"" + device +
-                                           "\",\"completed\":" + (done ? "true" : "false") + dateFields + "}]");
+            return ok(remote.empty() ? "[]" : "[" + row() + "]");
         }
+        Json payload(cJSON_Parse(body.c_str()), cJSON_Delete);
         if (method == "POST") {
             ++posts;
-            const auto first = body.find("[NOTE4C-");
-            assert(first != std::string::npos);
-            remote = body.substr(first, body.find(']', first) - first + 1);
-            return {}; // Server committed the create, client lost the response.
+            remote = cJSON_GetStringValue(cJSON_GetObjectItem(payload.get(), "title"));
+            receipt = cJSON_GetStringValue(cJSON_GetObjectItem(payload.get(), "description"));
+            assert(remote == "test fixture" && receipt.starts_with("[NOTE4C-"));
+            description = receipt;
+            if (legacy) { remote = receipt; description.clear(); }
+            auto reply = ok(row());
+            if (!description.empty()) description += '\n';
+            description += "用户备注";
+            return acknowledge ? reply : Response{};
         }
         if (method == "PUT" && path == "/todos/51/complete") {
             ++toggles;
@@ -50,12 +79,17 @@ int main(int argc, char **argv) {
         }
         assert(path == "/todos/51");
         if (method == "PUT") {
-            if (body.find("test fixture") != std::string::npos) {
-                remote = "test fixture";
-            } else {
-                assert(body.find("title") == std::string::npos && body.find("2026-12-04") != std::string::npos);
-                dateFields = R"(,"dueDate":"2026-12-04")";
+            if (auto* note = cJSON_GetStringValue(cJSON_GetObjectItem(payload.get(), "description"))) {
+                description = note;
             }
+            if (auto* title = cJSON_GetStringValue(cJSON_GetObjectItem(payload.get(), "title"))) {
+                assert(legacy && std::string(title) == "test fixture");
+                remote = title;
+            }
+            if (body.find("2026-12-04") != std::string::npos)
+                dateFields = R"(,"dueDate":"2026-12-04")";
+            if (auto* time = cJSON_GetStringValue(cJSON_GetObjectItem(payload.get(), "dueTime")))
+                dateFields += ",\"dueTime\":" + quoted(time);
         } else {
             assert(method == "DELETE");
             remote.clear();
@@ -78,16 +112,22 @@ int main(int argc, char **argv) {
     owned = false;
     assert(!sync() && posts == 0 && rows().size() == 2);
     owned = true;
-    assert(!sync() && posts == 1 && rows()[1].delivery == Delivery::Sending);
-    const auto child = fork();
-    assert(child >= 0);
-    if (!child) {
-        execl(binary.c_str(), binary.c_str(), "--reopen", nullptr);
-        _exit(1);
+    assert(sync() == acknowledge && posts == 1);
+    if (!acknowledge) {
+        assert(rows()[1].delivery == Delivery::Sending);
+        const auto child = fork();
+        assert(child >= 0);
+        if (!child) {
+            execl(binary.c_str(), binary.c_str(), "--reopen", nullptr);
+            _exit(1);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    } else {
+        assert(rows()[1].delivery == Delivery::Edit && rows()[1].cloud_id == 51);
     }
-    int status;
-    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(sync() && rows().size() == 2 && posts == 1 && remote == "test fixture");
+    assert(description == "用户备注");
     task = rows()[1];
     assert(task.cloud_id == 51 && task.delivery == Delivery::Clean);
     assert(SetDone(task.id, true));
@@ -109,6 +149,18 @@ int main(int argc, char **argv) {
     remote = std::string(150, 'x');
     assert(sync() && rows()[1].date == 20261204 && rows()[1].title == DisplayTitle(remote));
     assert(remote.size() == 150 && sync() && !rows()[1].undated);
+    auto span = rows()[1];
+    span.minutes = 600;
+    span.end_date = span.date;
+    span.end_minutes = 720;
+    assert(ChangeTask(Operation::Edit, span, Revision()) == Result::Saved && sync());
+    assert(description == "用户备注\n2026-12-04 10:00 – 2026-12-04 12:00");
+    description = "用户备注\n[NOTE4C] 2026-12-04 10:00 – 2026-12-04 12:00";
+    assert(sync() && rows()[1].end_minutes == 720);
+    span = rows()[1];
+    span.end_minutes = 780;
+    assert(ChangeTask(Operation::Edit, span, Revision()) == Result::Saved && sync());
+    assert(description == "用户备注\n2026-12-04 10:00 – 2026-12-04 13:00");
     assert(ChangeTask(Operation::Remove, task, Revision()) == Result::Saved);
     assert(sync() && remote.empty() && rows().size() == 1 && rows()[0].delivery == Delivery::Local);
     Task calendar{0, 20261202, 600, "meeting", false, 0, 20261202, 630};
@@ -164,7 +216,11 @@ int main(int argc, char **argv) {
     assert(std::none_of(visible.begin(),visible.end(),match));
     assert(CalendarDeleted(occurrence.event_key));
     records = rows();
-    assert(std::none_of(records.begin(),records.end(),match));
+    // The user removed the calendar copy while its reminder was still queued for upload.
+    const auto retained = std::find_if(records.begin(), records.end(), match);
+    assert(retained != records.end() && retained->done && retained->calendar == CalendarLink::None &&
+           retained->delivery == Delivery::Create && !retained->outside_calendar);
+
     assert(chdir("/") == 0);
     std::filesystem::remove_all(temp);
     puts("Official sync, recovery and calendar reminder checks passed.");

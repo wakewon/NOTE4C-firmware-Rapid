@@ -4,7 +4,7 @@
  */
 
 #include "ap_transfer_renderer.h"
-#include "common/outlook_sync.h"
+#include "common/management_session.h"
 #include "rawdraw/rawdraw.h"
 #include "rawdraw/layout_utils.h"
 #include "rawdraw/style.h"
@@ -165,7 +165,7 @@ void ApTransferRenderer::RenderInstructions(uint8_t* fb, int width, int height) 
     Text(fb, width, height, 20, 177, FitText(url, 360), WHITE);
 
     {
-        const auto pin = outlook::EditorPin();
+        const auto pin = management::ScreenCode();
         if (!pin.empty()) {
             Text(fb, width, height, 20, 216, "网页编辑码  " + pin, RED);
             Text(fb, width, height, 20, 244, FitText(state_hint, width - 40), BLACK);

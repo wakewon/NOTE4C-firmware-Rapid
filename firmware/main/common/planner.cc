@@ -1,4 +1,5 @@
 #include "planner.h"
+#include "sync_policy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -70,7 +71,8 @@ std::string DisplayTitle(std::string s) {
 }
 
 bool NeedsCalendar(const Task& t) {
-    return !t.undated && (t.kind == ItemKind::Calendar || t.minutes < 0 || t.end_date);
+    return !t.undated &&
+           (t.kind == ItemKind::Calendar || t.minutes < 0 || (t.end_date && agenda::mirror_intervals.load()));
 }
 
 bool Overdue(const Task& t, int today, int minute) {
@@ -84,6 +86,8 @@ bool RouteNew(Task &t, const std::string &type) {
     const bool calendar = type == "calendar" || (type == "auto" && t.end_date);
     if (calendar && (t.undated || (t.minutes >= 0 && !t.end_date))) return false;
     t.kind = calendar ? ItemKind::Calendar : ItemKind::Todo;
+    t.task_scope = agenda::reminder_scope.load();
+    t.cal_scope = agenda::calendar_scope.load();
     t.delivery = Delivery::Create;
     t.calendar = NeedsCalendar(t) ? CalendarLink::Create : CalendarLink::None;
     return ValidTask(t);

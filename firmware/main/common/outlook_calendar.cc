@@ -347,7 +347,7 @@ bool PrepareMutation(const std::string& json, const Events& cache, int offset, M
     const Event* old = nullptr;
     if (out.op == "create") {
         if (!out.key.empty() || !out.etag.empty()) return false;
-    } else if (out.op == "update" || out.op == "delete" || out.op == "check") {
+    } else if (out.op == "update" || out.op == "delete") {
         auto it = std::find_if(cache.begin(), cache.end(), [&](const Event& e) { return e.key == out.key; });
         if (it == cache.end() || it->holiday || it->etag.empty() || it->etag != out.etag ||
             out.etag.find_first_of("\r\n") != out.etag.npos) {
@@ -355,23 +355,6 @@ bool PrepareMutation(const std::string& json, const Events& cache, int offset, M
             return false;
         }
         old = &*it;
-        if (out.op == "check") {
-            auto desired = cJSON_GetObjectItemCaseSensitive(input.get(), "done");
-            Json cats(cJSON_Parse(old->labels.c_str()), cJSON_Delete);
-            if (!cJSON_IsBool(desired) || !cJSON_IsArray(cats.get())) return false;
-            for (int i = cJSON_GetArraySize(cats.get()) - 1; i >= 0; --i) {
-                auto c = cJSON_GetArrayItem(cats.get(), i);
-                if (cJSON_IsString(c) && std::string_view(c->valuestring) == "NOTE4C Done")
-                    cJSON_DeleteItemFromArray(cats.get(), i);
-            }
-            if (cJSON_IsTrue(desired) && !cJSON_AddItemToArray(cats.get(), cJSON_CreateString("NOTE4C Done")))
-                return false;
-            std::unique_ptr<char, decltype(&cJSON_free)> list(cJSON_PrintUnformatted(cats.get()), cJSON_free);
-            if (!list) return false;
-            out.payload = std::string("{\"categories\":") + list.get() + "}";
-            error.clear();
-            return true;
-        }
         if (out.op == "delete") {
             error.clear();
             return true;

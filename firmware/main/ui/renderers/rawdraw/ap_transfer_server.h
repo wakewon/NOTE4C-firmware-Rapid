@@ -99,8 +99,6 @@ private:
     bool starting_ = false;
     TaskHandle_t start_task_ = nullptr;
     std::string ap_ip_ = "192.168.4.1";
-    char voice_csrf_[33]{};
-    int64_t voice_config_until_us_ = 0;
     std::function<void(const std::string&)> hotspot_password_callback_;
     TransferMode mode_ = TransferMode::kNone;
 
@@ -121,18 +119,20 @@ private:
     void RunStartSequence();
 
     // HTTP handlers
+    static esp_err_t ManagementRequest(httpd_req_t* req);
+    static esp_err_t SessionHandler(httpd_req_t* req);
+    static esp_err_t ClientScriptHandler(httpd_req_t* req);
     static esp_err_t GalleryPageHandler(httpd_req_t* req);
     static esp_err_t VoicePageHandler(httpd_req_t* req);
     static esp_err_t OutlookPageHandler(httpd_req_t* req);
-    bool AllowCalendarEditor(httpd_req_t *req, bool allow_ap = false);
     static esp_err_t CalendarBulletinHandler(httpd_req_t* req);
     static esp_err_t OutlookEventsHandler(httpd_req_t* req);
     static esp_err_t OutlookConfigHandler(httpd_req_t* req);
-    bool AllowHotspotConfig(httpd_req_t* req, const char* header);
     static esp_err_t VoiceConfigHandler(httpd_req_t* req);
     static esp_err_t IndexHandler(httpd_req_t* req);
     static esp_err_t UploadHandler(httpd_req_t* req);
     static esp_err_t PlannerPageHandler(httpd_req_t* req);
+    static esp_err_t AgendaConfigHandler(httpd_req_t* req);
     static esp_err_t OfficialConfigHandler(httpd_req_t *req);
     static esp_err_t PlannerTasksHandler(httpd_req_t* req);
     static esp_err_t StatusHandler(httpd_req_t* req);

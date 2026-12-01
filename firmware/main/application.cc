@@ -1,3 +1,5 @@
+#include "common/management_session.h"
+#include "common/sync_policy.h"
 #include "application.h"
 #include "common/voice_memos.h"
 #include "common/reminders.h"
@@ -611,22 +613,6 @@ bool UpdateWifiSettingsItem(rawdraw::SettingsRenderer* renderer, bool enabled, b
     return checked_changed || value_changed;
 }
 
-bool UpdateHttpServerSettingsItem(rawdraw::SettingsRenderer* renderer, bool running,
-                                  const std::string& ip_address = "") {
-    if (!renderer) return false;
-    std::string value;
-    if (running && !ip_address.empty()) {
-        value = "http://" + ip_address;
-    } else if (!ip_address.empty()) {
-        value = ip_address;
-    } else {
-        value = running ? "已开启" : "已关闭";
-    }
-    const bool checked_changed = renderer->UpdateChecked(kSettingsHttpServerIndex, running);
-    const bool value_changed = renderer->UpdateItem(kSettingsHttpServerIndex, value);
-    return checked_changed || value_changed;
-}
-
 bool UpdateLanIpSettingsItem(rawdraw::SettingsRenderer* renderer, const std::string& ip_address) {
     if (!renderer) return false;
     return renderer->UpdateItem(kSettingsLanIpIndex,
@@ -1091,11 +1077,11 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              sr->UpdateItem(kSettingsReminderVolumeIndex, ReminderVolumeLabel(next));
                              reminder::Preview();
                          }});
-        items.push_back({"Outlook 日历", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
+        items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
         items.push_back({"登录网址", outlook::VerificationSite(), nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back(
-            {"官方待办", official::Status(), nullptr, rawdraw::SettingsItemType::Action, false, [this]() {
+            {"待办同步", official::Status(), nullptr, rawdraw::SettingsItemType::Action, false, [this]() {
                  official::RequestSync();
                  if (official::Due() && !wifi_connected_.load() && wifi_enabled_.load() &&
                      !wifi_connect_deadline_us_)
@@ -1142,7 +1128,6 @@ void Application::Initialize(bool display_stall_recovery_boot,
                                  // Same teardown as a remote request, so the
                                  // two entry points cannot drift apart.
                                  DisableWifiAndPersist("settings toggle");
-                                 UpdateHttpServerSettingsItem(sr, false);
                                  UpdateWifiSettingsItem(sr, false, false);
                                  UpdateLanIpSettingsItem(sr, "");
                              } else {
@@ -1162,54 +1147,11 @@ void Application::Initialize(bool display_stall_recovery_boot,
                                          std::memory_order_acquire)));
                              UpdateStatusBarForUi();
                          }});
-        items.push_back({"局域网服务", "已关闭", nullptr, rawdraw::SettingsItemType::Checkbox, false,
-                         [this, sr]() {
-                             if (!rawdraw_ui_manager_) return;
-                             if (rawdraw_ui_manager_->IsLanHttpServerRunning()) {
-                                 ESP_LOGI(kTag, "LAN HTTP server toggled OFF");
-                                 rawdraw_ui_manager_->StopLanHttpServer();
-                                 UpdateHttpServerSettingsItem(sr, false);
-                                 UpdateStatusBarForUi();
-                                 return;
-                             }
-
-                             auto& wifi = WifiManager::GetInstance();
-                             if (!wifi_connected_.load(std::memory_order_acquire) && !wifi.IsConnected()) {
-                                 if (!wifi_enabled_.load(std::memory_order_acquire)) {
-                                     UpdateHttpServerSettingsItem(sr, false, "需先开启 Wi-Fi");
-                                     return;
-                                 }
-                                 // Connect on demand; the connection event starts the server.
-                                 ESP_LOGI(kTag, "LAN HTTP server waits for a Wi-Fi connection");
-                                 lan_service_waiting_wifi_ = true;
-                                 if (wifi_connect_deadline_us_ == 0) StartInteractiveWifiAttempt();
-                                 UpdateHttpServerSettingsItem(sr, false, "连接 Wi-Fi 中");
-                                 return;
-                             }
-                             const std::string ip = wifi.GetIpAddress();
-                             if (ip.empty()) {
-                                 ESP_LOGW(kTag, "LAN HTTP server requires station IP");
-                                 UpdateHttpServerSettingsItem(sr, false, "等待IP");
-                                 UpdateStatusBarForUi();
-                                 return;
-                             }
-                             const bool started = rawdraw_ui_manager_->StartLanHttpServer(ip);
-                             ESP_LOGI(kTag, "LAN HTTP server toggled ON: started=%d url=http://%s/",
-                                      started ? 1 : 0, ip.c_str());
-                             UpdateHttpServerSettingsItem(sr, started, started ? ip : "");
-                             UpdateLanIpSettingsItem(sr, started ? ip : WifiManager::GetInstance().GetIpAddress());
-                             UpdateStatusBarForUi();
-                         }});
+        items.push_back({"网页管理", "打开", nullptr, rawdraw::SettingsItemType::Action, false,
+                         [this]() { ActivateDesktopItem(ui::RawDrawPageId::APTransfer); }});
         items.push_back({"局域网IP", "未获取", nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back({"网络配网", "长按上下键", nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { EnterWifiConfigMode(); }});
-        items.push_back({"语音配置热点", "打开", nullptr, rawdraw::SettingsItemType::Action, false,
-                         [this]() {
-                             EnsureNetworkInitialized();
-                             StopConfigApIfRunning();
-                             wifi_connect_deadline_us_ = 0;
-                             rawdraw_ui_manager_->StartApTransferMode(true);
-                         }});
         items.push_back({"桌面菜单", "长按下键", nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress}); }});
         items.push_back({"关于", "", nullptr, rawdraw::SettingsItemType::Section, false});
@@ -1219,9 +1161,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
              {std::pair{kSettingsRestartIndex, "重启"}, std::pair{kSettingsTimeZoneIndex, "时区"},
               std::pair{kSettingsReminderSoundIndex, "待办提醒"},
               std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
-              std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "Outlook 日历"},
-              std::pair{kSettingsOfficialIndex, "官方待办"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
-              std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "局域网服务"},
+              std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "日历同步"},
+              std::pair{kSettingsOfficialIndex, "待办同步"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
+              std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "网页管理"},
               std::pair{kSettingsLanIpIndex, "局域网IP"}}) {
             if (items[index].label != label) {
                 ESP_LOGE(kTag, "Settings index %d is '%s', expected '%s'", index,
@@ -1533,6 +1475,7 @@ bool Application::ActivateDesktopItem(ui::RawDrawPageId page) {
     const bool was_config = network_initialized_ && WifiManager::GetInstance().IsConfigMode();
     if (was_config) StopConfigApIfRunning();
     if (page == Page::APTransfer) {
+        management::Open();
         // Both shortcuts reach this path, including on a cold boot with Wi-Fi
         // disabled. The config portal must release its AP netif and port first.
         EnsureNetworkInitialized();
@@ -1802,15 +1745,7 @@ void Application::OpenServicesWaitingForWifi(bool interactive) {
             rawdraw_ui_manager_->StartApTransferMode();
         }
     }
-    if (lan_service_waiting_wifi_) {
-        lan_service_waiting_wifi_ = false;
-        const std::string ip = WifiManager::GetInstance().GetIpAddress();
-        auto* sr = rawdraw_ui_manager_->GetSettingsRenderer();
-        const bool started = interactive && !ip.empty() && rawdraw_ui_manager_->StartLanHttpServer(ip);
-        ESP_LOGI(kTag, "LAN HTTP server after connecting: started=%d", started ? 1 : 0);
-        UpdateHttpServerSettingsItem(sr, started, started ? ip : "");
-        UpdateLanIpSettingsItem(sr, ip);
-    }
+
 }
 
 void Application::ApplyAlerts(ui::RawDrawStatusBarData& data, int level, bool charging,
@@ -2518,7 +2453,7 @@ bool Application::NetworkInUse(int64_t now_us) const {
     auto* ui = rawdraw_ui_manager_.get();
     return network_sync_pending_ || wifi_connect_deadline_us_ > 0 || voice::MemoWorkerBusy() ||
            official::Busy() || outlook::Busy() || reminder::CacheBusy() || web_management_waiting_wifi_ ||
-           lan_service_waiting_wifi_ || IsLocalHttpServiceRunning(ui) ||
+           IsLocalHttpServiceRunning(ui) ||
            (network_initialized_ && WifiManager::GetInstance().IsConfigMode()) ||
            (ui && ui->GetCurrentPage() == ui::RawDrawPageId::APTransfer) ||
            (sntp_wait_started_us_ > 0 && now_us - sntp_wait_started_us_ < kSntpHoldUs);
@@ -2604,6 +2539,11 @@ void Application::Run() {
             const int64_t tick = esp_timer_get_time();
             if (tick >= next_retention_check) {
                 next_retention_check = tick + 60000000;
+                static uint32_t last_policy = 0;
+                if (last_policy != agenda::settings_revision.load()) {
+                    last_policy = agenda::settings_revision.load();
+                    maintained_day = 0;
+                }
                 const int today = planner::Today();
                 if (today && today != maintained_day &&
                     planner::MaintainCompleted(today) == planner::Result::Saved && outlook::MaintainCompleted(today))
@@ -2615,14 +2555,11 @@ void Application::Run() {
                     !wifi_connect_deadline_us_)
                     StartInteractiveWifiAttempt();
                 if (action==outlook::UsbAction::Sync) RequestOutlookSync();
-                if (action==outlook::UsbAction::Web && rawdraw_ui_manager_) {
-                    if (wifi_connected_.load()) {
-                        auto ip=WifiManager::GetInstance().GetIpAddress();
-                        if (rawdraw_ui_manager_->StartLanHttpServer(ip))
-                            printf("Calendar editor: http://%s %s\n",ip.c_str(),outlook::EditorPin().c_str());
-                    } else if (wifi_enabled_.load() && !wifi_connect_deadline_us_) StartInteractiveWifiAttempt();
-                }
+                if (action == outlook::UsbAction::Web)
+                    printf("Open Web Management on the device to start a session.\n");
             }
+            if (rawdraw_ui_manager_ && !management::Active() && rawdraw_ui_manager_->IsHttpServerRunning())
+                rawdraw_ui_manager_->StopApTransferMode(false);
             const bool online = wifi_connected_.load(std::memory_order_acquire);
             if (outlook::TakeStationRequest() && !online && wifi_enabled_.load() &&
                 !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) StartInteractiveWifiAttempt();
@@ -2796,11 +2733,6 @@ void Application::Run() {
             if (network_initialized_) {
                 WifiManager::GetInstance().StopStation();
             }
-            if (lan_service_waiting_wifi_) {
-                lan_service_waiting_wifi_ = false;
-                UpdateHttpServerSettingsItem(rawdraw_ui_manager_ ? rawdraw_ui_manager_->GetSettingsRenderer() : nullptr,
-                                             false, "连接超时");
-            }
             if (web_management_waiting_wifi_) {
                 web_management_waiting_wifi_ = false;
                 // No home network: the hotspot still lets a phone in.
@@ -2954,9 +2886,6 @@ void Application::StopIdleLocalServices(int64_t idle_us) {
             rawdraw_ui_manager_->StopApTransferMode();
         } else if (rawdraw_ui_manager_->IsLanHttpServerRunning()) {
             rawdraw_ui_manager_->StopLanHttpServer();
-            if (auto* sr = rawdraw_ui_manager_->GetSettingsRenderer()) {
-                UpdateHttpServerSettingsItem(sr, false);
-            }
         } else if (rawdraw_ui_manager_->IsHttpServerRunning()) {
             // A server in neither mode (half-started) still blocks sleep.
             rawdraw_ui_manager_->StopHttpServicesForSleep();
@@ -3068,11 +2997,7 @@ void Application::UpdateStatusBarForUi(bool request_refresh) {
                 wifi_enabled_.load(std::memory_order_acquire)));
         const std::string lan_ip = wifi_connected ? WifiManager::GetInstance().GetIpAddress() : "";
         dirty |= UpdateLanIpSettingsItem(sr, lan_ip);
-        dirty |= UpdateHttpServerSettingsItem(sr,
-                                              rawdraw_ui_manager_->IsLanHttpServerRunning(),
-                                              rawdraw_ui_manager_->IsLanHttpServerRunning()
-                                                  ? lan_ip
-                                                  : "");
+
         // Two independent reasons to stay quiet, both needed:
         //   - inside a button handler, that handler repaints on its way out;
         //   - nothing rendered actually changed, so a repaint would be a

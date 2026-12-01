@@ -262,7 +262,6 @@ public:
     void ShowWifiConfigPage(const std::string& ssid,
                             const std::string& password,
                             const std::string& url);
-    bool StartLanHttpServer(const std::string& ip_address);
     void StopLanHttpServer();
 
     /**
@@ -586,7 +585,6 @@ private:
     std::unique_ptr<rawdraw::FontMetricsRenderer> font_metrics_renderer_;
     std::unique_ptr<rawdraw::ApTransferRenderer> ap_transfer_renderer_;
     std::unique_ptr<rawdraw::ApTransferServer> ap_transfer_server_;
-    bool management_started_lan_ = false;  // app task owns this temporary LAN session
 
     // Refresh callback (provided by CustomLcdDisplay)
     RefreshCallback refresh_cb_;

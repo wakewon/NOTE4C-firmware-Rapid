@@ -7,7 +7,12 @@
 
 namespace planner {
 
-enum class CalendarLink : uint8_t { None, Create, Sending, Linked };
+enum MigrationSide : uint8_t { CopyReminders = 1, CopyCalendar = 2 };
+struct MigrationCounts {
+    unsigned reminders = 0, events = 0;
+};
+
+enum class CalendarLink : uint8_t { None, Create, Sending, Linked, Remove, Edit };
 enum class ItemKind { Todo, Calendar, Holiday, Checklist };
 
 // Local is the default for records from earlier firmware. Only new routed items are published.
@@ -37,6 +42,10 @@ struct Task {
     CalendarLink calendar = CalendarLink::None;
     std::string event_key{};
     bool outside_calendar = false;
+    uint32_t task_scope = 0, cal_scope = 0, origin_id = 0;
+    std::string remote_key{}, remote_version{}, event_version{};
+    bool auto_purge = false, purge_hold = false;
+    uint8_t migration_sides = 0; // Explicit destinations for a copy of an existing item.
     bool operator==(const Task &) const = default;
 };
 
@@ -54,14 +63,20 @@ bool ValidTask(const Task& task);
 std::string DisplayTitle(std::string title);
 bool RouteNew(Task &task, const std::string &type); // auto, todo or calendar
 bool ReadSyncRows(std::vector<Task> &out);
-bool StoreSyncResult(const Task &expected, Delivery state, uint32_t cloud_id = 0);
+bool StoreSyncResult(const Task& expected, Delivery state, uint32_t cloud_id = 0, const std::string& key = {},
+                     const std::string& version = {});
 bool ResetOfficialBaseline();
-bool ImportOfficial(const std::vector<Task> &rows, int today);
+bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope = 0, bool mirror_new = true,
+                    bool complete_snapshot = true);
+bool CalendarPurgeReady(const Task& expected);
+bool CancelPurge(const Task& expected);
+bool HiddenCalendar(const std::string& key);
 bool MemoRecorded(uint32_t memo);
 bool ReadReminderTasks(std::vector<Task> &out, uint32_t *revision = nullptr);
 bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::string& key = {});
-bool ReconcileCalendar(const std::vector<Task>& events, int window_start = 0);
-bool CalendarDeleted(const std::string& key);
+bool ReconcileCalendar(const std::vector<Task>& events, int window_start = 0, uint32_t scope = 0,
+                       bool complete_snapshot = true);
+bool CalendarDeleted(const std::string& key, uint32_t scope = 0);
 bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision = 0);
 bool Overdue(const Task& task, int today, int minute);
 bool NeedsCalendar(const Task& task);
@@ -77,6 +92,7 @@ bool SetDone(uint32_t id, bool done);
 
 enum class Operation { Add, Edit, Check, Remove, Retry, Mirror };
 enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
+Result CopyExisting(bool reminders, bool events, MigrationCounts& queued);
 
 // expected_revision protects a browser edit from overwriting intervening
 // changes on another phone or the device itself.

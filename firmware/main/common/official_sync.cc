@@ -1,4 +1,6 @@
 #include "official_todos.h"
+#include "agenda_settings.h"
+#include "sync_policy.h"
 #include "board.h"
 #include <esp_attr.h>
 #include <esp_crt_bundle.h>
@@ -17,7 +19,7 @@
 namespace official {
 namespace {
 std::mutex mutex;
-std::string key, device, status = "请在配置热点绑定官方待办";
+std::string key, device, legacy_device, status = "请在网页管理绑定待办";
 std::atomic<bool> running{false};
 std::atomic<uint32_t> revision{0};
 RTC_DATA_ATTR int64_t next_sync = 0;
@@ -68,7 +70,14 @@ void Worker(void *) {
         std::string result;
         bool ok = false;
         try {
-            ok = Synchronize(device, Board::GetInstance().GetUuid(), planner::Today(), Send, result);
+            std::shared_lock session(agenda::ServiceLock());
+            auto install = Board::GetInstance().GetUuid();
+            ok = !agenda::OfficialScope(agenda::reminder_scope) || key.empty() ||
+                 Synchronize(device, install, planner::Today(), Send, result);
+            if (!agenda::OfficialScope(agenda::reminder_scope) || agenda::calendar_scope) {
+                const bool other = agenda::RunSelected(install, planner::Today(), result);
+                ok = ok && other;
+            }
         } catch (const std::bad_alloc &) {
             result = "官方待办同步内存不足";
         }
@@ -79,14 +88,18 @@ void Worker(void *) {
             std::vector<planner::Task> rows;
             if (planner::ReadSyncRows(rows) &&
                 std::any_of(rows.begin(), rows.end(),
-                            [](const auto &t) {
-                                return (t.delivery == planner::Delivery::Create ||
+                            [](const auto& t) {
+                                return t.task_scope == agenda::reminder_scope &&
+                                       (t.delivery == planner::Delivery::Create ||
                                         t.delivery == planner::Delivery::Edit ||
                                         t.delivery == planner::Delivery::Remove);
                             }) &&
                 result == "官方待办已同步")
                 next_sync = time(nullptr) + 2;
         }
+        if (initial != planner::Revision() &&
+            (agenda::calendar_scope || !agenda::OfficialScope(agenda::reminder_scope)) && ok)
+            next_sync = std::min<int64_t>(next_sync, time(nullptr) + 2);
         observed = planner::Revision();
         if (initial != observed) ++revision;
         running = false;
@@ -95,6 +108,7 @@ void Worker(void *) {
 }
 } // namespace
 void Init() {
+    agenda::InitSettings();
     std::lock_guard lock(mutex);
     nvs_handle_t h;
     if (nvs_open("official_todo", NVS_READONLY, &h) != ESP_OK) return;
@@ -108,12 +122,17 @@ void Init() {
             key = binding.substr(sep + 1);
         }
     }
+    char first_id[18]{};
+    n = sizeof(first_id);
+    legacy_device = nvs_get_str(h, "list_base", first_id, &n) == ESP_OK ? first_id : device;
+    agenda::SelectOfficialList(device, legacy_device);
     nvs_close(h);
     if (!key.empty()) status = "官方待办已绑定";
 }
 bool Configure(std::string value, std::string id) {
     std::lock_guard lock(mutex);
-    if (running || value.size() > 512 ||
+    std::unique_lock session(agenda::ServiceLock(), std::try_to_lock);
+    if (!session || running || value.size() > 512 ||
         std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 33 || c > 126; }))
         return false;
     if (value.empty())
@@ -124,23 +143,18 @@ bool Configure(std::string value, std::string id) {
             if (i % 3 == 2 ? id[i] != ':' : !std::isxdigit(static_cast<unsigned char>(id[i]))) return false;
             id[i] = std::toupper(static_cast<unsigned char>(id[i]));
         }
-        if (!device.empty() && device != id) {
-            std::vector<planner::Task> rows;
-            if (!planner::ReadSyncRows(rows) || std::any_of(rows.begin(), rows.end(), [](const auto &t) {
-                    return t.cloud_id ||
-                           (t.delivery == planner::Delivery::Sending);
-                }))
-                return false;
-        }
     }
-    if (!id.empty() && !device.empty() && id != device && !planner::ResetOfficialBaseline()) return false;
     nvs_handle_t h;
     if (nvs_open("official_todo", NVS_READWRITE, &h) != ESP_OK) return false;
-    bool ok = !nvs_set_str(h, "binding", (id + "\n" + value).c_str()) && !nvs_commit(h);
+    const auto first = legacy_device.empty() ? id : legacy_device;
+    bool ok = !nvs_set_str(h, "list_base", first.c_str()) &&
+              !nvs_set_str(h, "binding", (id + "\n" + value).c_str()) && !nvs_commit(h);
     nvs_close(h);
     if (ok) {
         key = std::move(value);
         device = std::move(id);
+        legacy_device = first;
+        agenda::SelectOfficialList(device, legacy_device);
         requested = !key.empty();
         next_sync = 0;
         status = key.empty() ? "官方待办已停用" : "官方待办等待联网";
@@ -149,7 +163,8 @@ bool Configure(std::string value, std::string id) {
 }
 bool Due() {
     std::lock_guard lock(mutex);
-    return !key.empty() && (requested || time(nullptr) >= next_sync || next_sync - time(nullptr) > 900);
+    return (!key.empty() || !agenda::OfficialScope(agenda::reminder_scope) || agenda::calendar_scope) &&
+           (requested || time(nullptr) >= next_sync || next_sync - time(nullptr) > 900);
 }
 uint32_t Revision() { return revision.load(); }
 bool Busy() { return running.load(); }
@@ -160,7 +175,9 @@ void RequestSync() {
 void Tick(bool online) {
     if (!online) return;
     std::lock_guard lock(mutex);
-    if (key.empty() || running || !planner::Today()) return;
+    if ((key.empty() && !agenda::calendar_scope && agenda::OfficialScope(agenda::reminder_scope)) ||
+        running || !planner::Today())
+        return;
     auto now = time(nullptr);
     if (observed != planner::Revision()) {
         observed = planner::Revision();
@@ -170,7 +187,7 @@ void Tick(bool online) {
     requested = false;
     running = true;
     status = "官方待办同步中";
-    if (xTaskCreate(Worker, "official_todos", 10240, nullptr, 3, nullptr) != pdPASS) {
+    if (xTaskCreate(Worker, "official_todos", 16384, nullptr, 3, nullptr) != pdPASS) {
         running = false;
         next_sync = now + 60;
         status = "官方待办同步内存不足";

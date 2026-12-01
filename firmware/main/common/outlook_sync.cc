@@ -1,4 +1,6 @@
 #include "outlook_sync.h"
+#include "agenda_settings.h"
+#include "sync_policy.h"
 #include "official_todos.h"
 #include "board.h"
 #include "voice_contract.h"
@@ -44,9 +46,7 @@ std::string verification_site = "www.microsoft.com/link";
 Events cached;
 Subscriptions subscriptions;
 std::atomic<bool> needs_station{false};
-std::string editor_pin, last_command, last_job, write_state, written_id;
-std::string physical_job, physical_notice;
-int bad_pins = 0;
+std::string last_command, last_job, write_state, written_id;
 Mutation pending_write;
 int active_slot = -1;
 bool loaded = false;
@@ -361,7 +361,7 @@ void Worker(void* arg) {
                                                                  "&refresh_token=" + FormValue(refresh)),
               access, error);
         if (error == "invalid_grant" || error == "interaction_required") {
-            error = "请在热点解绑再登录";
+            error = "请在同步设置解绑再登录";
         }
     } else if (manual)
         Login(access, error);
@@ -380,7 +380,7 @@ void Worker(void* arg) {
     bool wrote = false;
     if (!edit.op.empty() && !fetch_only && error.empty() && !access.empty()) {
         const auto method = edit.op == "create"                           ? HTTP_METHOD_POST
-                            : (edit.op == "update" || edit.op == "check") ? HTTP_METHOD_PATCH
+                            : edit.op == "update" ? HTTP_METHOD_PATCH
                                                                           : HTTP_METHOD_DELETE;
         const auto r =
             Http(EventUrl(edit.key, edit.calendar), edit.payload, access, "UTC", method, edit.etag);
@@ -408,6 +408,40 @@ void Worker(void* arg) {
         planner::ReadSyncRows(drafts)) {
         for (auto task : drafts) {
             using planner::CalendarLink;
+            if (task.cal_scope) continue;
+            if (task.calendar == CalendarLink::Remove) {
+                if (!agenda::PurgeAllowed(task, planner::Today())) {
+                    planner::CancelPurge(task);
+                    continue;
+                }
+                if (!planner::CalendarPurgeReady(task)) continue;
+                auto r = Http(EventUrl(task.event_key) + "?$select=id,attendees,isOrganizer,type,changeKey",
+                              {}, access, "UTC");
+                bool removed = r.status == 404;
+                if (r.status == 200) {
+                    Json j(cJSON_Parse(r.body.c_str()), cJSON_Delete);
+                    auto attendees = cJSON_GetObjectItemCaseSensitive(j.get(), "attendees");
+                    auto etag = Field(j.get(), "@odata.etag");
+                    auto cached_row = std::find_if(cached.begin(), cached.end(),
+                                                   [&](const auto& e) { return e.key == task.event_key; });
+                    const std::string expected =
+                        cached_row == cached.end() ? task.event_version : cached_row->etag;
+                    if (etag.empty() || etag != expected || Field(j.get(), "type") != "singleInstance" ||
+                        !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j.get(), "isOrganizer")) ||
+                        !cJSON_IsArray(attendees) || cJSON_GetArraySize(attendees)) {
+                        planner::CancelPurge(task);
+                        error = "会议、重复或已修改的日程已保留";
+                        break;
+                    }
+                    auto del = Http(EventUrl(task.event_key), {}, access, "UTC", HTTP_METHOD_DELETE, etag);
+                    removed = del.status == 204 || del.status == 404;
+                }
+                if (!removed || !planner::CalendarDeleted(task.event_key)) {
+                    error = "日程清理待核对";
+                    break;
+                }
+                continue;
+            }
             if (task.calendar != CalendarLink::Create && task.calendar != CalendarLink::Sending)
                 continue;
             auto dest = std::find_if(prefs.sources.begin(), prefs.sources.end(),
@@ -481,6 +515,7 @@ void Worker(void* arg) {
                 const auto installation = Board::GetInstance().GetUuid();
                 for (auto& t : projected) {
                     const auto& e = cached[t.id - 1];
+                    t.event_version = e.etag;
                     if (t.kind == planner::ItemKind::Checklist) continue;
                     t.id = 0;
                     if (e.transaction.size() == 32) {
@@ -507,10 +542,6 @@ void Worker(void* arg) {
         if (!edit.op.empty()) {
             write_state = (wrote || (fetch_only && error.empty())) ? "saved" : "failed";
             if (wrote && !error.empty()) message = "云端已保存，缓存待刷新";
-            if (edit.op == "check") {
-                if (edit.job == physical_job) physical_notice = error.empty() ? "清单已同步" : message;
-                ++revision;
-            }
         }
         running = false;
     }
@@ -542,7 +573,19 @@ void AlmanacTask(void*) {
     vTaskDelete(nullptr);
 }
 void WorkerTask(void* arg) {
-    Worker(arg);
+    {
+        std::shared_lock session(agenda::ServiceLock());
+        if (!agenda::calendar_scope)
+            Worker(arg);
+        else {
+            std::lock_guard lock(mutex);
+            running = false;
+            pending_write = {};
+            requested_until = 0;
+            write_state = "failed";
+            message = "当前日历使用 CalDAV";
+        }
+    }
     vTaskDelete(nullptr);
 }
 }  // namespace
@@ -602,8 +645,6 @@ bool Forget() {
     client_id.clear();
     pending_write = {};
     needs_station = false;
-    physical_notice.clear();
-    physical_job.clear();
     message.clear();
     ++revision;
     bool ok = true;
@@ -612,6 +653,10 @@ bool Forget() {
     return ok;
 }
 bool Request() {
+    if (agenda::calendar_scope) {
+        official::RequestSync();
+        return true;
+    }
     std::lock_guard lock(mutex);
     if (running || requested_until || client_id.empty()) return false;
     requested_until = esp_timer_get_time() + 42 * kSecond;
@@ -664,30 +709,6 @@ UsbAction PollUsb() {
     return UsbAction::None;
 #endif
 }
-void OpenEditorSession(bool open) {
-    std::lock_guard lock(mutex);
-    bad_pins = 0;
-    editor_pin.clear();
-    if (open) {
-        char pin[12];
-        snprintf(pin, sizeof(pin), "%08lu", static_cast<unsigned long>(esp_random() % 100000000));
-        editor_pin = pin;
-    }
-}
-std::string EditorPin() {
-    std::lock_guard lock(mutex);
-    return editor_pin;
-}
-bool AllowEditor(const std::string& pin) {
-    std::lock_guard lock(mutex);
-    if (editor_pin.empty() || pin.empty() || bad_pins >= 10) return false;
-    if (pin == editor_pin) {
-        bad_pins = 0;
-        return true;
-    }
-    ++bad_pins;
-    return false;
-}
 std::string EditorState(bool with_events) {
     std::lock_guard lock(mutex);
     if (with_events && !LoadCache()) return {};
@@ -712,7 +733,8 @@ std::string EditorState(bool with_events) {
         uint32_t version = 0;
         if (!planner::ReadTasks(rows,&version) || !cJSON_AddNumberToObject(root.get(),"planner_revision",version))
             return {};
-        Events visible = cached;
+        Events visible = agenda::calendar_scope ? Events{} : cached;
+        std::erase_if(visible, [](const Event& e) { return planner::HiddenCalendar(e.key); });
         for (auto& e : visible) {
             auto item = std::find_if(rows.begin(),rows.end(),[&](const auto& t){return t.event_key == e.key;});
             if (item != rows.end() && !e.reference && !e.holiday) {
@@ -727,6 +749,7 @@ std::string EditorState(bool with_events) {
     return data ? data.get() : "";
 }
 bool CheckEvent(const std::string& key, bool done, uint32_t expected_revision) {
+    if (agenda::calendar_scope) return false;
     std::lock_guard lock(mutex);
     if (key.empty() || !LoadCache() || planner::Revision() != expected_revision) return false;
     auto it = std::find_if(cached.begin(), cached.end(), [&](const auto& e) { return e.key == key; });
@@ -737,6 +760,10 @@ bool CheckEvent(const std::string& key, bool done, uint32_t expected_revision) {
 }
 
 bool Submit(const std::string& json, std::string& error) {
+    if (agenda::calendar_scope) {
+        error = "当前日历使用 CalDAV";
+        return false;
+    }
     std::lock_guard lock(mutex);
     if (json == last_command && (write_state == "saved" || write_state == "pending")) return true;
     if (running || requested_until || official::Busy()) {
@@ -753,10 +780,6 @@ bool Submit(const std::string& json, std::string& error) {
     }
     Mutation m;
     if (!PrepareMutation(json, cached, time_zone::OffsetMinutes(), m, error)) return false;
-    if (m.op == "check") {
-        error = "待办请使用官方待办页";
-        return false;
-    }
     if (m.op == "subscriptions") {
         auto prefs = subscriptions;
         if (!SelectSubscriptions(json, prefs) || std::any_of(prefs.sources.begin(), prefs.sources.end(),
@@ -797,37 +820,25 @@ bool Submit(const std::string& json, std::string& error) {
 }
 bool TakeStationRequest() { return needs_station.exchange(false); }
 bool RequestCheck(uint32_t row, uint32_t version, bool done) {
-    std::lock_guard lock(mutex);
-    if (running || requested_until || version != revision || !row || row > cached.size() || refresh.empty())
-        return false;
-    const auto& e = cached[row - 1];
-    if (e.labels.empty()) return false;
-    char job[40];
-    snprintf(job, sizeof(job), "%08lx%08lx%08lx%08lx", (unsigned long)esp_random(),
-             (unsigned long)esp_random(), (unsigned long)esp_random(), (unsigned long)esp_random());
-    Json request(cJSON_CreateObject(), cJSON_Delete);
-    if (!request || !cJSON_AddStringToObject(request.get(), "job", job) ||
-        !cJSON_AddStringToObject(request.get(), "op", "check") ||
-        !cJSON_AddStringToObject(request.get(), "id", e.key.c_str()) ||
-        !cJSON_AddStringToObject(request.get(), "etag", e.etag.c_str()) ||
-        !cJSON_AddBoolToObject(request.get(), "done", done))
-        return false;
-    std::unique_ptr<char, decltype(&cJSON_free)> text(cJSON_PrintUnformatted(request.get()), cJSON_free);
-    std::string error;
-    if (!text || !PrepareMutation(text.get(), cached, time_zone::OffsetMinutes(), pending_write, error))
-        return false;
-    requested_until = esp_timer_get_time() + 42 * kSecond;
+    if (agenda::calendar_scope) return false;
+    {
+        std::lock_guard lock(mutex);
+        if (!LoadCache() || version != Revision() || !row || row > cached.size()) return false;
+        const auto& e = cached[row - 1];
+        if (e.labels.empty() || e.holiday || e.reference) return false;
+        std::vector<planner::Task> tasks;
+        AppendToPlanner({e}, time_zone::OffsetMinutes(), tasks);
+        tasks.front().kind = planner::ItemKind::Calendar;
+        if (!planner::CheckCalendarEvent(tasks.front(), done)) return false;
+    }
+    official::RequestSync();
     needs_station = true;
-    physical_job = job;
-    physical_notice = message = "等待同步清单";
-    last_command = text.get();
-    last_job = job;
-    write_state = "pending";
     return true;
 }
 bool MaintainCompleted(int today) {
-    const int cutoff = planner::AddMonths(today, -1);
-    if (today < 20200101 || !cutoff) return false;
+    if (today < 20200101) return false;
+    const int cutoff = agenda::Cutoff(today, agenda::event_days);
+    if (!cutoff) return true;
     std::lock_guard lock(mutex);
     if (running || !pending_write.op.empty() || !LoadCache()) return false;
     const int offset = time_zone::OffsetMinutes();
@@ -842,7 +853,13 @@ bool MaintainCompleted(int today) {
     return InstallLocked(std::move(next), subscriptions);
 }
 
+void RefreshLinked() {
+    std::lock_guard lock(mutex);
+    if (!agenda::calendar_scope && !refresh.empty()) retry_after = 0;
+}
+
 bool Due() {
+    if (agenda::calendar_scope) return false;
     std::lock_guard lock(mutex);
     auto now = time(nullptr);
     return !refresh.empty() && (now >= retry_after || retry_after - now > 3600);
@@ -854,7 +871,6 @@ void Tick(bool online) {
         requested_until = 0;
         message = "请检查网络和时间";
         if (!pending_write.op.empty()) {
-            physical_notice = message;
             pending_write = {};
             write_state = "failed";
             ++revision;
@@ -862,19 +878,21 @@ void Tick(bool online) {
     }
     auto now = time(nullptr);
     static uint32_t checked_revision = 0;
-    if (!refresh.empty() && checked_revision != planner::Revision()) {
+    if (!agenda::calendar_scope && !refresh.empty() && checked_revision != planner::Revision()) {
         std::vector<planner::Task> rows;
         if (planner::ReadSyncRows(rows)) {
             checked_revision = planner::Revision();
-            if (std::any_of(rows.begin(), rows.end(), [](const auto &t) {
-                    return t.calendar == planner::CalendarLink::Create;
+            if (std::any_of(rows.begin(), rows.end(), [](const auto& t) {
+                    return !t.cal_scope && (t.calendar == planner::CalendarLink::Create ||
+                                            t.calendar == planner::CalendarLink::Remove);
                 }))
                 retry_after = std::min<int64_t>(retry_after, time(nullptr) + 1);
         }
     }
     const bool manual = requested_until != 0;
     if (!online || now < 1577836800) return;
-    if (!manual && (refresh.empty() || (retry_after > now && retry_after - now <= 3600))) {
+    if (agenda::calendar_scope ||
+        (!manual && (refresh.empty() || (retry_after > now && retry_after - now <= 3600)))) {
         static int64_t next_allocation_attempt = 0;
         if (esp_timer_get_time() >= next_allocation_attempt && almanac::Due(LocalYear(now))) {
             running = true;
@@ -894,36 +912,38 @@ void Tick(bool online) {
         retry_after = now + 900;
         message = "内存不足";
         if (!pending_write.op.empty()) {
-            physical_notice = message;
             pending_write = {};
             write_state = "failed";
             ++revision;
         }
     }
 }
-std::string CheckNotice() {
-    std::lock_guard lock(mutex);
-    return physical_notice;
-}
 bool Busy() { return running.load(); }
 std::string Status() {
+    if (agenda::calendar_scope) return "CalDAV · 网页管理";
     std::lock_guard lock(mutex);
     if (!message.empty()) return message;
-    if (client_id.empty()) return "请在热点设置应用ID";
+    if (client_id.empty()) return "请在同步设置填写应用ID";
     return refresh.empty() ? "按键登录" : "按键同步";
 }
 std::string VerificationSite() {
+    if (agenda::calendar_scope) return "在网页配置";
     std::lock_guard lock(mutex);
     return verification_site;
 }
-uint32_t Revision() { return revision.load(); }
+uint32_t Revision() { return revision.load() + agenda::settings_revision.load(); }
 bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) {
+    if (agenda::calendar_scope) {
+        rev = Revision();
+        return true;
+    }
     std::lock_guard lock(mutex);
     if (!LoadCache()) return false;
     std::vector<planner::Task> projected;
     AppendToPlanner(cached, offset, projected);
     const auto installation = Board::GetInstance().GetUuid();
     for (auto& e : projected) {
+        if (planner::HiddenCalendar(e.event_key)) continue;
         const auto& transaction = cached[e.id - 1].transaction;
         const auto existing = std::find_if(tasks.begin(), tasks.end(), [&](const auto& row) {
             if (!row.event_key.empty()) return row.event_key == e.event_key;
@@ -938,7 +958,7 @@ bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) 
     std::stable_sort(tasks.begin(), tasks.end(), [](const auto& a, const auto& b) {
         return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
     });
-    rev = revision.load();
+    rev = Revision();
     return true;
 }
 }  // namespace outlook

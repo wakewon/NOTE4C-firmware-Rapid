@@ -1,3 +1,4 @@
+#include "common/management_session.h"
 /**
  * @file rawdraw_ui_manager.cc
  * @brief RawDraw-based UI manager implementation
@@ -635,6 +636,7 @@ bool RawDrawUiManager::IsInteractivePage(RawDrawPageId page) {
 }
 
 void RawDrawUiManager::SetCurrentPageId(RawDrawPageId page) {
+    if (current_page_ == RawDrawPageId::APTransfer && page != current_page_) management::Close();
     current_page_ = page;
     // Menus and service pages are what the black/yellow fast refresh redraws,
     // so they are drawn on yellow paper; photos keep the runtime theme. Every
@@ -1011,20 +1013,18 @@ bool RawDrawUiManager::TryDisplayCurrentPhotoRaw4Color() {
 }
 
 void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
-    if (!ap_transfer_server_ || !ap_transfer_renderer_) return;
+    if (!management::Active() || !ap_transfer_server_ || !ap_transfer_renderer_) return;
     auto& wifi = WifiManager::GetInstance();
     const std::string station_ip = wifi.IsConnected() ? wifi.GetIpAddress() : "";
     const bool use_lan = !force_hotspot && !station_ip.empty() && station_ip != "0.0.0.0";
     if (!use_lan && IsLanHttpServerRunning()) {
         ap_transfer_server_->Stop();
-        management_started_lan_ = false;
-    }
+        }
 
     // Already on the page (it was waiting for Wi-Fi): the new content is a
     // page update, drawn like any other on this page -- fast, colour later.
     const bool repaint = current_page_ == RawDrawPageId::APTransfer;
     if (use_lan) {
-        const bool was_running = IsLanHttpServerRunning();
         ap_transfer_renderer_->SetInstructionContent("网页管理", wifi.GetSsid(), "",
             "http://" + station_ip + "/", "相册传图  /  日程待办", true);
         SwitchPage(RawDrawPageId::APTransfer);
@@ -1034,7 +1034,6 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
             RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
             return;
         }
-        management_started_lan_ = management_started_lan_ || !was_running;
     } else {
         if (!IsApTransferModeRunning()) ap_transfer_renderer_->UseDefaultTransferInstructions();
         SwitchPage(RawDrawPageId::APTransfer);
@@ -1055,10 +1054,10 @@ void RawDrawUiManager::ShowWebManagementConnecting() {
 }
 
 void RawDrawUiManager::StopApTransferMode(bool return_home) {
-    if (ap_transfer_server_ && (management_started_lan_ || !IsLanHttpServerRunning())) {
+    management::Close();
+    if (ap_transfer_server_) {
         ap_transfer_server_->Stop();
     }
-    management_started_lan_ = false;
     if (return_home) SwitchPage(home_page_);
 }
 
@@ -1069,13 +1068,13 @@ bool RawDrawUiManager::StopWebServiceSession(uint32_t session) {
     } else if (!persistent_sleep_preparing_) {
         return false;
     }
-    management_started_lan_ = false;
     return true;
 }
 
 void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
                                           const std::string& password,
                                           const std::string& url) {
+    management::Close();
     if (ap_transfer_renderer_) {
         ap_transfer_renderer_->SetInstructionContent("网络配网",
                                                      ssid.empty() ? "ZecTrix" : ssid,
@@ -1088,13 +1087,7 @@ void RawDrawUiManager::ShowWifiConfigPage(const std::string& ssid,
     SwitchPage(RawDrawPageId::APTransfer);
 }
 
-bool RawDrawUiManager::StartLanHttpServer(const std::string& ip_address) {
-    if (!ap_transfer_server_) return false;
-    return ap_transfer_server_->StartLan(ip_address);
-}
-
 void RawDrawUiManager::StopLanHttpServer() {
-    management_started_lan_ = false;
     if (ap_transfer_server_ && ap_transfer_server_->IsLanMode()) {
         ap_transfer_server_->Stop();
         if (current_page_ == RawDrawPageId::APTransfer) SwitchPage(home_page_);
@@ -1548,6 +1541,7 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
         if (event.type != Key::kDownLongPress && event.type != Key::kUpDoubleClick) return false;
         const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
         desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
+        if (current_page_ == RawDrawPageId::APTransfer && management::Active()) StopApTransferMode(true);
         quick_switch_open_ = true;
         help_page_ = -1;
         desktop_save_failed_ = false;

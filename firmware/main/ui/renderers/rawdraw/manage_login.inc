@@ -1,0 +1,8 @@
+R"LOGIN(<!doctype html><html lang="zh-Hans"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>打开网页管理</title><link rel="icon" href="data:,"><style>
+*{box-sizing:border-box}body{margin:0;background:#f4f1e9;color:#211f1b;font:16px/1.55 system-ui,sans-serif}main{max-width:430px;margin:12vh auto;padding:0 22px}header{border-top:9px solid #b5362b;padding-top:18px}h1{font:600 30px/1.3 "Songti SC",serif;margin:0 0 12px}p{color:#585449}label,input,button{display:block;width:100%}input,button{font:inherit;border-radius:5px;min-height:48px}input{border:1px solid #928e82;margin:7px 0 14px;padding:8px 12px;letter-spacing:.18em}button{border:0;background:#27241e;color:white;font-weight:600}#msg{color:#a02b21}</style></head><body><main><header><h1>网页管理</h1><p>输入设备屏幕上的 8 位编辑码。退出设备的网页管理后，本次授权即失效。</p></header>
+<form id="login"><label>网页编辑码<input id="pin" inputmode="numeric" type="password" pattern="[0-9]{8}" maxlength="8" autocomplete="one-time-code" required></label><button>进入管理</button></form><p id="msg" role="status"></p></main><script>
+const form=document.getElementById('login'),msg=document.getElementById('msg');form.onsubmit=async e=>{
+ e.preventDefault();const button=form.querySelector('button');button.disabled=true;
+ try{const r=await fetch('/api/session',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json','X-Note4c-UI':'1'},body:JSON.stringify({code:document.getElementById('pin').value.trim()})});const d=await r.json();if(!r.ok)throw Error(d.error);location.reload()}
+ catch(err){msg.textContent=err.message||'请检查设备连接';button.disabled=false}
+};</script></body></html>)LOGIN"

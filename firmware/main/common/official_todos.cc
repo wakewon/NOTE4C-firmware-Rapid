@@ -1,9 +1,11 @@
 #include "official_todos.h"
+#include "sync_policy.h"
 #include <cJSON.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <memory>
 
 namespace official {
@@ -35,6 +37,38 @@ bool Date(const std::string &s, int &day) {
         return false;
     day = y * 10000 + m * 100 + d;
     return planner::ValidDate(day);
+}
+constexpr std::string_view kLegacySpanPrefix = "[NOTE4C] ";
+std::string LastSpanLine(const std::string& description) {
+    auto line = description.substr(description.find_last_of('\n') + 1);
+    if (line.starts_with(kLegacySpanPrefix)) line.erase(0, kLegacySpanPrefix.size());
+    return line;
+}
+void ReadSpan(const std::string& description, Task& t) {
+    const auto span = LastSpanLine(description);
+    int y, m, d, h, minute, ey, em, ed, eh, end_min, n = 0, first, last;
+    if (sscanf(span.c_str(), "%4d-%2d-%2d %2d:%2d – %4d-%2d-%2d %2d:%2d%n", &y, &m, &d, &h, &minute, &ey, &em,
+               &ed, &eh, &end_min, &n) == 10 &&
+        static_cast<size_t>(n) == span.size() && !t.undated && y * 10000 + m * 100 + d == t.date &&
+        h * 60 + minute == t.minutes && eh >= 0 && eh < 24 && end_min >= 0 && end_min < 60) {
+        last = ey * 10000 + em * 100 + ed;
+        if (planner::ValidDate(last) && std::pair(last, eh * 60 + end_min) > std::pair(t.date, t.minutes)) {
+            t.end_date = last;
+            t.end_minutes = eh * 60 + end_min;
+        }
+    } else {
+        if (sscanf(span.c_str(), "全天 %4d-%2d-%2d – %4d-%2d-%2d%n", &y, &m, &d, &ey, &em, &ed, &n) == 6 &&
+            static_cast<size_t>(n) == span.size())
+            first = ey * 10000 + em * 100 + ed;
+        else if (sscanf(span.c_str(), "全天 %4d-%2d-%2d – %8d%n", &y, &m, &d, &first, &n) != 4 ||
+                 static_cast<size_t>(n) != span.size())
+            return;
+        if (!t.undated && t.minutes < 0 && y * 10000 + m * 100 + d == t.date && planner::ValidDate(first) &&
+            first >= t.date && (last = planner::AddDays(first, 1)) != 0) {
+            t.end_date = last;
+            t.end_minutes = 0;
+        }
+    }
 }
 bool Parse(const cJSON *row, int today, Task &t) {
     const auto *id = Field(row, "id");
@@ -77,11 +111,12 @@ bool Parse(const cJSON *row, int today, Task &t) {
         }
         if (t.undated) t.date = t.completed_date;
     }
+    ReadSpan(Text(row, "description"), t);
     t.delivery = Delivery::Clean;
     return planner::ValidTask(t);
 }
-std::string Payload(const Task& t, const std::string& device, const std::string& title,
-                    bool schedule = true) {
+std::string Payload(const Task& t, const std::string& device, const std::string& title, bool schedule = true,
+                    std::string description = {}, const Task* previous = nullptr, std::string_view receipt = {}) {
     Json o(cJSON_CreateObject(), cJSON_Delete);
     char date[24], time[24];
     snprintf(date, sizeof(date), "%04d-%02d-%02d", t.date / 10000, t.date / 100 % 100, t.date % 100);
@@ -92,17 +127,43 @@ std::string Payload(const Task& t, const std::string& device, const std::string&
         (schedule && !(t.minutes < 0 ? cJSON_AddNullToObject(o.get(), "dueTime")
                                      : cJSON_AddStringToObject(o.get(), "dueTime", time))))
         return {};
-    if (schedule && t.calendar != planner::CalendarLink::None) {
-        char span[96];
+    const auto original = description;
+    if (!receipt.empty() && description.starts_with(receipt) &&
+        (description.size() == receipt.size() || description[receipt.size()] == '\n'))
+        description.erase(0, receipt.size() + (description.size() > receipt.size()));
+    if (schedule) {
+        if (previous) {
+            // Replace only a recognized schedule for the previously observed start.
+            auto parsed = *previous;
+            parsed.end_date = 0;
+            ReadSpan(description, parsed);
+            char single[48];
+            snprintf(single, sizeof(single), "[NOTE4C] 全天 %04d-%02d-%02d", parsed.date / 10000,
+                     parsed.date / 100 % 100, parsed.date % 100);
+            const auto start = description.find_last_of('\n') + 1;
+            if (parsed.end_date || description.substr(start) == single)
+                description.erase(start ? start - 1 : 0);
+        }
+        char span[96]{};
         if (t.end_date && t.minutes >= 0)
             snprintf(span, sizeof(span), "%s %s – %04d-%02d-%02d %02d:%02d", date, time, t.end_date / 10000,
                      t.end_date / 100 % 100, t.end_date % 100, t.end_minutes / 60, t.end_minutes % 60);
-        else if (t.end_date && t.end_date > planner::AddDays(t.date, 1))
-            snprintf(span, sizeof(span), "全天 %s – %08d", date, planner::AddDays(t.end_date, -1));
-        else
-            snprintf(span, sizeof(span), "全天 %s", date);
-        if (!cJSON_AddStringToObject(o.get(), "description", span)) return {};
+        else if (t.end_date && t.end_date > planner::AddDays(t.date, 1)) {
+            const int last = planner::AddDays(t.end_date, -1);
+            snprintf(span, sizeof(span), "全天 %s – %04d-%02d-%02d", date, last / 10000, last / 100 % 100,
+                     last % 100);
+        }
+        if (*span) {
+            if (!description.empty()) description += '\n';
+            description += span;
+        }
     }
+    if (!device.empty() && !receipt.empty()) {
+        if (!description.empty()) description.insert(0, "\n");
+        description.insert(0, receipt);
+    }
+    if (description != original && !cJSON_AddStringToObject(o.get(), "description", description.c_str()))
+        return {};
     std::unique_ptr<char, decltype(&cJSON_free)> s(cJSON_PrintUnformatted(o.get()), cJSON_free);
     return s ? s.get() : "";
 }
@@ -137,8 +198,12 @@ bool Synchronize(const std::string &device, const std::string &installation, int
     auto snapshot = Result(req("GET", "/todos?deviceId=" + encoded, {}));
     list = Field(snapshot.get(), "data");
     if (!cJSON_IsArray(list)) return false;
+    const auto scope = agenda::reminder_scope.load();
+    if (!agenda::OfficialScope(scope)) return false;
     std::vector<Task> local, remote;
     if (!planner::ReadSyncRows(local)) return false;
+    std::erase_if(local, [&](const Task& t) { return t.task_scope != scope; });
+    std::map<uint32_t, std::string_view> descriptions;
     for (auto *r = list->child; r; r = r->next) {
         Task t;
         if (!SameDevice(Text(r, "deviceId"), device) || !Parse(r, today, t) ||
@@ -147,24 +212,46 @@ bool Synchronize(const std::string &device, const std::string &installation, int
             message = "官方列表数据不完整，已保留缓存";
             return false;
         }
+        if (const auto* note = Field(r, "description"); cJSON_IsString(note))
+            descriptions.emplace(t.cloud_id, note->valuestring);
         remote.push_back(std::move(t));
     }
-    // Stage a unique title only during create. A lost POST response can be reconciled by
-    // this marker without merging unrelated same-title tasks or replaying the POST.
+    // The service assigns IDs. Keep a temporary receipt in the description until the ID
+    // is durable. Recognize the previous firmware's staged title on interrupted creates.
     auto marker = [&](const Task& t) { return "[NOTE4C-" + JobId(installation, t.id) + "]"; };
+    auto has_receipt = [&](const Task& row, const std::string& receipt) {
+        const auto it = descriptions.find(row.cloud_id);
+        if (it == descriptions.end()) return false;
+        const auto note = it->second;
+        return note.substr(0, note.find('\n')) == receipt;
+    };
+    auto matches = [&](const Task& row, const std::string& receipt) {
+        return row.title == receipt || has_receipt(row, receipt);
+    };
+    for (const auto& pending : local) {
+        if (pending.cloud_id || (pending.delivery != Delivery::Sending && pending.delivery != Delivery::Create &&
+                                 pending.delivery != Delivery::Remove)) continue;
+        const auto receipt = marker(pending);
+        if (std::count_if(remote.begin(), remote.end(),
+                          [&](const Task& r) { return matches(r, receipt); }) > 1) {
+            message = "多条待办有相同创建回执，请核对官方列表";
+            return false;
+        }
+    }
     auto visible = remote;
     std::erase_if(visible, [&](const Task& t) {
         return std::any_of(local.begin(), local.end(), [&](const Task& l) {
             return (l.delivery == Delivery::Sending || l.delivery == Delivery::Create ||
                     (l.delivery == Delivery::Remove && !l.cloud_id)) &&
-                   t.title == marker(l);
+                   matches(t, marker(l));
         });
     });
-    if (!planner::ImportOfficial(visible, today)) {
+    if (!planner::ImportOfficial(visible, today, scope)) {
         message = "官方待办缓存已满或无法写入";
         return false;
     }
     if (!planner::ReadSyncRows(local)) return false;
+    std::erase_if(local, [&](const Task& t) { return t.task_scope != scope; });
     // The service can retain a previous dueTime after accepting an all-day update.
     // Report that discrepancy without queuing endless writes or a local alarm.
     bool retained_time = std::any_of(local.begin(), local.end(), [&](const Task& t) {
@@ -182,10 +269,14 @@ bool Synchronize(const std::string &device, const std::string &installation, int
             message = "官方待办继续同步";
             return true;
         }
+        if (t.auto_purge && !agenda::PurgeAllowed(t, today)) {
+            planner::CancelPurge(t);
+            continue;
+        }
         const auto tag = marker(t);
         if (t.delivery == Delivery::Create || t.delivery == Delivery::Sending) {
             auto it =
-                std::find_if(remote.begin(), remote.end(), [&](const Task& r) { return r.title == tag; });
+                std::find_if(remote.begin(), remote.end(), [&](const Task& r) { return matches(r, tag); });
             uint32_t id = 0;
             if (it != remote.end())
                 id = it->cloud_id;
@@ -193,7 +284,7 @@ bool Synchronize(const std::string &device, const std::string &installation, int
                 ambiguous = true;
                 continue;
             } else {
-                const auto payload = Payload(t, device, tag);
+                const auto payload = Payload(t, device, t.title, true, {}, nullptr, tag);
                 if (payload.empty() || !planner::StoreSyncResult(t, Delivery::Sending)) return false;
                 t.delivery = Delivery::Sending;
                 auto reply = req("POST", "/todos", payload);
@@ -201,30 +292,36 @@ bool Synchronize(const std::string &device, const std::string &installation, int
                 Task created;
                 auto* row = Field(saved.get(), "data");
                 if (!SameDevice(Text(row, "deviceId"), device) || !Parse(row, today, created) ||
-                    created.title != tag) {
+                    created.title != t.title) {
                     message = "创建结果待核对";
                     return false;
                 }
                 id = created.cloud_id;
             }
             if (!planner::StoreSyncResult(t, Delivery::Edit, id)) return false;
+            if (it == remote.end()) {
+                // Re-read the stored note before removing the receipt, preserving edits made elsewhere.
+                ++writes;
+                continue;
+            }
             t.cloud_id = id;
             t.delivery = Delivery::Edit;
             t.changes = planner::kDetailsChanged | planner::kDoneChanged;
-            if (it == remote.end()) {
-                Task created = t;
-                created.done = false;
-                created.title = tag;
-                remote.push_back(created);
-            }
         }
         auto found = std::find_if(remote.begin(), remote.end(),
                                   [&](const Task& r) { return r.cloud_id == t.cloud_id; });
         // A delete can race the first POST. Its durable marker identifies the companion.
         if (t.delivery == Delivery::Remove && !t.cloud_id)
-            found = std::find_if(remote.begin(), remote.end(), [&](const Task& r) { return r.title == tag; });
+            found = std::find_if(remote.begin(), remote.end(), [&](const Task& r) { return matches(r, tag); });
         const auto path = "/todos/" + std::to_string(found == remote.end() ? t.cloud_id : found->cloud_id);
         if (t.delivery == Delivery::Remove) {
+            if (t.auto_purge && found != remote.end() &&
+                (!found->done || found->title != t.title || found->minutes != t.minutes ||
+                 (!t.undated && found->date != t.date))) {
+                planner::CancelPurge(t);
+                message = "清理冲突，已保留云端待办";
+                return false;
+            }
             if (found != remote.end() && !Result(req("DELETE", path, {}))) return false;
             if (!planner::StoreSyncResult(t, Delivery::Remove)) return false;
         } else if (t.delivery == Delivery::Edit) {
@@ -236,10 +333,13 @@ bool Synchronize(const std::string &device, const std::string &installation, int
             const bool schedule = (t.changes & planner::kScheduleMask) &&
                                   (t.undated != found->undated || (!t.undated && t.date != found->date) ||
                                    t.minutes != found->minutes);
-            const bool write_span =
-                t.calendar != planner::CalendarLink::None && (t.changes & planner::kScheduleMask);
-            if (rename || schedule || write_span) {
-                auto body = Payload(t, {}, rename ? t.title : "", schedule || write_span);
+            const bool write_span = (t.calendar != planner::CalendarLink::None ||
+                                     t.end_date != found->end_date || t.end_minutes != found->end_minutes) &&
+                                    (t.changes & planner::kScheduleMask);
+            if (rename || schedule || write_span || has_receipt(*found, tag)) {
+                const auto note = descriptions.find(t.cloud_id);
+                auto body = Payload(t, {}, rename ? t.title : "", schedule || write_span,
+                                    note == descriptions.end() ? "" : std::string(note->second), &*found, tag);
                 if (body.empty() || !Result(req("PUT", path, body))) return false;
             }
             if ((t.changes & planner::kDoneChanged) && t.done != found->done &&

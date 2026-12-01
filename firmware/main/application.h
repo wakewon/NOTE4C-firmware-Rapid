@@ -181,7 +181,6 @@ private:
     // Wi-Fi is joined on demand. These open what asked for it once the
     // connection is up (or, for web management, the hotspot if it is not).
     bool web_management_waiting_wifi_ = false;
-    bool lan_service_waiting_wifi_ = false;
     void OpenServicesWaitingForWifi(bool interactive);
     // Wi-Fi linger: see PumpNetworkLinger().
     int64_t network_release_at_us_ = 0;

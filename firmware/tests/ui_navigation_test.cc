@@ -19,11 +19,10 @@ uint32_t version=1,last_toggle=0;
 std::vector<planner::Task> calendar_fixture;
 #include "common/almanac.h"
 namespace almanac { Info Lookup(int) {return {};} uint32_t Revision() {return 0;} }
+namespace management { std::string ScreenCode() {return "01234567";} }
 namespace outlook {
-std::string EditorPin() {return "01234567";}
 uint32_t last_check=0;
 bool RequestCheck(uint32_t id,uint32_t,bool done) {last_check=done?id:0;return true;}
-std::string CheckNotice(){return "等待同步清单";}
 bool Busy(){return false;}
 uint32_t Revision() { return 0; }
 bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int) {

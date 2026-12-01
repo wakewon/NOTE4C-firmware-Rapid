@@ -1,3 +1,6 @@
+#include "common/management_session.h"
+#include "common/agenda_settings.h"
+#include "common/sync_policy.h"
 /**
  * @file ap_transfer_server.cc
  * @brief WiFi AP + HTTP Server implementation for image transfer
@@ -10,6 +13,7 @@
 #include "common/official_todos.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
+#include "common/voice_contract.h"
 #include "common/outlook_sync.h"
 #include "common/calendar_bulletin.h"
 #include <ctime>
@@ -63,10 +67,12 @@ const char kUploadHtml[] = R"HTML(
 <!DOCTYPE html><html lang="zh-Hans"><head><meta charset="UTF-8"><link rel="icon" href="data:,"><title>NOTE4C 相册传图</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-*{box-sizing:border-box}body{margin:0;background:#ece8dc;color:#171717;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px}.app{max-width:520px;margin:0 auto;padding:10px}.top{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.brand{font-weight:800;font-size:16px}.pill{border:1px solid #111;background:#ffd900;border-radius:3px;padding:3px 6px;font-size:11px}.panel{background:#fff;border:2px solid #111;border-radius:6px;box-shadow:3px 3px 0 #111;margin-bottom:10px;padding:9px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.muted{color:#555}.btn{border:2px solid #111;background:#ff3b30;color:#fff;border-radius:5px;padding:8px 10px;font-weight:800;font-size:12px;box-shadow:2px 2px 0 #111}.btn.secondary{background:#fff;color:#111}.btn.yellow{background:#ffd900;color:#111}.btn.danger{background:#111;color:#fff}.btn.icon{width:32px;height:32px;border-radius:50%;padding:0;font-size:18px;line-height:1}.btn:disabled{opacity:.45}.file{position:absolute;left:-9999px}.radio{display:inline-flex;gap:5px;align-items:center;border:1px solid #111;border-radius:4px;padding:5px 7px;background:#fafafa}.radio input{margin:0}.preview{width:100%;aspect-ratio:4/3;border:2px solid #111;background:#fff;image-rendering:pixelated;margin-top:8px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{border:2px solid #111;border-radius:5px;background:#fff;overflow:hidden;position:relative}.thumb{width:100%;aspect-ratio:4/3;background:#f8f8f8;display:block;image-rendering:pixelated}.meta{padding:6px}.title{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.body{font-size:11px;color:#444;line-height:1.35;height:30px;overflow:hidden}.check{position:absolute;top:5px;left:5px;width:20px;height:20px}.tag{position:absolute;top:5px;right:5px;background:#ffd900;border:1px solid #111;border-radius:3px;padding:2px 4px;font-size:10px}.bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:8px 0}.status{min-height:18px;color:#333}.note{border:2px solid #111;background:#fffbe6;border-radius:6px;padding:9px;margin-bottom:10px;box-shadow:3px 3px 0 #111}.note ul{margin:6px 0 0 18px;padding:0;line-height:1.55}.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:12px}.modal.open{display:flex}.dialog{max-width:520px;width:100%;background:#fff;border:2px solid #111;border-radius:7px;box-shadow:4px 4px 0 #111;position:relative;padding:10px}.close{position:absolute;right:8px;top:8px;border:2px solid #111;background:#fff;border-radius:50%;width:28px;height:28px;font-weight:900}.big{width:100%;aspect-ratio:4/3;border:2px solid #111;image-rendering:pixelated}.empty{padding:18px;text-align:center;border:1px dashed #999;background:#fafafa}.split{display:grid;grid-template-columns:1fr;gap:8px}@media(min-width:460px){.split{grid-template-columns:190px 1fr}.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
-</style></head><body><main class="app">
-<div class="top"><div><div class="brand">相册传图</div><div class="muted" id="endpoint">读取服务地址...</div></div><div class="row"><a class="btn secondary" href="/">设备首页</a><a class="btn secondary" href="/planner">日程待办</a><button class="btn secondary" id="settingsBtn">设置</button><button class="btn secondary icon" id="helpBtn">!</button><div class="pill">400x300</div></div></div>
-<section class="note" id="helpPanel" style="display:none"><b>功能说明</b><ul><li>支持 1 BP 黑白和 2 BP 四色图片上传，保存后可在设备相册查看。</li><li>轮播关闭后，大图会固定停在当前图片；开启后，设备在相册大图模式按周期自动切换。</li><li>局域网服务开启时，页面顶部会显示设备本地 IP，可用手机或 NAS/本地 server 管理图片。</li><li>关闭服务只停止本地传图网页；关闭并省电会停止服务和 WiFi，进入 deep sleep，可按 BOOT/下键或插入 USB 唤醒。</li><li>极致省电建议：选好大图，关闭轮播，再执行关闭并省电，墨水屏会保留最后画面。</li></ul></section>
+*{box-sizing:border-box}body{margin:0;background:#ece8dc;color:#171717;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:12px}.app{max-width:520px;margin:0 auto;padding:10px}.manage-header #endpoint{grid-column:1/-1;overflow-wrap:anywhere}.panel{background:#fff;border:2px solid #111;border-radius:6px;box-shadow:3px 3px 0 #111;margin-bottom:10px;padding:9px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.muted{color:#555}.btn{border:2px solid #111;background:#ff3b30;color:#fff;border-radius:5px;padding:8px 10px;font-weight:800;font-size:12px;box-shadow:2px 2px 0 #111}.btn.secondary{background:#fff;color:#111}.btn.yellow{background:#ffd900;color:#111}.btn.danger{background:#111;color:#fff}.btn.icon{width:32px;height:32px;border-radius:50%;padding:0;font-size:18px;line-height:1}.btn:disabled{opacity:.45}.file{position:absolute;left:-9999px}.radio{display:inline-flex;gap:5px;align-items:center;border:1px solid #111;border-radius:4px;padding:5px 7px;background:#fafafa}.radio input{margin:0}.preview{width:100%;aspect-ratio:4/3;border:2px solid #111;background:#fff;image-rendering:pixelated;margin-top:8px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{border:2px solid #111;border-radius:5px;background:#fff;overflow:hidden;position:relative}.thumb{width:100%;aspect-ratio:4/3;background:#f8f8f8;display:block;image-rendering:pixelated}.meta{padding:6px}.title{font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.body{font-size:11px;color:#444;line-height:1.35;height:30px;overflow:hidden}.check{position:absolute;top:5px;left:5px;width:20px;height:20px}.tag{position:absolute;top:5px;right:5px;background:#ffd900;border:1px solid #111;border-radius:3px;padding:2px 4px;font-size:10px}.bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:8px 0}.status{min-height:18px;color:#333}.note{border:2px solid #111;background:#fffbe6;border-radius:6px;padding:9px;margin-bottom:10px;box-shadow:3px 3px 0 #111}.note ul{margin:6px 0 0 18px;padding:0;line-height:1.55}.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;padding:12px}.modal.open{display:flex}.dialog{max-width:520px;width:100%;background:#fff;border:2px solid #111;border-radius:7px;box-shadow:4px 4px 0 #111;position:relative;padding:10px}.close{position:absolute;right:8px;top:8px;border:2px solid #111;background:#fff;border-radius:50%;width:28px;height:28px;font-weight:900}.big{width:100%;aspect-ratio:4/3;border:2px solid #111;image-rendering:pixelated}.empty{padding:18px;text-align:center;border:1px dashed #999;background:#fafafa}.split{display:grid;grid-template-columns:1fr;gap:8px}@media(min-width:460px){.split{grid-template-columns:190px 1fr}.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+)HTML"
+#include "management_nav_css.inc"
+R"HTML(</style><script src="/manage.js"></script></head><body><main class="app">
+<header class="manage-header"><a class="manage-home" href="/">设备管理</a><h1>相册传图</h1><div class="row"><button class="btn secondary" id="settingsBtn">设置</button><button class="btn secondary icon" id="helpBtn" aria-label="传图帮助">?</button></div><div class="muted" id="endpoint">读取服务地址…</div></header>
+<section class="note" id="helpPanel" style="display:none"><b>功能说明</b><ul><li>支持 1 BP 黑白和 2 BP 四色图片上传，保存后可在设备相册查看。</li><li>轮播关闭后，大图会固定停在当前图片；开启后，设备在相册大图模式按周期自动切换。</li><li>请保持设备停留在网页管理，使用手机或电脑浏览器管理图片。</li><li>关闭服务只停止本地传图网页；关闭并省电会停止服务和 WiFi，进入 deep sleep，可按 BOOT/下键或插入 USB 唤醒。</li><li>极致省电建议：选好大图，关闭轮播，再执行关闭并省电，墨水屏会保留最后画面。</li></ul></section>
 <section class="panel split"><div><div class="title">发送图片</div><p class="muted">默认使用实测面板选定的 09k 四色转换。</p><div class="row"><label class="radio"><input name="fmt" type="radio" value="bwry2bpp" checked>2 BP 四色 · 09k</label><label class="radio"><input name="fmt" type="radio" value="1bpp">1 BP 黑白</label></div><div class="row" style="margin-top:8px"><button class="btn yellow" id="pick">选择图片</button><button class="btn" id="send" disabled>发送</button></div><input class="file" id="file" type="file" accept="image/*"><div class="status" id="status">等待选择</div></div><div><canvas class="preview" id="preview" width="400" height="300"></canvas></div></section>
 <section class="panel" id="settingsPanel" style="display:none"><div class="bar"><b>相册轮播周期</b><span class="muted" id="settingsState"></span></div><div class="row"><label class="radio"><input name="slide" type="radio" value="0">关闭</label><label class="radio"><input name="slide" type="radio" value="5">5min</label><label class="radio"><input name="slide" type="radio" value="10">10min</label><label class="radio"><input name="slide" type="radio" value="30">30min</label><button class="btn yellow" id="saveSettings">保存设置</button><button class="btn secondary" id="stopService">关闭服务</button><button class="btn danger" id="sleepNow">关闭并省电</button></div></section>
 <section class="panel"><div class="bar"><div><b>设备图片</b> <span class="muted" id="count"></span></div><div class="row"><button class="btn secondary" id="reload">刷新</button><button class="btn danger" id="batch" disabled>删除选中</button></div></div><div id="photos" class="grid"><div class="empty">读取中...</div></div></section>
@@ -78,7 +84,7 @@ const char kUploadHtml[] = R"HTML(
 R"HTML(
 </script><script>
 const W=400,H=300,photosEl=document.getElementById('photos'),statusEl=document.getElementById('status'),pv=document.getElementById('preview'),fileEl=document.getElementById('file'),sendBtn=document.getElementById('send'),batchBtn=document.getElementById('batch'),countEl=document.getElementById('count'),settingsPanel=document.getElementById('settingsPanel'),settingsState=document.getElementById('settingsState'),endpointEl=document.getElementById('endpoint');let pending=null,pendingFmt='bwry2bpp',items=[],selected=new Set(),active=null;
-async function loadStatus(){try{const j=await (await fetch('/status')).json();endpointEl.textContent=`${j.mode==='lan'?'LAN':'InkScreen-AP'} / ${j.ip}`;document.title=`相册传图 ${j.ip}`}catch(e){endpointEl.textContent='服务地址读取失败'}}
+async function loadStatus(){try{const j=await (await manageFetch('/status')).json();endpointEl.textContent=`${j.mode==='lan'?'LAN':'InkScreen-AP'} / ${j.ip}`;document.title=`相册传图 ${j.ip}`}catch(e){endpointEl.textContent='服务地址读取失败'}}
 function fmt(){return document.querySelector('input[name=fmt]:checked').value}
 function rgba(c){return c===0?[70,64,69]:c===1?[255,255,255]:c===2?[255,233,30]:[199,75,75]}
 function draw1(buf,canvas){const ctx=canvas.getContext('2d'),img=ctx.createImageData(W,H),d=img.data;for(let p=0,i=0;p<W*H;p++,i+=4){const v=(buf[p>>3]&(1<<(7-(p&7))))?255:0;d[i]=d[i+1]=d[i+2]=v;d[i+3]=255}ctx.putImageData(img,0,0)}
@@ -122,28 +128,40 @@ fileEl.onchange=async()=>{
   }catch(error){if(version===previewVersion)statusEl.textContent='无法读取图片，请选择 JPG、PNG 或 WebP 后再试'}
 };
 document.querySelectorAll('input[name=fmt]').forEach(r=>r.onchange=()=>{if(fileEl.files[0])fileEl.onchange()});
-sendBtn.onclick=async()=>{if(!pending)return;sendBtn.disabled=true;statusEl.textContent='上传中...';try{const r=await fetch('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:pending});const j=await r.json();statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}sendBtn.disabled=false};
-async function loadBin(p,c){const b=new Uint8Array(await (await fetch('/photo?id='+encodeURIComponent(p.id),{cache:'no-store'})).arrayBuffer());(p.format==='bwry2bpp'||p.size>15000?draw2:draw1)(b,c)}
+sendBtn.onclick=async()=>{if(!pending)return;sendBtn.disabled=true;statusEl.textContent='上传中...';try{const r=await manageFetch('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:pending});const j=await r.json();statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}sendBtn.disabled=false};
+async function loadBin(p,c){const b=new Uint8Array(await (await manageFetch('/photo?id='+encodeURIComponent(p.id),{cache:'no-store'})).arrayBuffer());(p.format==='bwry2bpp'||p.size>15000?draw2:draw1)(b,c)}
 function updateBatch(){batchBtn.disabled=selected.size===0}
-async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await fetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title"></div><div class="body"></div><div class="muted"></div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;card.querySelector('.title').textContent=p.title||p.id;card.querySelector('.body').textContent=p.body||'';card.querySelector('.muted').textContent=[p.date,p.location].filter(Boolean).join(' ');const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
+async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await manageFetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title"></div><div class="body"></div><div class="muted"></div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;card.querySelector('.title').textContent=p.title||p.id;card.querySelector('.body').textContent=p.body||'';card.querySelector('.muted').textContent=[p.date,p.location].filter(Boolean).join(' ');const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
 function openModal(p){active=p;document.getElementById('modal').classList.add('open');document.getElementById('mTitle').value=p.title||'';document.getElementById('mDate').value=p.date||'';document.getElementById('mLocation').value=p.location||'';document.getElementById('mMeta').textContent=`${p.format==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'} · ${p.width}x${p.height}`;document.getElementById('mBody').value=p.body||'';loadBin(p,document.getElementById('big')).catch(()=>{})}
 document.getElementById('close').onclick=()=>document.getElementById('modal').classList.remove('open');document.getElementById('modal').onclick=e=>{if(e.target.id==='modal')document.getElementById('modal').classList.remove('open')};
-async function delOne(id){return fetch('/photo?id='+encodeURIComponent(id),{method:'DELETE'}).then(r=>r.json())}
+async function delOne(id){return manageFetch('/photo?id='+encodeURIComponent(id),{method:'DELETE'}).then(r=>r.json())}
 document.getElementById('mDelete').onclick=async()=>{if(!active)return;if(!confirm('确认删除这张图片？'))return;await delOne(active.id);document.getElementById('modal').classList.remove('open');loadPhotos()};
-async function movePhoto(id,delta){await fetch('/photos/move',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,delta})});await loadPhotos()}
-async function showPhoto(id){const j=await (await fetch('/photo/show',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})).json();statusEl.textContent=j.success?'已切到设备大图':'展示失败'}
+async function movePhoto(id,delta){await manageFetch('/photos/move',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,delta})});await loadPhotos()}
+async function showPhoto(id){const j=await (await manageFetch('/photo/show',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})).json();statusEl.textContent=j.success?'已切到设备大图':'展示失败'}
 document.getElementById('mUp').onclick=()=>active&&movePhoto(active.id,-1);
 document.getElementById('mDown').onclick=()=>active&&movePhoto(active.id,1);
-document.getElementById('mSave').onclick=async()=>{if(!active)return;const body={id:active.id,title:document.getElementById('mTitle').value,date:document.getElementById('mDate').value,location:document.getElementById('mLocation').value,body:document.getElementById('mBody').value};const r=await fetch('/photo/meta',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if((await r.json()).success){document.getElementById('modal').classList.remove('open');await loadPhotos()}};
+document.getElementById('mSave').onclick=async()=>{if(!active)return;const body={id:active.id,title:document.getElementById('mTitle').value,date:document.getElementById('mDate').value,location:document.getElementById('mLocation').value,body:document.getElementById('mBody').value};const r=await manageFetch('/photo/meta',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if((await r.json()).success){document.getElementById('modal').classList.remove('open');await loadPhotos()}};
 document.getElementById('settingsBtn').onclick=()=>{settingsPanel.style.display=settingsPanel.style.display==='none'?'block':'none';loadSettings()};
 document.getElementById('helpBtn').onclick=()=>{const p=document.getElementById('helpPanel');p.style.display=p.style.display==='none'?'block':'none'};
-async function loadSettings(){try{const j=await (await fetch('/settings')).json();document.querySelectorAll('input[name=slide]').forEach(r=>r.checked=Number(r.value)===j.slideshow_interval);const slide=j.slideshow_interval?`轮播 ${j.slideshow_interval}min`:'轮播关闭';const svc=j.service_running?`服务开启 ${j.url||''}`:'服务将关闭';settingsState.textContent=`${slide} · ${svc}`}catch(e){settingsState.textContent='读取失败'}}
-document.getElementById('saveSettings').onclick=async()=>{const v=Number(document.querySelector('input[name=slide]:checked')?.value||0);const j=await (await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slideshow_interval:v})})).json();settingsState.textContent=j.success?(v?`已保存 ${v}min`:'已关闭'):'保存失败'};
-document.getElementById('stopService').onclick=async()=>{if(!confirm('关闭网页管理服务？'))return;await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false})});settingsState.textContent='服务正在关闭'};
-document.getElementById('sleepNow').onclick=async()=>{if(!confirm('关闭服务、WiFi 并进入省电模式？'))return;await fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false,wifi_enabled:false,sleep:true})});settingsState.textContent='设备正在进入省电模式'};
+async function loadSettings(){try{const j=await (await manageFetch('/settings')).json();document.querySelectorAll('input[name=slide]').forEach(r=>r.checked=Number(r.value)===j.slideshow_interval);const slide=j.slideshow_interval?`轮播 ${j.slideshow_interval}min`:'轮播关闭';const svc=j.service_running?`服务开启 ${j.url||''}`:'服务将关闭';settingsState.textContent=`${slide} · ${svc}`}catch(e){settingsState.textContent='读取失败'}}
+document.getElementById('saveSettings').onclick=async()=>{const v=Number(document.querySelector('input[name=slide]:checked')?.value||0);const j=await (await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slideshow_interval:v})})).json();settingsState.textContent=j.success?(v?`已保存 ${v}min`:'已关闭'):'保存失败'};
+document.getElementById('stopService').onclick=async()=>{if(!confirm('关闭网页管理服务？'))return;await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false})});settingsState.textContent='服务正在关闭'};
+document.getElementById('sleepNow').onclick=async()=>{if(!confirm('关闭服务、WiFi 并进入省电模式？'))return;await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false,wifi_enabled:false,sleep:true})});settingsState.textContent='设备正在进入省电模式'};
 batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!confirm(`确认删除 ${ids.length} 张图片？`))return;for(const id of ids)await delOne(id);loadPhotos()};document.getElementById('reload').onclick=loadPhotos;loadStatus();loadPhotos();
 </script></body></html>
 )HTML";
+
+bool SessionCookieValid(httpd_req_t* req) {
+    const auto length = httpd_req_get_hdr_value_len(req, "Cookie");
+    std::string cookies;
+    if (length && length <= 4096) {
+        cookies.resize(length + 1);
+        if (httpd_req_get_hdr_value_str(req, "Cookie", cookies.data(), cookies.size()) == ESP_OK)
+            cookies.resize(length);
+        else cookies.clear();
+    }
+    return management::Authorized(cookies);
+}
 
 cJSON* ReadJsonBody(httpd_req_t* req, size_t limit = 2048, bool reject_escaped_nul = false) {
     if (!req || req->content_len == 0 || req->content_len > limit) return nullptr;
@@ -160,7 +178,8 @@ cJSON* ReadJsonBody(httpd_req_t* req, size_t limit = 2048, bool reject_escaped_n
         received += static_cast<size_t>(ret);
     }
     cJSON* root = nullptr;
-    if (received == req->content_len && !memchr(buf, 0, received) &&
+    if ((strcmp(req->uri, "/api/session") == 0 || SessionCookieValid(req)) &&
+        received == req->content_len && !memchr(buf, 0, received) &&
         !(reject_escaped_nul && strstr(buf, "\\u0000"))) {
         root = cJSON_ParseWithLengthOpts(buf, received + 1, nullptr, true);
     }
@@ -267,7 +286,6 @@ bool ApTransferServer::StartLan(const std::string& ip_address) {
         return false;
     }
     running_ = true;
-    outlook::OpenEditorSession(true);
     ready_mode_.store(TransferMode::kLan, std::memory_order_release);
     NotifyState(kApStarted, ap_ip_);
     return true;
@@ -320,7 +338,6 @@ void ApTransferServer::RunStartSequence() {
 
     running_ = true;
     starting_ = false;
-    outlook::OpenEditorSession(true);
     ready_mode_.store(TransferMode::kAp, std::memory_order_release);
     NotifyState(kApStarted, GetApIp());
 }
@@ -340,13 +357,11 @@ void ApTransferServer::Stop() {
     starting_ = false;
     start_task_ = nullptr;
 
+    management::Close();
     ready_mode_.store(TransferMode::kNone, std::memory_order_release);
     if (httpd_handle_t server = std::exchange(server_, nullptr)) {
         httpd_stop(server);
     }
-    outlook::OpenEditorSession(false);
-    memset(voice_csrf_, 0, sizeof(voice_csrf_));
-    voice_config_until_us_ = 0;
 
     if (old_mode == TransferMode::kAp || ap_owns_radio_) {
         ReleaseAccessPoint();
@@ -469,7 +484,7 @@ bool ApTransferServer::StartAccessPoint() {
         ESP_LOGE(kTag, "Could not enable radio for hotspot pairing");
         return false;
     }
-    uint8_t random[32];
+    uint8_t random[16];
     esp_fill_random(random, sizeof(random));
     if (esp_wifi_stop() != ESP_OK) return false;
     static constexpr char alphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -477,11 +492,8 @@ bool ApTransferServer::StartAccessPoint() {
     char password[17]{};
     for (size_t i = 0; i < 16; ++i) {
         password[i] = alphabet[random[i] & 31];
-        static constexpr char hex[] = "0123456789abcdef";
-        voice_csrf_[2 * i] = hex[random[16 + i] >> 4];
-        voice_csrf_[2 * i + 1] = hex[random[16 + i] & 15];
     }
-    voice_csrf_[32] = 0;
+
 
     // WifiManager initializes the Wi-Fi driver with NVS storage disabled.
     wifi_config_t wifi_config = {};
@@ -524,7 +536,7 @@ bool ApTransferServer::StartAccessPoint() {
             esp_netif_get_ip_info(ap_netif_, &actual) == ESP_OK && actual.ip.addr == ip_info.ip.addr &&
             esp_netif_dhcps_get_status(ap_netif_, &dhcp) == ESP_OK && dhcp == ESP_NETIF_DHCP_STARTED) {
             ap_ip_ = kApIp;
-            voice_config_until_us_ = esp_timer_get_time() + 10LL * 60 * 1000 * 1000;
+
             if (hotspot_password_callback_) hotspot_password_callback_(password);
             ESP_LOGI(kTag, "AP and DHCP ready: SSID=%s, IP=%s", kApSsid, ap_ip_.c_str());
             return true;
@@ -537,44 +549,60 @@ bool ApTransferServer::StartAccessPoint() {
 
 bool ApTransferServer::StartHttpServer() {
     session_id_.fetch_add(1, std::memory_order_release);
-    const httpd_uri_t routes[] = {
-        {.uri="/",           .method=HTTP_GET,    .handler=IndexHandler,       .user_ctx=this},
-        {.uri="/",           .method=HTTP_HEAD,   .handler=IndexHandler,       .user_ctx=this},
-        {.uri="/gallery",    .method=HTTP_GET,    .handler=GalleryPageHandler, .user_ctx=this},
-        {.uri="/gallery",    .method=HTTP_HEAD,   .handler=GalleryPageHandler, .user_ctx=this},
-        {.uri="/gallery/",   .method=HTTP_GET,    .handler=GalleryPageHandler, .user_ctx=this},
-        {.uri="/gallery/",   .method=HTTP_HEAD,   .handler=GalleryPageHandler, .user_ctx=this},
-        {.uri="/planner",    .method=HTTP_GET,    .handler=PlannerPageHandler, .user_ctx=this},
-        {.uri="/planner",    .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
-        {.uri="/planner/",   .method=HTTP_GET,    .handler=PlannerPageHandler, .user_ctx=this},
-        {.uri="/planner/",   .method=HTTP_HEAD,   .handler=PlannerPageHandler, .user_ctx=this},
-        {.uri="/voice",      .method=HTTP_GET,    .handler=VoicePageHandler,   .user_ctx=this},
-        {.uri="/voice",      .method=HTTP_HEAD,   .handler=VoicePageHandler,   .user_ctx=this},
-        {.uri="/voice/",     .method=HTTP_GET,    .handler=VoicePageHandler,   .user_ctx=this},
-        {.uri="/voice/",     .method=HTTP_HEAD,   .handler=VoicePageHandler,   .user_ctx=this},
-        {.uri="/api/voice/settings", .method=HTTP_GET, .handler=VoiceConfigHandler, .user_ctx=this},
-        {.uri="/api/voice/settings", .method=HTTP_POST,.handler=VoiceConfigHandler, .user_ctx=this},
-        {.uri="/calendar", .method=HTTP_GET, .handler=OutlookPageHandler, .user_ctx=this},
-        {.uri="/api/calendar/bulletin", .method=HTTP_GET, .handler=CalendarBulletinHandler, .user_ctx=this},
-        {.uri="/api/calendar/bulletin", .method=HTTP_POST, .handler=CalendarBulletinHandler, .user_ctx=this},
-        {.uri="/api/outlook/events", .method=HTTP_GET, .handler=OutlookEventsHandler, .user_ctx=this},
-        {.uri="/api/outlook/events", .method=HTTP_POST, .handler=OutlookEventsHandler, .user_ctx=this},
-        {.uri="/api/outlook", .method=HTTP_GET, .handler=OutlookConfigHandler, .user_ctx=this},
-        {.uri="/api/outlook", .method=HTTP_POST,.handler=OutlookConfigHandler, .user_ctx=this},
-        {.uri="/api/official", .method=HTTP_GET, .handler=OfficialConfigHandler, .user_ctx=this},
-        {.uri="/api/official", .method=HTTP_POST, .handler=OfficialConfigHandler, .user_ctx=this},
-        {.uri="/api/tasks",  .method=HTTP_GET,    .handler=PlannerTasksHandler,.user_ctx=this},
-        {.uri="/api/tasks",  .method=HTTP_POST,   .handler=PlannerTasksHandler,.user_ctx=this},
-        {.uri="/upload",     .method=HTTP_POST,   .handler=UploadHandler,      .user_ctx=this},
-        {.uri="/status",     .method=HTTP_GET,    .handler=StatusHandler,      .user_ctx=this},
-        {.uri="/settings",   .method=HTTP_GET,    .handler=SettingsHandler,    .user_ctx=this},
-        {.uri="/settings",   .method=HTTP_POST,   .handler=SettingsHandler,    .user_ctx=this},
-        {.uri="/photos",     .method=HTTP_GET,    .handler=PhotosHandler,      .user_ctx=this},
-        {.uri="/photo",      .method=HTTP_GET,    .handler=PhotoHandler,       .user_ctx=this},
-        {.uri="/photo",      .method=HTTP_DELETE, .handler=PhotoHandler,       .user_ctx=this},
-        {.uri="/photo/meta", .method=HTTP_POST,   .handler=PhotoMetaHandler,   .user_ctx=this},
-        {.uri="/photos/move",.method=HTTP_POST,   .handler=PhotoMoveHandler,   .user_ctx=this},
-        {.uri="/photo/show", .method=HTTP_POST,   .handler=PhotoShowHandler,   .user_ctx=this},
+    static const httpd_uri_t routes[] = {
+        {.uri = "/api/session", .method = HTTP_POST, .handler = SessionHandler, .user_ctx = nullptr},
+        {.uri = "/manage.js", .method = HTTP_GET, .handler = ClientScriptHandler, .user_ctx = nullptr},
+        {.uri = "/", .method = HTTP_GET, .handler = IndexHandler, .user_ctx = nullptr},
+        {.uri = "/", .method = HTTP_HEAD, .handler = IndexHandler, .user_ctx = nullptr},
+        {.uri = "/gallery", .method = HTTP_GET, .handler = GalleryPageHandler, .user_ctx = nullptr},
+        {.uri = "/gallery", .method = HTTP_HEAD, .handler = GalleryPageHandler, .user_ctx = nullptr},
+        {.uri = "/gallery/", .method = HTTP_GET, .handler = GalleryPageHandler, .user_ctx = nullptr},
+        {.uri = "/gallery/", .method = HTTP_HEAD, .handler = GalleryPageHandler, .user_ctx = nullptr},
+        {.uri = "/planner", .method = HTTP_GET, .handler = PlannerPageHandler, .user_ctx = nullptr},
+        {.uri = "/planner", .method = HTTP_HEAD, .handler = PlannerPageHandler, .user_ctx = nullptr},
+        {.uri = "/planner/", .method = HTTP_GET, .handler = PlannerPageHandler, .user_ctx = nullptr},
+        {.uri = "/planner/", .method = HTTP_HEAD, .handler = PlannerPageHandler, .user_ctx = nullptr},
+        {.uri = "/voice", .method = HTTP_GET, .handler = VoicePageHandler, .user_ctx = nullptr},
+        {.uri = "/voice", .method = HTTP_HEAD, .handler = VoicePageHandler, .user_ctx = nullptr},
+        {.uri = "/voice/", .method = HTTP_GET, .handler = VoicePageHandler, .user_ctx = nullptr},
+        {.uri = "/voice/", .method = HTTP_HEAD, .handler = VoicePageHandler, .user_ctx = nullptr},
+        {.uri = "/api/voice/settings", .method = HTTP_GET, .handler = VoiceConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/voice/settings", .method = HTTP_POST, .handler = VoiceConfigHandler, .user_ctx = nullptr},
+        {.uri = "/calendar", .method = HTTP_GET, .handler = OutlookPageHandler, .user_ctx = nullptr},
+        {.uri = "/api/calendar/bulletin",
+         .method = HTTP_GET,
+         .handler = CalendarBulletinHandler,
+         .user_ctx = nullptr},
+        {.uri = "/api/calendar/bulletin",
+         .method = HTTP_POST,
+         .handler = CalendarBulletinHandler,
+         .user_ctx = nullptr},
+        {.uri = "/api/outlook/events", .method = HTTP_GET, .handler = OutlookEventsHandler, .user_ctx = nullptr},
+        {.uri = "/api/outlook/events",
+         .method = HTTP_POST,
+         .handler = OutlookEventsHandler,
+         .user_ctx = nullptr},
+        {.uri = "/api/outlook", .method = HTTP_GET, .handler = OutlookConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/outlook", .method = HTTP_POST, .handler = OutlookConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/agenda/settings", .method = HTTP_GET, .handler = AgendaConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/agenda/settings",
+         .method = HTTP_POST,
+         .handler = AgendaConfigHandler,
+         .user_ctx = nullptr},
+        {.uri = "/api/official", .method = HTTP_GET, .handler = OfficialConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/official", .method = HTTP_POST, .handler = OfficialConfigHandler, .user_ctx = nullptr},
+        {.uri = "/api/tasks", .method = HTTP_GET, .handler = PlannerTasksHandler, .user_ctx = nullptr},
+        {.uri = "/api/tasks", .method = HTTP_POST, .handler = PlannerTasksHandler, .user_ctx = nullptr},
+        {.uri = "/upload", .method = HTTP_POST, .handler = UploadHandler, .user_ctx = nullptr},
+        {.uri = "/status", .method = HTTP_GET, .handler = StatusHandler, .user_ctx = nullptr},
+        {.uri = "/settings", .method = HTTP_GET, .handler = SettingsHandler, .user_ctx = nullptr},
+        {.uri = "/settings", .method = HTTP_POST, .handler = SettingsHandler, .user_ctx = nullptr},
+        {.uri = "/photos", .method = HTTP_GET, .handler = PhotosHandler, .user_ctx = nullptr},
+        {.uri = "/photo", .method = HTTP_GET, .handler = PhotoHandler, .user_ctx = nullptr},
+        {.uri = "/photo", .method = HTTP_DELETE, .handler = PhotoHandler, .user_ctx = nullptr},
+        {.uri = "/photo/meta", .method = HTTP_POST, .handler = PhotoMetaHandler, .user_ctx = nullptr},
+        {.uri = "/photos/move", .method = HTTP_POST, .handler = PhotoMoveHandler, .user_ctx = nullptr},
+        {.uri = "/photo/show", .method = HTTP_POST, .handler = PhotoShowHandler, .user_ctx = nullptr},
     };
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = sizeof(routes) / sizeof(routes[0]);
@@ -582,24 +610,15 @@ bool ApTransferServer::StartHttpServer() {
     // for a reused private IP. IDF allocates its header scratch buffer on demand.
     config.max_req_hdr_len = 8192;
     config.max_open_sockets = 4;
-    config.stack_size = 8192;  // NVS operations in the voice settings handler
+    config.stack_size = 16384; // TLS collection discovery and NVS configuration run on this task.
     // Per-recv wait. httpd_stop() on the app task waits for the handler in
     // progress, so this (together with the upload's overall deadline) bounds
     // how long a stalled client can hold the supervisor loop.
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
-    // Every request opens a session ("Connection: close"), which makes the
-    // open hook the one place that sees all HTTP activity for the idle
-    // timeout. httpd frees global_user_ctx with free() unless told otherwise.
     config.global_user_ctx = this;
     config.global_user_ctx_free_fn = [](void*) {};
-    config.open_fn = [](httpd_handle_t handle, int) -> esp_err_t {
-        if (auto* self = static_cast<ApTransferServer*>(httpd_get_global_user_ctx(handle))) {
-            self->MarkActivity();
-        }
-        return ESP_OK;
-    };
 
     httpd_handle_t server = nullptr;
     esp_err_t err = httpd_start(&server, &config);
@@ -608,7 +627,10 @@ bool ApTransferServer::StartHttpServer() {
         return false;
     }
     for (const auto& route : routes) {
-        const esp_err_t registration = httpd_register_uri_handler(server, &route);
+        httpd_uri_t guarded = route;
+        guarded.handler = ManagementRequest;
+        guarded.user_ctx = const_cast<httpd_uri_t*>(&route);
+        const esp_err_t registration = httpd_register_uri_handler(server, &guarded);
         if (registration != ESP_OK) {
             ESP_LOGE(kTag, "Cannot register %s (%s)", route.uri, esp_err_to_name(registration));
             httpd_stop(server);
@@ -625,30 +647,6 @@ bool VoiceHeaderIs(httpd_req_t* req, const char* name, const char* expected) {
     char value[64];
     return httpd_req_get_hdr_value_str(req, name, value, sizeof(value)) == ESP_OK &&
            strcmp(value, expected) == 0;
-}
-
-bool IsVoiceHotspotRequest(httpd_req_t* req) {
-    if (!VoiceHeaderIs(req, "Host", kApIp) && !VoiceHeaderIs(req, "Host", "192.168.4.1:80")) {
-        return false;
-    }
-    sockaddr_storage addr{};
-    socklen_t length = sizeof(addr);
-    if (getsockname(httpd_req_to_sockfd(req), reinterpret_cast<sockaddr*>(&addr), &length) != 0) {
-        return false;
-    }
-    const uint8_t ip[] = {192, 168, 4, 1};
-    if (addr.ss_family == AF_INET) {
-        const auto* v4 = reinterpret_cast<const sockaddr_in*>(&addr);
-        return memcmp(&v4->sin_addr.s_addr, ip, sizeof(ip)) == 0;
-    }
-#if CONFIG_LWIP_IPV6
-    if (addr.ss_family == AF_INET6) {
-        const auto* v6 = reinterpret_cast<const sockaddr_in6*>(&addr);
-        return IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr) &&
-               memcmp(v6->sin6_addr.s6_addr + 12, ip, sizeof(ip)) == 0;
-    }
-#endif
-    return false;
 }
 
 esp_err_t VoiceReply(httpd_req_t* req, const char* status, const char* body) {
@@ -675,50 +673,79 @@ esp_err_t ApTransferServer::VoicePageHandler(httpd_req_t* req) {
 #include "voice_web.inc"
     ;
     httpd_resp_set_hdr(req, "Content-Security-Policy",
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
     return SendPage(req, page, sizeof(page) - 1);
 }
 
-bool ApTransferServer::AllowHotspotConfig(httpd_req_t* req, const char* header) {
-    if (!IsApMode() || !IsVoiceHotspotRequest(req) || !VoiceHeaderIs(req,header,"1") ||
-        esp_timer_get_time() >= voice_config_until_us_) return false;
-    const bool origin = httpd_req_get_hdr_value_len(req,"Origin") != 0;
-    if ((origin || req->method == HTTP_POST) &&
-        !VoiceHeaderIs(req,"Origin","http://192.168.4.1") &&
-        !VoiceHeaderIs(req,"Origin","http://192.168.4.1:80")) return false;
-    return req->method != HTTP_POST ||
-        (voice_csrf_[0] && VoiceHeaderIs(req,"X-Note4c-CSRF",voice_csrf_));
-}
-
 esp_err_t ApTransferServer::OutlookPageHandler(httpd_req_t* req) {
-    static constexpr char page[] =
-#include "outlook_web.inc"
-    ;
-    httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
-    return SendPage(req,page,sizeof(page)-1);
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "/planner#calendar");
+    return httpd_resp_send(req, nullptr, 0);
 }
 
-bool ApTransferServer::AllowCalendarEditor(httpd_req_t *req, bool allow_ap) {
-    char pin[12]{};
-    const auto& ip=GetApIp();
-    if ((!IsLanMode() && !(allow_ap && IsApMode())) ||
-        (!VoiceHeaderIs(req, "Host", ip.c_str()) && !VoiceHeaderIs(req, "Host", (ip + ":80").c_str())) ||
-        ((req->method == HTTP_POST || httpd_req_get_hdr_value_len(req, "Origin")) &&
-         !VoiceHeaderIs(req, "Origin", ("http://" + ip).c_str()) &&
-         !VoiceHeaderIs(req, "Origin", ("http://" + ip + ":80").c_str()))) {
-        VoiceReply(req,"403 Forbidden",R"({"error":"请使用设备显示的局域网地址"})");return false;
+esp_err_t ApTransferServer::ManagementRequest(httpd_req_t* req) {
+    const auto& route = *static_cast<const httpd_uri_t*>(req->user_ctx);
+    auto* self = static_cast<ApTransferServer*>(httpd_get_global_user_ctx(req->handle));
+    if (!self || !self->IsRunning() || !management::Active())
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请先在设备上打开网页管理"})");
+    const auto& host = self->GetApIp();
+    const auto origin = "http://" + host;
+    if ((!VoiceHeaderIs(req, "Host", host.c_str()) && !VoiceHeaderIs(req, "Host", (host + ":80").c_str())) ||
+        (httpd_req_get_hdr_value_len(req, "Origin") && !VoiceHeaderIs(req, "Origin", origin.c_str()) &&
+         !VoiceHeaderIs(req, "Origin", (origin + ":80").c_str())))
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请使用设备屏幕上的管理地址"})");
+    if (req->method != HTTP_GET && req->method != HTTP_HEAD && !VoiceHeaderIs(req, "X-Note4c-UI", "1"))
+        return VoiceReply(req, "403 Forbidden", R"({"error":"请从设备管理页面提交"})");
+    req->user_ctx = self;
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (route.handler == SessionHandler) return SessionHandler(req);
+    if (!SessionCookieValid(req)) {
+        if (route.handler == IndexHandler || route.handler == PlannerPageHandler || route.handler == OutlookPageHandler ||
+            route.handler == GalleryPageHandler || route.handler == VoicePageHandler) {
+            static constexpr char page[] =
+#include "manage_login.inc"
+            ;
+            return SendPage(req,page,sizeof(page)-1);
+        }
+        return VoiceReply(req, "401 Unauthorized", R"({"error":"本次管理授权已失效，请重新输入屏幕编辑码"})");
     }
-    if(httpd_req_get_hdr_value_str(req,"X-Calendar-Pin",pin,sizeof(pin)) || !outlook::AllowEditor(pin)){
-        VoiceReply(req,"403 Forbidden",R"({"error":"请输入设备网页管理页面的编辑码，连续输错请重新打开网页管理"})");return false;
-    }
-    return true;
+    self->MarkActivity();
+    return route.handler(req);
 }
+
+esp_err_t ApTransferServer::SessionHandler(httpd_req_t* req) {
+    if (!VoiceHeaderIs(req,"Content-Type","application/json"))
+        return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
+    std::unique_ptr<cJSON,decltype(&cJSON_Delete)> body(ReadJsonBody(req,128,true),cJSON_Delete);
+    const auto* code = VoiceString(body.get(),"code");
+    const auto session = code ? management::Unlock(code) : "";
+    if (session.empty()) return VoiceReply(req,"403 Forbidden",R"({"error":"编辑码无效。连续输错可在设备上退出并重新进入网页管理。"})");
+    const auto cookie = "note4c_session=" + session + "; Path=/; HttpOnly; SameSite=Strict";
+    httpd_resp_set_hdr(req,"Set-Cookie",cookie.c_str());
+    return VoiceReply(req,"200 OK",R"({"ok":true})");
+}
+
+esp_err_t ApTransferServer::ClientScriptHandler(httpd_req_t* req) {
+    static constexpr char script[] = R"JS(
+async function manageFetch(path,options={}) {
+ const target=new URL(path,location.href);
+ if(target.origin!==location.origin)throw Error('管理请求地址无效');
+ const headers=new Headers(options.headers);
+ if(options.method && !['GET','HEAD'].includes(options.method.toUpperCase()))headers.set('X-Note4c-UI','1');
+ const res=await fetch(target,{...options,headers,credentials:'same-origin',cache:'no-store'});
+ if(res.status===401){location.reload();throw Error('请重新输入网页编辑码')}
+ return res;
+}
+)JS";
+    httpd_resp_set_type(req,"application/javascript; charset=utf-8");
+    return httpd_resp_send(req,script,sizeof(script)-1);
+}
+
 esp_err_t ApTransferServer::CalendarBulletinHandler(httpd_req_t* req){
-    auto* self=static_cast<ApTransferServer*>(req->user_ctx);
-    if(!self || !self->AllowCalendarEditor(req))return ESP_OK;
     const auto now=time(nullptr);
     if(req->method==HTTP_POST) {
         if(!VoiceHeaderIs(req,"Content-Type","application/json"))
@@ -742,8 +769,6 @@ esp_err_t ApTransferServer::CalendarBulletinHandler(httpd_req_t* req){
 }
 
 esp_err_t ApTransferServer::OutlookEventsHandler(httpd_req_t* req) {
-    auto* self=static_cast<ApTransferServer*>(req->user_ctx);
-    if(!self || !self->AllowCalendarEditor(req))return ESP_OK;
     if (req->method==HTTP_GET) {
         const auto data=outlook::EditorState(httpd_req_get_url_query_len(req)==0);
         if (data.empty()) return VoiceReply(req,"503 Service Unavailable",R"({"error":"缓存读取失败"})");
@@ -764,12 +789,8 @@ esp_err_t ApTransferServer::OutlookEventsHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::OutlookConfigHandler(httpd_req_t* req) {
-    auto* self = static_cast<ApTransferServer*>(req->user_ctx);
-    if (!self || !self->AllowHotspotConfig(req,"X-Note4c-Outlook"))
-        return VoiceReply(req,"403 Forbidden",R"({"error":"请重新打开配置热点并从设备地址进入日程页"})");
     if (req->method == HTTP_GET) {
-        std::string json = std::string(R"({"csrf":")") + self->voice_csrf_ + R"("})";
-        return VoiceReply(req,"200 OK",json.c_str());
+        return VoiceReply(req,"200 OK",R"({"ok":true})");
     }
     if (!VoiceHeaderIs(req,"Content-Type","application/json"))
         return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
@@ -785,16 +806,13 @@ esp_err_t ApTransferServer::OutlookConfigHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
-    auto* self = static_cast<ApTransferServer*>(req->user_ctx);
-    if (!self || !self->AllowHotspotConfig(req,"X-Note4c-Voice"))
-        return VoiceReply(req,"403 Forbidden",R"({"error":"请连接设备配置热点并刷新页面，超时请重新开启热点"})");
 
     voice::ProviderConfig old;
     std::string error;
     const auto state = voice::ReadProviderConfig(old, error);
     if (req->method == HTTP_GET) {
         std::unique_ptr<cJSON, decltype(&cJSON_Delete)> result(cJSON_CreateObject(), cJSON_Delete);
-        if (!result || !cJSON_AddStringToObject(result.get(), "csrf", self->voice_csrf_) ||
+        if (!result ||
             !cJSON_AddBoolToObject(result.get(), "configured", state == voice::ConfigState::Ready) ||
             !cJSON_AddBoolToObject(result.get(), "unreadable", state == voice::ConfigState::Error) ||
             !cJSON_AddBoolToObject(result.get(), "mock", old.allow_lan_mock) ||
@@ -881,16 +899,52 @@ esp_err_t ApTransferServer::GalleryPageHandler(httpd_req_t* req) {
 esp_err_t ApTransferServer::PlannerPageHandler(httpd_req_t* req) {
     static constexpr char page[] =
 #include "planner_web.inc"
+#include "calendar_editor.inc"
+        "</main></body></html>"
     ;
     return SendPage(req, page, sizeof(page) - 1);
 }
 
+esp_err_t ApTransferServer::AgendaConfigHandler(httpd_req_t* req) {
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (req->method == HTTP_GET) {
+        auto data = agenda::SettingsJson();
+        if (data.empty()) return VoiceReply(req, "500 Internal Server Error", "{}");
+        return VoiceReply(req, "200 OK", data.c_str());
+    }
+    if (!VoiceHeaderIs(req, "Content-Type", "application/json"))
+        return VoiceReply(req, "415 Unsupported Media Type", "{}");
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 8192, true), cJSON_Delete);
+    std::string error;
+    const auto* op = body ? VoiceString(body.get(), "op") : nullptr;
+    if (op && !strcmp(op, "discover")) {
+        const auto* kind = VoiceString(body.get(), "kind");
+        if (!kind || (strcmp(kind, "calendar") && strcmp(kind, "todo")))
+            return VoiceReply(req, "400 Bad Request", "{}");
+        auto data = agenda::Discover(!strcmp(kind, "calendar"), error);
+        return data.empty()
+                   ? VoiceReply(req, "409 Conflict",
+                                ("{\"error\":\"" +
+                                 (error.empty() ? "集合发现失败，请确认设备联网或填写完整集合地址" : error) +
+                                 "\"}")
+                                    .c_str())
+                   : VoiceReply(req, "200 OK", data.c_str());
+    }
+    planner::MigrationCounts queued;
+    if (!body || !agenda::SaveSettings(body.get(), error, queued))
+        return VoiceReply(req, "409 Conflict",
+                          error.empty() ? R"({"error":"设置未保存"})"
+                                        : ("{\"error\":\"" + error + "\"}").c_str());
+    official::RequestSync();
+    outlook::RefreshLinked();
+    std::string response = "{\"saved\":true,\"queued_tasks\":" + std::to_string(queued.reminders) +
+                           ",\"queued_events\":" + std::to_string(queued.events);
+    if (!error.empty()) response += ",\"migration_error\":" + voice::contract::JsonString(error);
+    return VoiceReply(req, "200 OK", (response + "}").c_str());
+}
 esp_err_t ApTransferServer::OfficialConfigHandler(httpd_req_t *req) {
-    auto *self = static_cast<ApTransferServer *>(req->user_ctx);
-    if (!self || !self->AllowHotspotConfig(req, "X-Note4c-Official"))
-        return VoiceReply(req, "403 Forbidden", R"({"error":"请通过设备配置热点绑定官方待办"})");
     if (req->method == HTTP_GET)
-        return VoiceReply(req, "200 OK", (std::string(R"({"csrf":")") + self->voice_csrf_ + R"("})").c_str());
+        return VoiceReply(req, "200 OK", R"({"ok":true})");
     if (!VoiceHeaderIs(req, "Content-Type", "application/json"))
         return VoiceReply(req, "415 Unsupported Media Type", R"({"error":"需要 JSON 请求"})");
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 1024, true), cJSON_Delete);
@@ -898,13 +952,11 @@ esp_err_t ApTransferServer::OfficialConfigHandler(httpd_req_t *req) {
     const auto *device = VoiceString(body.get(), "device");
     if (!key || !device || !official::Configure(key, device))
         return VoiceReply(req, "409 Conflict",
-                          R"({"error":"请检查密钥和设备 ID，已有同步记录时须使用原设备 ID"})");
+                          R"({"error":"请检查密钥和设备 ID，或在同步结束后重试"})");
     return VoiceReply(req, "200 OK", R"({"ok":true})");
 }
 
 esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
-    auto *self = static_cast<ApTransferServer *>(req->user_ctx);
-    if (!self || !self->AllowCalendarEditor(req, true)) return ESP_OK;
     auto reply = [req](const char* status, const char* json) {
         httpd_resp_set_status(req, status);
         SendJson(req, json);
@@ -930,6 +982,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         char escaped[2 * planner::kMaxTitleBytes + 8];
         bool first = true;
         for (const auto& task : tasks) {
+            if (task.kind == planner::ItemKind::Holiday) continue;
             cJSON* title = cJSON_CreateStringReference(task.title.c_str());
             const bool encoded = title && cJSON_PrintPreallocated(title, escaped, sizeof(escaped), false);
             cJSON_Delete(title);
@@ -952,6 +1005,16 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                      source,state,calendar ? "calendar" : "todo",bound?"true":"false",
                      !dual && task.cloud_id && planner::NeedsCalendar(task) ? "true":"false",task.undated?"true":"false");
             response += fields;
+            response += std::string(",\"has_calendar\":") + (dual ? "true" : "false") +
+                        ",\"calendar_active\":" + (task.cal_scope == agenda::calendar_scope ? "true" : "false") +
+                        ",\"calendar_editable\":" + (!bound || !task.cal_scope || (!task.event_version.empty() && task.event_key.find('#') == std::string::npos) ? "true" : "false");
+            if (bound && !task.cal_scope) response += ",\"calendar_key\":" + voice::contract::JsonString(task.event_key);
+            response += std::string(",\"caldav\":") + (task.cal_scope ? "true" : "false") +
+                        ",\"reminder_service\":\"" +
+                        (task.task_scope & 0x80000000u             ? "滴答清单"
+                         : !agenda::OfficialScope(task.task_scope) ? "CalDAV 待办"
+                                                                   : "极趣云") +
+                        "\"";
             response += '}';
             first = false;
         }
@@ -987,6 +1050,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     }
 
     if (strcmp(op->valuestring, "sync") == 0) {
+        outlook::RefreshLinked();
         official::RequestSync();
         return reply("202 Accepted", R"({"success":true})");
     }
@@ -1068,15 +1132,16 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                 return reply("503 Service Unavailable", R"({"error":"设备存储读取失败"})");
             for (const auto &entry : entries)
                 if (entry.id == task.id) {
-                    if (entry.calendar == planner::CalendarLink::Linked)
-                        return reply("409 Conflict",R"({"error":"标题和时间请在 Outlook 日历编辑器修改"})");
-                    legacy = entry.delivery == planner::Delivery::Local;
+                    if (entry.calendar == planner::CalendarLink::Linked && !entry.cal_scope)
+                        return reply("409 Conflict",R"({"error":"请在「日历编辑」修改已关联日程"})");
+                    legacy = entry.delivery == planner::Delivery::Local && !entry.cal_scope;
                     const char *existing = legacy                                      ? "local"
                                            : entry.kind == planner::ItemKind::Calendar ? "calendar"
                                                                                        : "todo";
                     if (route != "auto" && route != existing)
                         return reply("400 Bad Request", R"({"error":"已有事项的同步目标不能更改"})");
-                    if (entry.cloud_id && entry.minutes >= 0 && task.minutes < 0)
+                    if (agenda::OfficialScope(entry.task_scope) && entry.cloud_id && entry.minutes >= 0 &&
+                        task.minutes < 0)
                         return reply("400 Bad Request",
                                      R"({"error":"官方接口不能清除已有提醒时间，可以修改时间或另建一项"})");
                     route = existing;
@@ -1162,6 +1227,10 @@ esp_err_t ApTransferServer::UploadHandler(httpd_req_t* req) {
     }
 
     ESP_LOGI(kTag, "Received %u bytes", static_cast<unsigned>(received));
+    if (!SessionCookieValid(req)) {
+        free(buf);
+        return VoiceReply(req,"401 Unauthorized",R"({"error":"管理会话已结束"})");
+    }
     self->NotifyState(kProcessingImage, "Processing...");
 
     PhotoInfo info = {};

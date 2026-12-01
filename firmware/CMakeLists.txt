@@ -13,5 +13,8 @@ list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/main/components")
 add_compile_options(-Wno-missing-field-initializers)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_LIST_DIR}/compat/cxx_math_compat.h>")
 
+# IDF chip targets are little endian and cannot execute configure-time probes.
+set(CMAKE_C_BYTE_ORDER LITTLE_ENDIAN)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(xiaozhi)
