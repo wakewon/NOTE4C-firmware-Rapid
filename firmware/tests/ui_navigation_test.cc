@@ -126,47 +126,57 @@ int main(){
     drawBoard(next_slot);assert(first!=fb);
     assert(std::equal(first.begin(),first.begin()+220*100,fb.begin()));
     assert(bulletin::Publish("",60,now) && bulletin::Current(now).text.empty());
-    // December 12: both the date and its badge read 12, on opposite
-    // backgrounds. Check the independent quantity against the body font.
-    std::vector<planner::Task> dozen(12,{1,20261212,-1,"待办"});
-    DrawPlanner(fb.data(),400,300,PlannerView::Month,20261212,20261201,dozen);
-    auto twelve=fb;
-    constexpr int saturday_right=8+6*384/7;
-    constexpr int badge_left=saturday_right-3-20, badge_top=111+2*(294-111)/5-19;
-    DrawRect(twelve.data(),400,{badge_left,badge_top,20,16},BLACK);
-    DrawText(twelve.data(),400,badge_left+2,badge_top,"12",&planner_pixel_16,WHITE,300);
-    assert(twelve==fb);
-    // In four-, five- and six-week months a three-digit badge fits next to
-    // a two-digit date, even with both the selection and notice footers open.
-    for (int first_date : {20210201,20261201,20260801}) {
-        const int date=first_date+17, month=first_date/100%100;
-        const int offset=planner::Weekday(first_date);
-        const int rows=(offset+planner::DaysInMonth(first_date/10000,month)+6)/7;
-        const int slot=offset+17,col=slot%7,row=slot/7;
-        std::vector<planner::Task> busy;
-        for (int i=0;i<123;++i) busy.push_back({uint32_t(i+1),date,-1,"安排"});
-        const int left=8+col*384/7, right=8+(col+1)*384/7;
-        const int bottom=kFooterTop-6-30;
-        const int top=111+row*(bottom-111)/rows, end=111+(row+1)*(bottom-111)/rows;
-        const int badge_y=end-19, badge_x=right-3-24;
-        for (bool today : {false,true}) {
-            DrawPlanner(fb.data(),400,300,PlannerView::Month,date,today?date:first_date,busy,0,"已保存");
-            const Color paper=today?YELLOW:BLACK, ink=today?BLACK:WHITE;
-            auto expected=fb;
-            DrawRect(expected.data(),400,{badge_x,badge_y,24,16},paper);
-            int pen=badge_x+2;
-            for(char digit:std::string("123")) {
-                DrawSmallDigit(expected.data(),400,pen,badge_y+2,digit,ink);
-                pen+=7;
+    // Measure the date ink itself: the corner count must not move a single-
+    // or double-digit date, even with six weeks and both footers visible.
+    for (int first_date : {20210201, 20261201, 20260801}) {
+        const int offset = planner::Weekday(first_date);
+        const int days = planner::DaysInMonth(first_date / 10000, first_date / 100 % 100);
+        const int rows = (offset + days + 6) / 7;
+        for (int number : {9, 28}) {
+            const int date = first_date + number - 1;
+            const int slot = offset + number - 1;
+            const int left = 8 + slot % 7 * 384 / 7;
+            const int right = 8 + (slot % 7 + 1) * 384 / 7;
+            for (bool focused : {false, true}) {
+                const int bottom = focused ? kFooterTop - 6 - 30 : 294;
+                const int top = 111 + slot / 7 * (bottom - 111) / rows;
+                const int end = 111 + (slot / 7 + 1) * (bottom - 111) / rows;
+                for (int open : {0, 1, 9, 10, 12, 123}) {
+                    std::vector<planner::Task> tasks(open + 1, {1, date, -1, "安排"});
+                    tasks.front().done = true;
+                    for (bool today : {false, true}) {
+                        DrawPlanner(fb.data(), 400, 300, PlannerView::Month, date,
+                                    today ? date : first_date, tasks, focused ? 0 : -1, focused ? "已保存" : "");
+                        const Color date_ink = today ? WHITE : BLACK;
+                        int xmin = right, xmax = left, ymin = end, ymax = top;
+                        for (int y = top + 2; y < end - 2; ++y) {
+                            for (int x = left + 3; x < right - 17; ++x) {
+                                if (get_pixel(fb.data(), 400, x, y) != date_ink) continue;
+                                xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+                                ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+                            }
+                        }
+                        assert(xmax - xmin + 1 == (number < 10 ? 9 : 19) && ymax - ymin + 1 == 14);
+                        assert(std::abs((xmin-left) - (right-1-xmax)) <= 1);
+                        assert(std::abs((ymin-top) - (end-2-ymax)) <= 1);
+                        if (!open) continue;
+
+                        const Color badge = today ? YELLOW : BLACK, ink = today ? BLACK : WHITE;
+                        const int w = open > 9 ? 14 : 10, x = right - 3 - w, y = end - 17;
+                        assert(x - xmax >= 2);
+                        auto expected = fb;
+                        DrawRect(expected.data(), 400, {x,y,w,14}, badge);
+                        DrawText(expected.data(), 400, x+1, y-2, std::to_string(std::min(open,9)).c_str(),
+                                 &planner_pixel_16, ink, 300);
+                        if (open > 9) {
+                            DrawHLine(expected.data(), 400, y+10, x+8, x+12, ink);
+                            DrawVLine(expected.data(), 400, x+10, y+8, y+12, ink);
+                        }
+                        assert(expected == fb);
+                        assert(ssd2683_fast_bw::SemanticIsFastBlack(badge) != ssd2683_fast_bw::SemanticIsFastBlack(ink));
+                    }
+                }
             }
-            assert(expected==fb);
-            bool date_visible=false;
-            for(int y=top+3;y<end-3;++y) {
-                assert(get_pixel(fb.data(),400,badge_x-1,y)==(today?RED:WHITE));
-                for(int x=left+5;x<badge_x-1;++x)
-                    date_visible|=get_pixel(fb.data(),400,x,y)==(today?WHITE:BLACK);
-            }
-            assert(date_visible && ssd2683_fast_bw::SemanticIsFastBlack(paper)!=ssd2683_fast_bw::SemanticIsFastBlack(ink));
         }
     }
     int glyphs=0;for(unsigned ch=0;ch<=65535;++ch){

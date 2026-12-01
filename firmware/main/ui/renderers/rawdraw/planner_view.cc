@@ -525,31 +525,12 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
     constexpr int grid_w = 384;
     constexpr int header = 88;
     constexpr int top = 111;
-    // All weekday names and dates share an axis. The right side of each cell
-    // is reserved for its count, even when the day has nothing scheduled.
-    struct DayCounts { int open, total; bool anniversary; };
-    DayCounts counts[31]{};
-    int max_open = 0;
-    for (int n = 0; n < days; ++n) {
-        const auto day = Between(tasks, first + n, first + n);
-        const int total = day.TodoCount();
-        counts[n] = {day.Open(), total, day.Count() > total};
-        max_open = std::max(max_open, counts[n].open);
-    }
-    // Keep dates centered whenever possible. In a dense month reserve enough
-    // room for the largest badge in every column, including three-digit counts.
-    auto badge_width_for = [](int open) { return open < 10 ? 12 : open < 100 ? 20 : 24; };
-    const int max_badge_width = badge_width_for(max_open);
-    auto date_axis = [max_badge_width](int width) {
-        return std::min(width / 2, width - 3 - max_badge_width - 12);
-    };
     for (int col = 0; col < 7; ++col) {
         const int left = kMargin + col * grid_w / 7;
         const int width = (col + 1) * grid_w / 7 - col * grid_w / 7;
-        const int axis = left + date_axis(width);
         const bool weekend = col >= 5;
         p.Fill(left, header, width, top - header, weekend ? YELLOW : BLACK);
-        p.Text(axis - 8, header + 4, kWeekdays[col], kBody, weekend ? BLACK : WHITE);
+        p.Text(left + (width - 16) / 2, header + 4, kWeekdays[col], kBody, weekend ? BLACK : WHITE);
         for (int row = 1; row <= rows; ++row)
             p.Rule(left + 1, left + width - 2, top + row * (bottom - top) / rows - 1);
     }
@@ -562,7 +543,7 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
         const int y = top + row * (bottom - top) / rows;
         const int height = (row + 1) * (bottom - top) / rows - row * (bottom - top) / rows;
         const int d = first + number - 1;
-        const auto& day = counts[number - 1];
+        const auto day = Between(tasks, d, d);
         const bool is_today = d == today;
         const Color ink = is_today ? WHITE : BLACK;
         const Color paper = is_today ? RED : WHITE;
@@ -570,29 +551,30 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
         if (focus && d == std::max(first, focus->date))
             DrawRectBorder(p.fb, p.w, {x + 1, y, width - 2, height - 1}, 1, ink);
 
-        const int axis = x + date_axis(width);
-        const int digit_y = y + std::max(3, (height - 14) / 2 - 3);
-        if (number < 10) DisplayDigit(p, axis - 4, digit_y, number, 1, ink);
-        else LargeNumerals(p, axis - 9, digit_y, number, 1, ink);
-        if (day.anniversary) p.Fill(x + 4, digit_y + 3, 2, 8, is_today ? YELLOW : RED);
+        // Center in the usable cell above the horizontal separator. The
+        // corner marker has the same footprint even in a six-week layout.
+        const int digit_width = number < 10 ? 9 : 19;
+        const int digit_x = x + (width - digit_width) / 2;
+        const int digit_y = y + (height - 1 - 14) / 2;
+        if (number < 10) DisplayDigit(p, digit_x, digit_y, number, 1, ink);
+        else LargeNumerals(p, digit_x, digit_y, number, 1, ink);
+        const int total = day.TodoCount();
+        if (day.Count() > total) p.Fill(x + 4, digit_y + 3, 2, 8, is_today ? YELLOW : RED);
 
-        if (day.open) {
-            const std::string label = std::to_string(day.open);
-            const int badge_width = badge_width_for(day.open);
+        const int open = day.Open();
+        if (open) {
+            const bool overflow = open > 9;
+            const int badge_width = overflow ? 14 : 10;
             const int left = x + width - 3 - badge_width;
-            const int badge_y = y + height - 19;
+            const int badge_y = y + height - 17;
             const Color badge_ink = is_today ? BLACK : WHITE;
-            p.Fill(left, badge_y, badge_width, 16, is_today ? YELLOW : BLACK);
-            if (day.open < 100) {
-                p.Text(left + 2, badge_y, label, kBody, badge_ink);
-            } else {
-                int pen = left + 2;
-                for (char digit : label) {
-                    DrawSmallDigit(p.fb, p.w, pen, badge_y + 2, digit, badge_ink);
-                    pen += 7;
-                }
+            p.Fill(left, badge_y, badge_width, 14, is_today ? YELLOW : BLACK);
+            p.Text(left + 1, badge_y - 2, std::to_string(std::min(open, 9)), kBody, badge_ink);
+            if (overflow) {
+                p.Fill(left + 8, badge_y + 10, 5, 1, badge_ink);
+                p.Fill(left + 10, badge_y + 8, 1, 5, badge_ink);
             }
-        } else if (day.total) {
+        } else if (total) {
             const int left = x + width - 13;
             const int mark_y = y + height - 14;
             for (int dy = 0; dy < 2; ++dy) {

@@ -31,7 +31,8 @@ Coverage includes all 21,824 glyphs, day/week/month selection and completion,
 cross-day deduplication, unfocused page entry, long-UP deselection, idle return to today,
 deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
 single / grouped reminders with long titles and cross-year end times. Month grids cover
-four to six weeks, full-width counts, highlighted dates and both display palettes.
+four to six weeks, centered single- and double-digit dates, the 9-to-9+ count
+threshold, highlighted dates and both display palettes.
 
 ## Outlook calendar snapshots
 
