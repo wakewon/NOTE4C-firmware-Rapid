@@ -402,9 +402,11 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
         y += h;
     }
 
+    const bool upcoming = board.items.empty();
+    if (upcoming) board.items = NextAnniversaries(tasks, date);
     const bool live = !frame.live.text.empty();
     const int available = board.Count() + int(live);
-    int index = bulletin::Index(frame.now, available, frame.live,frame.offset_minutes);
+    int index = bulletin::Index(frame.now, available, frame.live,frame.offset_minutes,frame.period);
     if (focused_board >= 0 && frame.manual_focus) index = focused_board + int(live);
     const bool show_live = live && index == 0;
     p.Fill(x, board_y, right - x, 22, BLACK);
@@ -416,16 +418,10 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
         title = frame.live.text;
     else if (available) {
         const auto& item = *board.items[index - int(live)];
-        title = item.title;
+        title = upcoming ? "还有" + std::to_string(planner::DaysBetween(date, item.date)) + "天  " + item.title : item.title;
         holiday = item.kind == planner::ItemKind::Holiday;
     } else {
-        auto next = tasks.end();
-        for (auto it = tasks.begin(); it != tasks.end(); ++it)
-            if (it->date > date && InDayBoard(*it) &&
-                (next == tasks.end() ||
-                 std::tie(it->date, it->minutes) < std::tie(next->date, next->minutes)))
-                next = it;
-        title = next == tasks.end() ? "暂无纪念日" : MonthDay(next->date) + "  " + next->title;
+        title = "暂无纪念日";
     }
     const int text_x = x + (holiday ? 14 : 6);
     if (holiday) p.Fill(x + 5, board_y + 32, 4, 13, RED);
@@ -590,6 +586,18 @@ void ClockSetup(const Paper& p) {
 }
 
 }  // namespace
+
+std::vector<const planner::Task*> NextAnniversaries(const std::vector<planner::Task>& tasks, int date) {
+    std::vector<const planner::Task*> result;
+    int nearest = 0;
+    for (const auto& t : tasks) {
+        if (!InDayBoard(t) || t.date <= date || (nearest && t.date > nearest)) continue;
+        if (t.date != nearest) { nearest = t.date; result.clear(); }
+        result.push_back(&t);
+    }
+    return result;
+}
+
 
 void DrawFooterHints(uint8_t* fb, int width, int height, const KeyHints& hints) {
     const Paper p{fb, width, height};

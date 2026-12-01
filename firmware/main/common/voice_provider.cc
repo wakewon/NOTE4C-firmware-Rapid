@@ -29,11 +29,6 @@ bool Fail(std::string& error, const char* message) {
     return false;
 }
 
-std::string Endpoint(std::string base, const char* path) {
-    if (base.ends_with('/')) base.pop_back();
-    return base + path;
-}
-
 struct ResponseType {
     const char* expected;
     bool received = false;
@@ -177,7 +172,7 @@ bool Transcribe(const ProviderConfig& cfg, const uint8_t* wav, size_t wav_size, 
                                "filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
     const std::string suffix = std::string("\r\n--") + boundary + "--\r\n";
     std::string response;
-    if (!Post(Endpoint(cfg.audio_base, "/v1/tools/asr"), cfg.audio_key,
+    if (!Post(cfg.Endpoint(VoiceApi::Transcribe), cfg.audio_key,
               std::string("multipart/form-data; boundary=") + boundary,
               {prefix, View(reinterpret_cast<const char*>(wav), wav_size), suffix}, "application/json",
               kJsonLimit, response, error))
@@ -214,16 +209,16 @@ bool ExtractIntent(const ProviderConfig& cfg, const std::string& transcript, int
     }
     std::string request = "{\"model\":" + contract::JsonString(cfg.chat_model) +
                           ",\"stream\":false,\"response_format\":{\"type\":\"json_object\"}";
-    if (cfg.chat_base == "https://api.deepseek.com" ||
-        View(cfg.chat_base).starts_with("https://api.deepseek.com/"))
+    const auto origin = ProviderOrigin(cfg.chat_base);
+    if (origin == "https://api.deepseek.com")
         request += ",\"thinking\":{\"type\":\"disabled\"}";
-    request += View(cfg.chat_base).starts_with("https://api.openai.com/")
+    request += origin == "https://api.openai.com"
                    ? ",\"max_completion_tokens\":1024"
                    : ",\"max_tokens\":512";
     request += ",\"messages\":[{\"role\":\"system\",\"content\":" + contract::JsonString(context) +
                "},{\"role\":\"user\",\"content\":" + contract::JsonString(transcript) + "}]}";
     std::string response;
-    return Post(Endpoint(cfg.chat_base, "/chat/completions"), cfg.chat_key, "application/json", {request},
+    return Post(cfg.Endpoint(VoiceApi::Chat), cfg.chat_key, "application/json", {request},
                 "application/json", kJsonLimit, response, error) &&
            contract::ParseIntentResponse(response, open_tasks, intent, error);
 } catch (const std::bad_alloc&) {
@@ -233,11 +228,11 @@ bool ExtractIntent(const ProviderConfig& cfg, const std::string& transcript, int
 bool Synthesize(const ProviderConfig& cfg, const std::string& text, std::vector<int16_t>& pcm16k,
                 std::string& error) try {
     pcm16k.clear();
-    if (!Configured(cfg, cfg.audio_key, error)) return false;
+    if (!Configured(cfg, cfg.SpeechKey(), error) || cfg.Endpoint(VoiceApi::Speech).empty()) return false;
     if (!contract::ValidText(text, 720)) return Fail(error, "朗读文本为空或过长");
     const std::string request = "{\"format\":\"pcm\",\"text\":" + contract::JsonString(text) + "}";
     std::string pcm;
-    if (!Post(Endpoint(cfg.audio_base, "/v1/tools/tts"), cfg.audio_key, "application/json", {request},
+    if (!Post(cfg.Endpoint(VoiceApi::Speech), cfg.SpeechKey(), "application/json", {request},
               "audio/pcm", kPcmLimit, pcm, error))
         return false;
     if (pcm.size() < 4 || pcm.size() % 2) return Fail(error, "服务返回的语音数据无效");

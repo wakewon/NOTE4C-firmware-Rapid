@@ -10,6 +10,7 @@
 
 namespace voice {
 
+enum class VoiceApi { Transcribe, Chat, Speech };
 struct ProviderConfig {
     std::string audio_base = "https://api.deepseek.com";
     std::string chat_base = "https://api.deepseek.com";
@@ -18,6 +19,10 @@ struct ProviderConfig {
     std::string chat_key;
     bool allow_lan_mock = false;
     bool cache_reminders = true;
+    bool full_urls = false;
+    std::string tts_url, tts_key;
+    std::string Endpoint(VoiceApi api) const;
+    const std::string& SpeechKey() const;
 };
 
 // What one dictation asks for: new items, or completing items that were
@@ -28,6 +33,7 @@ struct Intent {
 };
 constexpr size_t kMaxListedTasks = 20;
 
+std::string ProviderOrigin(std::string_view url);
 bool ValidateProviderConfig(const ProviderConfig& config, std::string& error);
 // Views borrow text. Synthesize and play each chunk before requesting the next.
 bool SplitSpeechText(std::string_view text, std::vector<std::string_view>& chunks);

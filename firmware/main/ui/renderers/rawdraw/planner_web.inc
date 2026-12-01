@@ -16,7 +16,7 @@ label{display:block;margin:10px 0 0;font-size:14px;font-weight:600}
 .dates{align-items:end;flex-wrap:wrap}.dates label{flex:1;min-width:140px}
 [hidden]{display:none!important}
 input,button,select{font:inherit;color:inherit}
-select,input:not([type=checkbox]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
+select,input:not([type=checkbox]):not([type=radio]){width:100%;max-width:100%;margin-top:4px;min-height:42px;padding:7px 9px;border:1px solid #a99f90;border-radius:3px;background:white}
 button{background:#fffdf8;border:1px solid #a99f90;border-radius:3px;padding:6px 12px;cursor:pointer}
 button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color:#9d2923}
 .actions{margin-top:14px}.summary span,small,time{color:#60584e;font-size:14px}
@@ -31,7 +31,7 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 main{max-width:1020px;margin:0 auto;padding:26px clamp(16px,4vw,40px) 48px}header{border-top:7px solid var(--ink);border-bottom:0;padding:17px 0}header a{font-size:14px}
 .tabs{display:flex;gap:4px;border-bottom:1px solid #aaa799;padding:0 0 8px;flex-wrap:wrap}.tabs a{padding:8px 16px;text-decoration:none;border-radius:3px;font-weight:650}.tabs a[aria-current]{background:var(--ink);color:white}
 .workspace{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(260px,.8fr);gap:26px;align-items:start}.records{grid-column:1;grid-row:1}.item-form{grid-column:2;grid-row:1;margin:0}.summary,.bar,.buttons{display:flex;gap:10px;align-items:center;justify-content:space-between}.buttons{justify-content:flex-start;flex-wrap:wrap}.event,.task{padding:14px 0;border-bottom:1px solid #d8d4c8}.event{display:grid;gap:6px}button{min-height:38px}.task input{flex:none;width:23px;height:23px;cursor:pointer}.task{flex-wrap:wrap}.item{min-width:120px}fieldset{border:0;padding:0;min-width:0}.advanced,#graph-subscription-panel{margin:14px 0;border-top:1px solid #d2cabd;padding-top:12px}summary{cursor:pointer;font-weight:600}
-#sync-panel{max-width:720px}#sync-panel form{margin-top:10px}#status:empty{min-height:0;margin:14px 0}#graph-sources select{max-width:100%}input[type=checkbox]{accent-color:var(--accent)}
+#sync-panel{max-width:720px}#sync-panel form{margin-top:10px}#status:empty{min-height:0;margin:14px 0}#graph-sources select{max-width:100%}.dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px}.dates label,.workspace>*{min-width:0!important}input[type=date],input[type=time]{min-width:0;-webkit-appearance:none;appearance:none}.summary,.bar{flex-wrap:wrap}#outlook-code{letter-spacing:.08em}input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
 @media(max-width:680px){main{padding:12px 14px 32px}.tabs a{padding:8px 12px}.workspace{display:flex;flex-direction:column;gap:18px}.workspace>*{width:100%}.records{order:1}.item-form{order:2}.task button{min-height:40px}.dates label{min-width:118px}}
 )PLANNER"
 #include "management_nav_css.inc"
@@ -39,6 +39,7 @@ R"PLANNER(</style></head><body><main>
 <header class="manage-header"><a class="manage-home" href="/">设备管理</a><h1>日程管理</h1></header>
 <nav class="tabs" aria-label="日程管理"><a href="#tasks">待办编辑</a><a href="#calendar">日历编辑</a><a href="#sync">同步设置</a></nav>
 <p id="status" role="status" aria-live="polite"></p>
+<p hidden id="calendar-view-link"><a href="#calendar-local">查看保存在本机的其他日程</a></p>
 <section id="items-panel" class="workspace" hidden>
 <form id="editor" class="item-form"><h2 id="form-title">添加事项</h2>
 <label>事项<input id="title" type="text" required maxlength="120" autocomplete="off" placeholder="待办内容"></label>
@@ -49,35 +50,45 @@ R"PLANNER(</style></head><body><main>
 <div id="ends" class="dates" hidden><label><span id="end-day-label">结束日期</span><input id="end-date" type="date" min="0001-01-01" max="9999-12-31"></label>
 <label id="end-clock">结束时间<input id="end-time" type="time"></label></div>
 <div class="actions"><button id="save" class="primary" type="submit" disabled>保存事项</button><button id="cancel" type="button" hidden>取消编辑</button></div></form>
-<section class="records"><div class="summary"><h2 id="list-title">待办列表</h2><div><button type="button" id="new-item">新建</button> <button id="reload">刷新</button></div></div>
+<section class="records"><div class="summary"><h2 id="list-title">待办列表</h2><div class="buttons"><button type="button" id="batch-toggle" aria-expanded="false">批量处理</button><button type="button" id="new-item">新建</button> <button id="reload">刷新</button></div></div>
 <p><small id="sync-status"></small> <button id="sync" hidden>立即同步</button></p>
+<div id="batch-bar" class="advanced" hidden><label>批量操作<select id="batch-mode">
+<option value="check">标为完成</option><option value="reopen">改为未完成</option><option value="receipt">核对待办回执</option><option value="remove">删除待办</option></select></label>
+<p id="batch-hint"></p><div class="buttons"><button id="batch-all">全选可见项</button><button class="primary" id="batch-save" disabled>处理所选</button></div></div>
 <div id="tasks"></div>
 <details id="history" hidden><summary id="history-label"></summary><div id="older"></div></details>
 </section></section><section id="sync-panel" hidden><h2>同步服务</h2>
 <form id="service-form"><fieldset disabled id="service-fields">
-<label>日历服务<select id="calendar"><option value="outlook">Outlook</option><option value="caldav">CalDAV 日历</option></select></label>
-<div id="dav-event-fields"><label>日历集合地址<input id="calendar_url" type="url" placeholder="https://…/calendar/"></label>
+<label>日历服务<select id="calendar"><option value="none">不同步</option><option value="outlook">Outlook</option><option value="caldav">CalDAV 日历</option></select></label>
+<div id="dav-event-fields"><label>日历服务器或集合地址<input id="calendar_url" type="url" placeholder="https://…/calendar/"></label>
 <label>日历账号<input id="calendar_user" autocomplete="off"></label><label>日历专用密码<input id="calendar_password" type="password" autocomplete="new-password"></label>
-<button type="button" id="find-calendar">查找日历集合</button><select aria-label="可用日历集合" id="choices-calendar" hidden></select></div>
-<label>待办服务<select id="reminder"><option value="official">极趣云官方待办</option><option value="caldav">CalDAV 待办</option><option value="dida">滴答清单</option></select></label>
+<small>首次连接请先保存地址和账号，再查找可订阅的日历。</small><div class="action-row"><button type="button" id="find-calendar">查找日历集合</button></div><div id="dav-calendars" class="advanced" hidden><h3>订阅的日历</h3><small>为每份日历选择用途。要从设备新建日程，请指定一个可写的日历。</small><div id="dav-calendar-rows"></div></div></div>
+<label>待办服务<select id="reminder"><option value="none">不同步</option><option value="official">极趣云官方待办</option><option value="caldav">CalDAV 待办</option><option value="dida">滴答清单</option></select></label>
 <div id="dav-todo-fields"><label>待办集合地址<input id="todo_url" type="url" placeholder="https://…/tasks/"></label>
 <label>待办账号<input id="todo_user" autocomplete="off"></label><label>待办专用密码<input id="todo_password" type="password" autocomplete="new-password"></label>
-<button type="button" id="find-todo">查找待办集合</button><select aria-label="可用待办集合" id="choices-todo" hidden></select></div>
-<div id="dida-fields"><label>滴答清单项目 ID<input id="project" autocomplete="off" aria-describedby="project-help" autocapitalize="none" spellcheck="false"></label><small id="project-help">填写普通清单的项目 ID。暂不支持收集箱（inbox）。</small><label>滴答 API Token<input id="token" type="password" autocomplete="new-password"></label></div>
-<p><small id="credential-help">密码和令牌留空可沿用已保存的凭据。</small></p>
+<div class="action-row"><button type="button" id="find-todo">查找待办集合</button></div><select aria-label="可用待办集合" id="choices-todo" hidden></select></div>
+<div id="dida-fields"><label>滴答清单项目 ID<input id="project" autocomplete="off" aria-describedby="project-help" autocapitalize="none" spellcheck="false"></label><small id="project-help">填写普通清单的项目 ID，暂不支持收集箱（inbox）。若滴答只返回区间的截止时刻，起止时间仍保存在设备上。</small><label>滴答 API Token<input id="token" type="password" autocomplete="new-password"></label></div>
+<p><small id="credential-help">更换服务、清单或选「不同步」后，设备会清除这一类的旧连接。设备上的事项和原云端内容会保留，切回需重新配置。</small></p>
 <label><input type="checkbox" id="mirror"> 将有起止时间的待办同时写入日历</label>
 <details class="advanced"><summary>高级设置 · 已完成事项清理</summary>
 <label>待办保留期限<select id="reminder_days"></select></label><label id="reminder_days-field" hidden>待办保留天数<input id="reminder_days-custom" type="number" min="1" max="3650" step="1" value="30" disabled></label><label><input id="delete_tasks" type="checkbox"> 到期同步删除云端待办</label>
 <label>日程保留期限<select id="calendar_days"></select></label><label id="calendar_days-field" hidden>日程保留天数<input id="calendar_days-custom" type="number" min="1" max="3650" step="1" value="30" disabled></label><label><input id="delete_events" type="checkbox"> 到期同步删除云端日程</label>
 <small>默认仅清理设备。关联两个服务的事项，只有两边期限均届满并均允许删除时才处理云端。版本冲突、邀请或重复日程优先保留。</small>
-</details><details class="advanced"><summary>迁移设备上的旧事项</summary>
-<p><small>选择本次要复制到所选服务的内容。已有副本会跳过。</small></p>
-<label><input type="checkbox" id="copy_old_events" autocomplete="off"> 将旧日程复制到所选日历</label>
-<label><input type="checkbox" id="copy_old_tasks" autocomplete="off"> 将旧待办复制到所选待办账号</label>
+</details><details class="advanced"><summary>自动同步频率</summary>
+<label>待办检查间隔<select id="reminder_interval"></select></label><label>日历检查间隔<select id="calendar_interval"></select></label>
+<small>按需连接时，设备按「定时联网」的间隔连网校时，再检查到期的服务和本机改动。待办、日历和失败重试共用连接。手动同步可立即联网。</small>
+</details><details class="advanced"><summary>上传本机历史事项</summary>
+<p><small>未完成待办和仍在进行或尚未开始的日程会自动合并。以下两项默认关闭，只影响从本机上传。</small></p>
+<label><input type="checkbox" id="push_completed"> 也上传本机已完成待办</label>
+<label><input type="checkbox" id="push_ended"> 也上传本机已结束日程</label>
 </details><div class="actions"><button class="primary">保存同步设置</button></div>
-</fieldset></form><p id="service-status" role="status"></p><details id="graph-subscription-panel"><summary>Outlook 高级设置 · 订阅与同步范围</summary><form id="graph-subscriptions">
-<label>从今天起同步未来 <select id="graph-months" aria-label="同步月数"></select></label>
-<div id="graph-sources"></div><button class="primary">保存订阅并同步</button> <button type="submit" name="reset">恢复默认订阅</button><small id="graph-coverage"></small></form></details>
+</fieldset></form><p id="service-status" role="status"></p><section class="advanced" id="outlook-advanced"><h2>Outlook 账号</h2>
+<label id="outlook-client-field">公共客户端应用 ID<input id="outlook-id" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" maxlength="36" autocapitalize="none" spellcheck="false"></label>
+<div class="actions"><button type="button" id="outlook-save">保存应用 ID</button><button class="primary" type="button" id="outlook-login" hidden>开始微软授权</button><button type="button" id="outlook-forget" hidden>解除绑定</button></div>
+<p id="outlook-result" role="status"></p><p id="outlook-flow" hidden>在<a id="outlook-link" target="_blank" rel="noopener noreferrer">微软验证页面</a>输入 <strong id="outlook-code"></strong> 并确认日历权限。</p></section><details id="graph-subscription-panel"><summary>Outlook 高级设置 · 订阅与同步范围</summary><form id="graph-subscriptions">
+<label>从今天起同步未来 <select id="graph-months" aria-label="日历滚动范围"></select></label>
+<div id="graph-sources"></div><div class="actions"><button class="primary">保存订阅并同步</button> <button type="submit" name="reset">恢复默认订阅</button></div><p id="graph-result" role="status" aria-live="polite"></p><small id="graph-range" class="form-note"></small><small class="form-note" id="graph-coverage"></small></form></details>
+<footer><h2>纪念日与资讯</h2><label>轮播间隔<select id="board-minutes"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select></label><div class="actions"><button type="button" id="save-board">保存轮播间隔</button></div><p role="status" id="board-result"></p></footer>
 <footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
 <label>时区<select id="zone"></select></label>
 <div class="actions"><button id="save-zone" type="button">保存时区</button></div>
@@ -85,15 +96,13 @@ R"PLANNER(</style></head><body><main>
 <details class="advanced" id="official-advanced"><summary>极趣云高级设置 · 绑定账号</summary><p>填写极趣云 API Key 和该账号名下的设备 ID。</p>
 <label>设备 ID<input id="official-device" autocomplete="off" placeholder="AA:BB:CC:DD:EE:FF" maxlength="17"></label>
 <label>API Key<input id="official-key" type="password" autocomplete="off" maxlength="512"></label>
-<div class="actions"><button id="bind">保存绑定</button><button id="unbind">停用同步</button></div><p id="official-result" role="status"></p></details>
-<details class="advanced" id="outlook-advanced"><summary>Outlook 高级设置 · 账号授权</summary><p>保存 Microsoft Entra 应用 ID 后，在设备「设置 → 日程 → 日历同步」登录。</p>
-<label>公共客户端应用 ID<input id="outlook-id" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" maxlength="36"></label>
-<div class="actions"><button id="outlook-save">保存应用 ID</button><button id="outlook-forget">解除绑定</button></div>
-<p id="outlook-result" role="status"></p></details>
+<div class="actions"><button id="bind">保存绑定</button><button id="unbind">解除绑定</button></div><p id="official-result" role="status"></p></details>
+
 </section><script>
 'use strict';
 const el=id=>document.getElementById(id);
-let serviceConfig=null,settingsBusy=false;
+for(const id of ['reminder_interval','calendar_interval'])for(const [m,text] of [[10,'10 分钟'],[30,'30 分钟'],[60,'1 小时'],[360,'6 小时'],[720,'12 小时'],[1440,'每天'],[2880,'每两天'],[10080,'每周']])document.getElementById(id).add(new Option(text,m));
+let serviceConfig=null,settingsBusy=false,outlookLinked=false;
 const secretIds=['calendar_password','todo_password','token'];
 const credentialIds=['calendar_url','calendar_user','todo_url','todo_user','project',...secretIds];
 for(const id of ['reminder_days','calendar_days']){
@@ -106,11 +115,17 @@ for(const id of ['reminder_days','calendar_days']){
  };
 }
 function showServices(){
+ for(const [field,service] of [['push_completed','reminder'],['push_ended','calendar']]){
+   const off=el(service).value==='none';el(field).disabled=off;
+ }
+ el('mirror').disabled=el('calendar').value==='none';
+ el('delete_tasks').disabled=el('reminder').value==='none';
+ el('delete_events').disabled=el('calendar').value==='none';
  el('dav-event-fields').hidden=el('calendar').value!=='caldav';el('dav-todo-fields').hidden=el('reminder').value!=='caldav';
  el('dida-fields').hidden=el('reminder').value!=='dida';
- el('outlook-advanced').hidden=el('calendar').value!=='outlook';
- el('official-advanced').hidden=el('reminder').value!=='official';
- el('graph-subscription-panel').hidden=el('calendar').value!=='outlook'||serviceConfig?.calendar!=='outlook';
+ el('outlook-advanced').hidden=el('calendar').value!=='outlook'||serviceConfig?.calendar!=='outlook';
+ el('official-advanced').hidden=el('reminder').value!=='official'||serviceConfig?.reminder!=='official';
+ el('graph-subscription-panel').hidden=!outlookLinked||el('calendar').value!=='outlook'||serviceConfig?.calendar!=='outlook';
 }
 el('calendar').onchange=el('reminder').onchange=showServices;
 async function serviceRequest(body){
@@ -119,9 +134,37 @@ async function serviceRequest(body){
  const r=await manageFetch('/api/agenda/settings',{cache:'no-store',method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined});
  const d=await r.json();if(!r.ok)throw Error(d.error||'读取同步设置失败');return d;
 }
+let davCalendars=[];
+function renderDavCalendars(rows){
+ davCalendars=rows;const list=el('dav-calendar-rows');list.replaceChildren();el('dav-calendars').hidden=!rows.length;
+ const none=document.createElement('input');
+ none.type='radio';none.name='dav-destination';none.checked=!rows.some(c=>c.destination);
+ none.onchange=()=>rows.forEach(c=>c.destination=false);
+ for(const c of rows){
+   const label=document.createElement('label'),role=document.createElement('select');label.textContent=(c.name||c.url)+(c.can_create===false?'（不可新建）':'');
+   for(const [v,text] of [[0,'不订阅'],[1,'可勾选日程 · 本机记录完成状态'],[4,'可勾选日程 · 与所选待办服务同步'],[3,'节日、生日与纪念日']])role.add(new Option(text,v));
+   role.value=c.role;label.append(role);
+   const dest=document.createElement('label'),radio=document.createElement('input');radio.type='radio';radio.name='dav-destination';
+   radio.checked=c.destination;radio.disabled=c.can_create===false||![1,4].includes(c.role);
+   dest.append(radio,' 新建日程写入此日历');list.append(label,dest);
+   role.onchange=()=>{c.role=+role.value;radio.disabled=c.can_create===false||![1,4].includes(c.role);if(radio.disabled){c.destination=false;radio.checked=false;none.checked=!rows.some(v=>v.destination)}};
+   radio.onchange=()=>rows.forEach(other=>other.destination=other===c);
+ }
+ const label=document.createElement('label');label.append(none,' 仅订阅，不指定写入日历');list.append(label);
+}
+function directCalendar(url){
+ const fixed=url.trim().replace(/\/*$/,'/');return fixed==='/'?[]:[{url:fixed,name:'当前集合',role:1,destination:true}];
+}
+el('calendar_url').onchange=()=>renderDavCalendars(directCalendar(el('calendar_url').value));
+el('calendar_user').onchange=()=>renderDavCalendars(directCalendar(el('calendar_url').value));
 async function readServices(){
  serviceConfig=await serviceRequest();const d=serviceConfig;
- for(const id of ['copy_old_tasks','copy_old_events'])el(id).checked=false;
+ el('choices-todo').replaceChildren();el('choices-todo').hidden=true;
+ renderDavCalendars(d.caldav_calendars?.length?d.caldav_calendars.map(c=>({...c})):directCalendar(d.calendar_url||''));
+ if(d.reminder!=='official'){el('official-device').value='';el('official-key').value=''}
+ if(d.calendar!=='outlook')el('outlook-id').value='';
+ for(const [id,fallback] of [['reminder_interval',30],['calendar_interval',1440]])el(id).value=d[id]??fallback;
+ for(const id of ['push_completed','push_ended'])el(id).checked=!!d[id];
  for(const id of ['calendar','reminder','reminder_days','calendar_days',...credentialIds]){
   el(id).value=secretIds.includes(id)?'':d[id]??'';
   if(id==='reminder_days'||id==='calendar_days'){
@@ -138,60 +181,104 @@ async function readServices(){
 
 el('service-form').onsubmit=async e=>{
  e.preventDefault();if(!serviceConfig||settingsBusy)return;settingsBusy=true;
- const body={version:serviceConfig.version};
+ const body={version:serviceConfig.version,reminder_interval:+el('reminder_interval').value,calendar_interval:+el('calendar_interval').value};
  for(const id of ['calendar','reminder',...credentialIds])body[id]=el(id).value.trim();
  for(const id of ['reminder_days','calendar_days'])body[id]=Number(el(id).value==='custom'?el(id+'-custom').value:el(id).value);
  for(const id of ['mirror','delete_tasks','delete_events'])body[id]=el(id).checked;
- for(const id of ['copy_old_tasks','copy_old_events'])body[id]=el(id).checked;
- if(body.copy_old_tasks)body.official_list=serviceConfig.official_list;
+ for(const id of ['push_completed','push_ended'])body[id]=el(id).checked;
+
+ if(body.calendar==='caldav'){
+   const selected=davCalendars.filter(c=>c.role);body.caldav_calendars=selected.length?selected:davCalendars.slice(0,1);
+ }
  try{
   const saved=await serviceRequest(body);
   await readServices();
   if(saved.migration_error){
-   el('service-status').textContent=saved.migration_error+'。处理后可重新勾选并保存。';
+   el('service-status').textContent=saved.migration_error;
   }else{
-   const counts=[];
-   if(body.copy_old_events)counts.push('日程 '+saved.queued_events+' 项');
-   if(body.copy_old_tasks)counts.push('待办 '+saved.queued_tasks+' 项');
-   el('service-status').textContent=counts.length?'已保存，本次加入同步：'+counts.join('、'):'已保存';
+   const n=(saved.queued_events||0)+(saved.queued_tasks||0);
+   manageSaved(el('service-status'),n?'同步设置已生效 · '+n+' 项等待同步':'同步设置已生效');
   }
+  if(serviceConfig.calendar==='outlook')await refreshOutlook();
   if(revision!==null)await load();
  }catch(e){el('service-status').textContent=e.message}finally{settingsBusy=false}
 };
 for(const [prefix,kind] of [['calendar','calendar'],['todo','todo']]){
  const choices=el('choices-'+prefix);
  el('find-'+prefix).onclick=async()=>{
-  if(settingsBusy)return;settingsBusy=true;el('service-status').textContent='正在查找集合…';
+  const trigger=el('find-'+prefix), version=serviceConfig?.version;
+  const matchesSaved=()=>el(kind==='calendar'?'calendar':'reminder').value==='caldav'&&
+    (kind==='calendar'?serviceConfig?.calendar:serviceConfig?.reminder)==='caldav'&&
+    el(prefix+'_url').value.trim()===serviceConfig[prefix+'_url']&&el(prefix+'_user').value.trim()===serviceConfig[prefix+'_user']&&!el(prefix+'_password').value;
+  if(!matchesSaved()){el('service-status').textContent='请先保存当前服务地址和账号，再查找集合。';return}
+  trigger.disabled=true;el('service-status').textContent='设备正在查找可用集合。你可以继续填写设置。';
   try {
-   const result=await serviceRequest({op:'discover',kind});
+   let result=await serviceRequest({op:'discover',kind});
+   if(result.discovery){
+     const id=result.discovery,end=Date.now()+120000;
+     do{
+       await new Promise(r=>setTimeout(r,2000));
+       if(location.hash!=='#sync'||document.hidden||version!==serviceConfig?.version)return;
+       if(!matchesSaved())throw Error('账号信息已更改，保存后可以重新查找。');
+       const res=await manageFetch('/api/agenda/settings?discovery='+id,{cache:'no-store'});
+       result=await res.json();if(!res.ok||result.error)throw Error(result.error||'查找失败');
+     }while(result.pending&&Date.now()<end);
+     if(result.pending)throw Error('查找时间较长，可稍后再试或直接填写集合地址。');
+   }
+   if(kind==='calendar'){
+     const rows=result.collections.map(c=>{
+       const saved=davCalendars.find(v=>v.url===c.url);
+       return {...c,role:saved?.role??0,destination:!!saved?.destination&&c.can_create!==false};
+     });
+     // Keep subscriptions that the directory did not list, including shared calendars.
+     for(const c of davCalendars)if(c.role&&c.name!=='当前集合'&&!rows.some(r=>r.url===c.url))rows.push(c);
+     if(rows.length)renderDavCalendars(rows);
+     el('service-status').textContent=rows.length?'已找到 '+rows.length+' 个日历。选择用途和写入位置后保存。':'未找到可订阅的日历集合。';return;
+   }
    choices.replaceChildren(new Option('选择集合',''));
    for(const c of result.collections)choices.add(new Option(c.name||c.url,c.url));
    choices.hidden=false;el('service-status').textContent=result.collections.length?'选择后保存即可使用':'服务未公布可用集合';
-  }catch(e){el('service-status').textContent=e.message}finally{settingsBusy=false}
+  }catch(e){el('service-status').textContent=e.message}finally{trigger.disabled=false}
  };
- choices.onchange=()=>{if(choices.value)el(prefix+'_url').value=choices.value};
+ if(choices)choices.onchange=()=>{if(choices.value)el(prefix+'_url').value=choices.value};
 }
 async function bind(disable){
  if(disable&&!confirm('停用官方待办同步？'))return;
  const msg=el('official-result');
  try{const r=await manageFetch('/api/official',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({device:el('official-device').value.trim(),key:disable?'':el('official-key').value.trim()})});
-  const d=await r.json();if(!r.ok)throw Error(d.error);el('official-key').value='';msg.textContent=disable?'已停用':'已保存绑定';
+  const d=await r.json();if(!r.ok)throw Error(d.error);el('official-key').value='';if(disable)el('official-device').value='';await readServices();msg.textContent=disable?'已解除绑定':'已保存绑定';
  }catch(e){msg.textContent=e.message}
 }
 el('bind').onclick=()=>bind(false);el('unbind').onclick=()=>bind(true);
-async function configureOutlook(op){
-  if(op==='forget'&&!confirm('解除本机的 Outlook 绑定并清除已下载的日历？'))return;
-  const msg=el('outlook-result');
-  try{
-    const r=await manageFetch('/api/outlook',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({op,client_id:el('outlook-id').value.trim()})});
-    const data=await r.json();if(!r.ok)throw Error(data.error);
-    msg.textContent=op==='forget'?'已解除绑定':'已保存。请在设备日程设置中登录。';
-  }catch(e){msg.textContent=e.message}
+let outlookTimer=0,outlookSerial=0;
+async function refreshOutlook(loadDirectory=false){
+ const serial=++outlookSerial;clearTimeout(outlookTimer);outlookTimer=0;
+ if(location.hash!=='#sync'||serviceConfig?.calendar!=='outlook')return;
+ const r=await manageFetch('/api/outlook',{cache:'no-store'}),d=await r.json();
+ if(serial!==outlookSerial||location.hash!=='#sync'||serviceConfig?.calendar!=='outlook')return;
+ if(!r.ok)throw Error(d.error||'读取授权状态失败');
+ el('outlook-client-field').hidden=el('outlook-save').hidden=!!d.configured;
+ el('outlook-login').hidden=!d.configured||d.linked;el('outlook-login').disabled=!!d.active;
+ el('outlook-forget').hidden=!d.configured||d.active;
+ el('outlook-flow').hidden=!(d.active&&d.code&&d.url?.startsWith('https://'));
+ el('outlook-code').textContent=d.code||'';el('outlook-link').href=d.url||'#';
+ outlookLinked=!!d.linked;el('graph-subscription-panel').hidden=!outlookLinked;
+ el('outlook-result').textContent=d.linked?'微软账号已连接':d.message||(d.configured?'应用已就绪，可开始授权。':'填写支持个人微软账号的 Entra 公共客户端应用 ID。');
+ if(d.active)outlookTimer=setTimeout(()=>refreshOutlook(true).catch(e=>el('outlook-result').textContent=e.message),2500);
+ else if(d.linked&&loadDirectory)await graphCalendar.open();
 }
-el('outlook-save').onclick=()=>configureOutlook('client');
-el('outlook-forget').onclick=()=>configureOutlook('forget');
+async function configureOutlook(op){
+ if(op==='forget'&&!confirm('解除 Outlook 绑定并清除订阅？设备清单中的日程会保留。'))return;
+ const msg=el('outlook-result'),button=el('outlook-'+(op==='client'?'save':op));button.disabled=true;
+ try{
+  const r=await manageFetch('/api/outlook',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,client_id:el('outlook-id').value.trim()})});
+  const data=await r.json();if(!r.ok)throw Error(data.error);
+  if(op==='forget'){el('outlook-id').value='';await readServices()}
+  await refreshOutlook(true);
+ }catch(e){msg.textContent=e.message}finally{if(!outlookTimer||op!=='login')button.disabled=false}
+}
+for(const [id,op] of [['save','client'],['login','login'],['forget','forget']])el('outlook-'+id).onclick=()=>configureOutlook(op);
 let tab='tasks',allItems=[],foldCutoff=0,editSnapshot=null,graphKey='';
 let revision=null, editId=0, editRevision=0, editDone=false, busy=false, draftChanged=false, offset=480;
 const ZONES={'-720':'','-660':'','-600':'夏威夷','-570':'','-540':'阿拉斯加','-480':'洛杉矶 冬令','-420':'丹佛 冬令','-360':'芝加哥 冬令','-300':'纽约 冬令','-240':'纽约 夏令','-210':'','-180':'圣保罗','-120':'','-60':'','0':'伦敦 冬令','60':'巴黎 冬令','120':'巴黎 夏令','180':'莫斯科','210':'德黑兰','240':'迪拜','270':'喀布尔','300':'卡拉奇','330':'印度','345':'加德满都','360':'达卡','390':'仰光','420':'曼谷 雅加达','480':'北京 台北 新加坡','525':'','540':'东京 首尔','570':'阿德莱德','600':'悉尼 标准','630':'','660':'','720':'奥克兰 标准','765':'','780':'','840':''};
@@ -231,15 +318,49 @@ function edit(item){
   if(busy || (draftChanged && !confirm('放弃当前草稿并编辑选中的待办？')))return;
   draftChanged=false;editSnapshot=item;editId=item.id;editDone=item.done;editRevision=revision;
   el('form-title').textContent='编辑事项';el('title').value=item.title;
-  el('kind').value=item.source==='local'?'local':item.kind;el('kind').disabled=true;
+  el('kind').value=item.source==='local'&&item.kind==='todo'?'local':item.kind;el('kind').disabled=true;
   el('date').value=item.undated?'':dateText(item.date);el('time').value=timeText(item.minutes);
   el('interval').checked=!!item.end_date;
   el('end-date').value=item.end_date?dateText(item.minutes<0?shiftDay(item.end_date,-1):item.end_date):'';
   el('end-time').value=item.end_date?timeText(item.end_minutes):'';updateInterval();
   el('cancel').hidden=false;el('title').focus();
 }
+const selection=new Map();
+let batchMode='';
+function updateBatch(){
+  const items=[...selection.values()],n=items.length;
+  const resend=items.filter(a=>a.op==='retry').length;
+  const action={check:'标为完成',reopen:'改为未完成',remove:'删除',receipt:'提交核对结果'}[batchMode];
+  el('batch-save').textContent=batchMode==='receipt'&&n?'关联 '+(n-resend)+' 项，重新发送 '+resend+' 项':(action||'处理')+'（'+n+'）';
+  el('batch-save').disabled=!n||busy;
+}
+function batchAction(item){
+  if(item.paused)return null;
+  if(batchMode==='receipt'){
+    if(!item.missing_receipt||!['极趣云','滴答清单'].includes(item.reminder_service))return null;
+    return {op:item.receipt_candidates?.length?'attach_receipt':'retry',id:item.id};
+  }
+  if(item.state==='sending')return null;
+  if(batchMode==='remove')return item.linked?null:{op:'remove',id:item.id};
+  const done=batchMode==='check';
+  return done===item.done?null:{op:'check',id:item.id,done};
+}
+function setBatch(mode){
+  selection.clear();batchMode=mode;el('batch-bar').hidden=!mode;
+  el('batch-toggle').textContent=mode?'退出批量':'批量处理';el('batch-toggle').setAttribute('aria-expanded',String(!!mode));
+  el('batch-hint').textContent=mode==='receipt'?'已有副本请选择要关联的任务。仅在确认云端缺失后，才选中该项重新发送。':
+    mode==='remove'?'提交后删除所选待办，已绑定的待办会同步删除云端原件。':'选择要更改完成状态的事项。';
+  if(mode)el('batch-mode').value=mode;
+  render(allItems,foldCutoff);updateBatch();
+}
+el('batch-toggle').onclick=()=>setBatch(batchMode?'':allItems.some(i=>i.missing_receipt)?'receipt':'check');
+el('batch-mode').onchange=e=>setBatch(e.target.value);
+el('batch-all').onclick=()=>{const boxes=[...el('items-panel').querySelectorAll('input.pick:not(:disabled)')].filter(x=>x.getClientRects().length);
+  const select=boxes.some(x=>!x.checked);for(const box of boxes)if(box.checked!==select)box.click()};
+el('batch-save').onclick=()=>{if(selection.size)mutate({op:'batch',items:[...selection.values()],revision})};
 function render(tasks,cutoff){
-  tasks=tasks.filter(item=>tab==='calendar'?(item.calendar_active!==false&&(item.kind==='calendar'||item.has_calendar||item.linked)):item.kind==='todo');
+  if(location.hash==='#calendar-local'&&serviceConfig?.calendar==='outlook')tasks=tasks.filter(item=>!item.linked||item.caldav||item.calendar_active===false);
+  tasks=tasks.filter(item=>tab==='calendar'?((item.kind==='calendar'||item.has_calendar||item.linked)):(item.kind==='todo'||item.state==='sending'));
   const list=el('tasks');list.replaceChildren();
   const older=el('older'), history=el('history');older.replaceChildren();history.hidden=true;
   if(!tasks.length){list.textContent=tab==='calendar'?'当前没有日程。':'当前没有待办。';return}
@@ -259,33 +380,70 @@ function render(tasks,cutoff){
     }else if(item.end_date){
       when.textContent+=' — '+(item.end_date===item.date?'':dateText(item.end_date)+' · ')+timeText(item.end_minutes);
     }
+    if(item.overdue)when.textContent+=' · 已逾期';
     const meta=document.createElement('small');
     const cal=item.caldav?'CalDAV 日历':'Outlook',todo=item.reminder_service||'极趣云';
     meta.textContent=(when.textContent?' · ':'')+({local:'本机',official:todo,outlook:cal,both:cal+' · '+todo}[item.source])+
-        ({queued:' · 待同步',sending:' · 等待云端确认',synced:'',local:''}[item.state]);
+        ({queued:' · 已保存，等待'+[item.reminder_pending?todo:'',item.calendar_pending?cal:''].filter(Boolean).join('和')+'同步',sending:item.missing_receipt?' · 设备将自动匹配云端副本':' · 已收到云端编号，等待设备读回',deferred:' · 已完成，仅在本机保留',synced:'',local:''}[item.state]);
     body.append(title,when,meta);
     const change=document.createElement('button');change.textContent='编辑';change.onclick=()=>edit(item);
     const remove=document.createElement('button');remove.textContent=item.caldav&&item.linked&&item.kind==='todo'?'移除日历副本':'删除';
-    remove.onclick=()=>{if(!busy && confirm(remove.textContent+'「'+item.title+'」？'))mutate({op:'remove',id:item.id,revision})};
+    remove.onclick=()=>{if(busy)return;
+      if(remove.dataset.armed==='1'){mutate({op:'remove',id:item.id,revision});return}
+      const label=remove.textContent;remove.dataset.armed='1';remove.textContent='确认'+label;
+      remove.onblur=()=>{remove.dataset.armed='';remove.textContent=label};
+    };
     row.append(check,body,change,remove);
+    if(item.paused){meta.textContent+=' · 原服务已暂停';remove.disabled=true}
     if(item.linked && (item.calendar_active===false||item.calendar_editable===false)){
       change.textContent=item.calendar_active===false?'原日历未启用':'只读日程';change.disabled=true;remove.hidden=true;
     }else if(item.linked && !item.caldav) {
       change.textContent='打开日历';change.onclick=()=>{graphKey=item.calendar_key||'';location.hash='calendar'};remove.hidden=true;
     }
-    if(item.can_mirror){
+    if(item.can_mirror&&!batchMode){
       const link=document.createElement('button');link.textContent='加入日历';
       link.onclick=()=>mutate({op:'mirror',id:item.id,revision});row.append(link);
     }
+    let copyPicker=null;
     if(item.state==='sending'){
       change.disabled=true;remove.disabled=true;
-      if(item.source==='official'||item.source==='both'){
-        const retry=document.createElement('button');retry.textContent='核对后重试';
-        retry.onclick=()=>{if(confirm('已在当前待办服务中核对，并确认创建未成功？'))mutate({op:'retry',id:item.id,revision})};
-        row.append(retry);
+      if(item.missing_receipt && (todo==='滴答清单'||todo==='极趣云')){
+        const matches=item.receipt_candidates||[];
+        if(matches.length){
+          copyPicker=document.createElement('select');copyPicker.setAttribute('aria-label','选择已有的滴答副本');
+          if(matches.length>1)copyPicker.add(new Option('选择滴答任务 ID 尾号',''));
+          for(const x of matches)copyPicker.add(new Option('滴答任务 · '+x.ref,x.id));
+          const use=document.createElement('button');use.textContent='关联已有副本';use.disabled=!copyPicker.value;
+          copyPicker.onchange=()=>{use.disabled=!copyPicker.value};
+          use.onclick=()=>mutate({op:'attach_receipt',id:item.id,copy:Number(copyPicker.value),revision});
+          meta.textContent+=' · '+matches.length+' 个可能的副本，关联后按本机记录补齐时间和完成状态';
+          if(!batchMode||batchMode==='receipt')row.append(copyPicker);
+          if(!batchMode)row.append(use);
+        }else if(!batchMode){
+          const retry=document.createElement('button');retry.textContent='已在'+todo+'核对无此项，重新发送';
+          retry.onclick=()=>mutate({op:'retry',id:item.id,revision});row.append(retry);
+        }
       }
     }
-    const folded = item.done && item.completed_date > 0 && item.completed_date <= cutoff;
+    if(batchMode){
+      check.hidden=true;change.hidden=true;remove.hidden=true;
+      const action=batchAction(item);
+      if(action){
+        const pick=document.createElement('input');pick.type='checkbox';pick.className='pick';pick.setAttribute('aria-label','选择 '+item.title);
+        const prior=selection.get(item.id);
+        if(copyPicker&&prior?.copy)copyPicker.value=String(prior.copy);
+        pick.disabled=!!copyPicker&&!copyPicker.value;pick.checked=!pick.disabled&&!!prior;
+        const select=()=>{
+          if(pick.checked)selection.set(item.id,{...action,seen:revision,...(copyPicker?{copy:Number(copyPicker.value)}:{})});
+          else selection.delete(item.id);
+          updateBatch();
+        };
+        pick.onchange=select;
+        if(copyPicker)copyPicker.onchange=()=>{pick.disabled=!copyPicker.value;pick.checked=!!copyPicker.value;select()};
+        row.prepend(pick);
+      }
+    }
+    const folded = item.state!=='sending' && item.done && item.completed_date > 0 && item.completed_date <= cutoff;
     (folded ? older : list).append(row);
   }
   history.hidden = older.childElementCount === 0;
@@ -298,32 +456,67 @@ async function load(){
   }
   const data=await res.json();revision=data.revision;
   if(data.utc_offset!==offset){offset=data.utc_offset;if(!editId&&!draftChanged)resetEditor()}
-  el('sync-status').textContent=data.official_status;el('sync').hidden=false;
+  el('sync-status').textContent=data.official_status;el('sync').hidden=false;checkPending=!!data.check_pending;
+  el('board-minutes').value=data.board_minutes??30;
   showClock(data.epoch);
   allItems=data.tasks;foldCutoff=data.fold_cutoff;render(allItems,foldCutoff);el('save').disabled=false;
   return data.tasks;
 }
-async function mutate(command, observed){
+let queuedReceipt=null;
+function deferReceipt(command,observed){
+ const queued=queuedReceipt||{command,observed,route:location.hash,end:Date.now()+120000,delay:1500};
+ queuedReceipt=queued;
+ const later=()=>{
+   if(queued!==queuedReceipt)return;
+   if(document.hidden||location.hash!==queued.route||Date.now()>=queued.end){
+     queuedReceipt=null;el('status').textContent='待办核对尚未提交，可稍后重试。';return;
+   }
+   if(busy){setTimeout(later,1000);return}
+   mutate(command,observed,true);
+ };
+ setTimeout(later,queued.delay);queued.delay=Math.min(8000,queued.delay*2);
+ el('status').textContent='云端核对中。这组操作将在本页自动重试，你可以继续编辑其他事项。';
+}
+async function mutate(command, observed, retrying=false){
+  if(queuedReceipt&&!retrying){
+    const ids=c=>(c.items||[c]).map(a=>a.id).filter(Boolean);
+    if(ids(command).some(id=>ids(queuedReceipt.command).includes(id))||
+       (command.items||[command]).some(a=>['retry','attach_receipt'].includes(a.op))){
+      el('status').textContent='这组待办正在排队核对，可继续处理其他事项。';return;
+    }
+  }
   if(busy){el('status').textContent='正在保存上一项，请稍候';return}
   if(command.op!=='timezone' && revision===null)return;
   busy=true;el('status').textContent='正在提交…';
+  const controls=['batch-toggle','batch-mode','batch-all','batch-save'];controls.forEach(id=>el(id).disabled=true);
   const writingDraft=command.op==='add'||command.op==='edit';
-  const checks=[...el('items-panel').querySelectorAll('.task input[type=checkbox]')];checks.forEach(c=>c.disabled=true);
+  const checks=[...el('items-panel').querySelectorAll('.task input,.task select')].map(control=>[control,control.disabled]);
+  for(const [control] of checks)control.disabled=true;
   const fields=['title','date','time','interval','end-date','end-time','save','cancel'];
   if(writingDraft)fields.forEach(id=>el(id).disabled=true);
   try{
     const send=()=>manageFetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command)});
     let res=await send();
+    if(res.status===423){deferReceipt(command,observed);return}
+    if(retrying)queuedReceipt=null;
+    if(command.op==='add'&&res.status===409){await load();command.revision=revision;res=await send()}
+
     if(res.status===409 && (observed||command.op==='edit')){
       const old=observed||editSnapshot;const fresh=(await load()).find(t=>t.id===command.id);
       if(old&&fresh){
-        if(command.op==='check'&&fresh.done===command.done){el('status').textContent='完成状态已保存';return}
-        const keys=command.op==='check'?['title','done']:['title','date','minutes','end_date','end_minutes','done','undated','kind','linked'];
+        if(command.op==='check'&&fresh.done===command.done){manageSaved(el('status'),'完成状态已更新');return}
+        const keys=command.op==='check'?['title','done','source','reminder_service','paused','linked']:['source','reminder_service','paused','title','date','minutes','end_date','end_minutes','done','undated','kind','linked'];
         if(command.revision!==revision && keys.every(k=>fresh[k]===old[k])){command.revision=revision;res=await send()}
       }
     }
     if(res.status===409){
+      const reason=await res.json();
+      if(command.op==='batch'&&reason.id)selection.delete(reason.id);
       const latest=await load();
+      if(command.op==='batch'){
+        const item=latest.find(t=>t.id===reason.id);updateBatch();
+        throw Error((item?'「'+item.title+'」已变化，请重新选择。':'所选事项已变化，请核对选择。')+'本批未提交。');
+      }
       if(command.op==='edit'){
         const item=latest.find(task=>task.id===editId);
         if(!item){
@@ -335,19 +528,20 @@ async function mutate(command, observed){
           el('form-title').textContent='另存为新事项';
           throw Error('原事项已删除，草稿已保留，可选择保存位置后另存。');
         }
-        editRevision=revision;editDone=item.done;
+        throw Error('这条事项已被修改，草稿已保留。重新打开该项可查看最新内容。');
       }
-      throw Error('列表已有更改，请核对最新内容后再提交。');
+      throw Error(reason.error||'该事项已变化，请重新核对。');
     }
     if(!res.ok){const e=await res.json();throw Error(e.error||'保存失败')}
     if(command.op==='timezone'){el('status').textContent='时区已保存';setTimeout(reload,800);return}
     if(command.op==='add'||command.op==='edit'||(command.op==='remove' && command.id===editId))resetEditor();
-    await load();el('status').textContent=command.op==='sync'?'已请求同步，请稍后刷新查看结果。':'已保存到设备';
-  }catch(err){el('status').textContent=err.message}
+    if(command.op==='batch')for(const a of command.items)selection.delete(a.id);
+    await load();manageSaved(el('status'),command.op==='batch'?'已处理 '+command.items.length+' 项':command.op==='sync'?'已请求同步':command.op==='remove'?'事项已移除':'事项已保存到设备');
+  }catch(err){if(retrying)queuedReceipt=null;el('status').textContent=err.message}
   finally{
-    checks.forEach(c=>c.disabled=false);
+    for(const [control,disabled] of checks)if(control.isConnected)control.disabled=disabled;
     if(writingDraft)fields.forEach(id=>el(id).disabled=false);
-    busy=false;
+    controls.forEach(id=>el(id).disabled=false);busy=false;updateBatch();
   }
 }
 el('editor').onsubmit=event=>{
@@ -391,16 +585,35 @@ for(const [m,place] of Object.entries(ZONES).sort((a,b)=>a[0]-b[0])){
 el('zone').value=String(offset);
 el('save-zone').onclick=()=>mutate({op:'timezone',utc_offset:Number(el('zone').value)});
 
-el('sync').onclick=()=>mutate({op:'sync'});
+el('save-board').onclick=async()=>{
+ const b=el('save-board'),msg=el('board-result');b.disabled=true;
+ try{const r=await manageFetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'board_interval',minutes:+el('board-minutes').value})});
+ if(!r.ok)throw Error((await r.json()).error||'轮播间隔未保存');manageSaved(msg,'资讯轮播间隔已保存')}
+ catch(e){msg.textContent=e.message}finally{b.disabled=false}
+};
+let checkPending=false,watchTimer=0;
+el('sync').onclick=async()=>{
+  clearTimeout(watchTimer);
+  await mutate({op:'sync'});
+  const until=Date.now()+150000;
+  const follow=async()=>{
+    if(document.hidden||tab!=='tasks'||busy||editId||draftChanged)return;
+    await reload();
+    if(checkPending&&Date.now()<until)watchTimer=setTimeout(follow,4000);
+  };
+  watchTimer=setTimeout(follow,1800);
+};
 async function showTab(){
- const route=location.hash.slice(1);tab=['calendar','sync'].includes(route)?route:'tasks';
+ if(batchMode)setBatch('');
+ const route=location.hash.slice(1);tab=route==='calendar-local'?'calendar':['calendar','sync'].includes(route)?route:'tasks';
  document.querySelectorAll('.tabs a').forEach(a=>{if(a.hash==='#'+tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
- el('sync-panel').hidden=tab!=='sync';const graph=tab==='calendar'&&serviceConfig?.calendar==='outlook';
+ el('sync-panel').hidden=tab!=='sync';const graph=tab==='calendar'&&route!=='calendar-local'&&serviceConfig?.calendar==='outlook';
+ el('calendar-view-link').hidden=!graph||!allItems.some(i=>i.kind==='calendar'&&(!i.linked||i.caldav||i.calendar_active===false));
  el('items-panel').hidden=tab==='sync'||graph;el('graph-panel').hidden=!graph;
  el('status').textContent='';el('list-title').textContent=tab==='calendar'?'日程列表':'待办列表';
  resetEditor();render(allItems,foldCutoff);
  try{if(graph){const key=graphKey;graphKey='';await graphCalendar.open(key)}
-     else if(tab==='sync'){await readServices();if(serviceConfig.calendar==='outlook')await graphCalendar.open()}
+     else if(tab==='sync'){await readServices();if(serviceConfig.calendar==='outlook')await refreshOutlook(true)}
      else await load()}
  catch(e){el('status').textContent=e.message}
 }

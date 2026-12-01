@@ -334,9 +334,10 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
         const std::string label = section_label(i);
         const int x = 8 + i * tab_w;
         const bool active = i == current_section_pos;
-        if (active) DrawRect(fb, width, {x + 2, kTabsTop + 3, tab_w - 4, kTabsH - 6}, BLACK);
+        if (active && tabs_focused) DrawRect(fb, width, {x + 2, kTabsTop + 3, tab_w - 4, kTabsH - 6}, BLACK);
+        if (active && !tabs_focused) DrawRect(fb, width, {x + 5, kTabsTop + kTabsH - 4, tab_w - 10, 3}, RED);
         PixText(fb, width, height, x + (tab_w - PixWidth(label)) / 2, kTabsTop + 7, label,
-                active ? YELLOW : BLACK);
+                active && tabs_focused ? YELLOW : BLACK);
     }
 
     const int section_start = section_indices[current_section_pos] + 1;

@@ -250,6 +250,7 @@ void TestSettings() {
     voice::ProviderConfig c;
     std::string error;
     assert(voice::ValidateProviderConfig(c, error));
+    assert(c.Endpoint(voice::VoiceApi::Speech) == "https://api.deepseek.com/v1/tools/tts");
     c.chat_base = "https://api.example.org:9443/openai/v1";
     c.audio_key = "key1";
     c.chat_key = "key2";
@@ -262,6 +263,22 @@ void TestSettings() {
         c.chat_base = url;
         assert(!voice::ValidateProviderConfig(c, error));
     }
+    c.full_urls = true;
+    c.audio_base = "https://speech.example.org:443/proxy/asr?version=v2";
+    c.tts_url = "https://tts.example.org/api:synthesize?lang=zh%2DCN";
+    c.chat_base = "https://ai.example.org/custom/completion?deployment=bus%2Fv2&v=3";
+    c.tts_key = "tts-only";
+    assert(voice::ValidateProviderConfig(c, error));
+    assert(c.Endpoint(voice::VoiceApi::Chat) == c.chat_base && c.Endpoint(voice::VoiceApi::Speech) == c.tts_url);
+    assert(c.Endpoint(voice::VoiceApi::Transcribe) == c.audio_base && c.SpeechKey() == c.tts_key);
+    c.tts_url = "https://SPEECH.example.org/read";
+    assert(c.SpeechKey() == c.audio_key);
+    for (const auto* invalid : {"https://bad@host.test/x", "https://host.test/x#fragment", "https://host.test/p?bad=%X1", "https://host.test/x y"}) {
+        c.chat_base = invalid;
+        assert(!voice::ValidateProviderConfig(c,error));
+    }
+    c.full_urls = false;
+    c.tts_key.clear();
     c.allow_lan_mock = true;
     c.audio_base = c.chat_base = "http://192.168.1.18:8765";
     assert(!voice::ValidateProviderConfig(c, error));

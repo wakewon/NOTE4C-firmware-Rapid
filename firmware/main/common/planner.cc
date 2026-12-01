@@ -29,6 +29,19 @@ int Today() {
     return (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
 }
 
+int LocalMinute() {
+    const time_t now = time(nullptr);
+    struct tm local{};
+    return localtime_r(&now, &local) ? local.tm_hour * 60 + local.tm_min : 0;
+}
+
+bool CalendarEnded(const Task& t, int today, int minute) {
+    if (!today || t.undated || !t.date) return false;
+    if (!t.end_date && t.minutes < 0) return t.date < today;
+    const int end = t.end_date ? t.end_date : t.date;
+    return end < today || (end == today && (t.end_date ? t.end_minutes : t.minutes) <= minute);
+}
+
 int DaysInMonth(int year_value, int month_value) {
     if (year_value < 1 || year_value > 9999 || month_value < 1 || month_value > 12) return 0;
     return unsigned((year{year_value} / unsigned(month_value) / last).day());
@@ -37,6 +50,10 @@ int DaysInMonth(int year_value, int month_value) {
 int Weekday(int date) {
     if (!ValidDate(date)) return -1;
     return int(weekday{sys_days{Unpack(date)}}.iso_encoding()) - 1;
+}
+
+int DaysBetween(int from, int to) {
+    return (sys_days{Unpack(to)} - sys_days{Unpack(from)}).count();
 }
 
 int AddDays(int date, int offset) {
@@ -71,12 +88,14 @@ std::string DisplayTitle(std::string s) {
 }
 
 bool NeedsCalendar(const Task& t) {
-    return !t.undated &&
+    return agenda::calendar_scope != agenda::kNoService && !t.undated &&
            (t.kind == ItemKind::Calendar || t.minutes < 0 || (t.end_date && agenda::mirror_intervals.load()));
 }
 
 bool Overdue(const Task& t, int today, int minute) {
-    if (t.kind != ItemKind::Todo || t.done || t.undated || !ValidDate(today)) return false;
+    if (t.done || t.undated || !ValidDate(today)) return false;
+    if (t.kind == ItemKind::Calendar) return CalendarEnded(t, today, minute);
+    if (t.kind != ItemKind::Todo) return false;
     if (t.end_date) return t.end_date < today || (t.end_date == today && t.end_minutes <= minute);
     return t.date < today || (t.date == today && t.minutes >= 0 && t.minutes < minute);
 }
@@ -88,8 +107,10 @@ bool RouteNew(Task &t, const std::string &type) {
     t.kind = calendar ? ItemKind::Calendar : ItemKind::Todo;
     t.task_scope = agenda::reminder_scope.load();
     t.cal_scope = agenda::calendar_scope.load();
-    t.delivery = Delivery::Create;
-    t.calendar = NeedsCalendar(t) ? CalendarLink::Create : CalendarLink::None;
+    t.delivery = t.task_scope == agenda::kNoService ? Delivery::Local : Delivery::Create;
+    const bool historical = !calendar && CalendarEnded(t, Today(), LocalMinute()) && !agenda::push_ended;
+    if (t.done && !agenda::push_completed) t.delivery = Delivery::Local;
+    t.calendar = NeedsCalendar(t) && !historical ? CalendarLink::Create : CalendarLink::None;
     return ValidTask(t);
 }
 

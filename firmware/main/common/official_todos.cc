@@ -70,6 +70,14 @@ void ReadSpan(const std::string& description, Task& t) {
         }
     }
 }
+// Zectrix has no conditional update. Keep a local fingerprint for each independently editable field.
+std::string Fingerprint(std::string_view value) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : value) h = (h ^ c) * 1099511628211ULL;
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    return hex;
+}
 bool Parse(const cJSON *row, int today, Task &t) {
     const auto *id = Field(row, "id");
     const auto *done = Field(row, "completed");
@@ -112,6 +120,11 @@ bool Parse(const cJSON *row, int today, Task &t) {
         if (t.undated) t.date = t.completed_date;
     }
     ReadSpan(Text(row, "description"), t);
+    const auto* updated = Field(row, "updateDate");
+    const auto stamp = cJSON_IsNumber(updated) ? std::to_string(updated->valuedouble) : Text(row, "updateDate");
+    t.remote_version = Fingerprint(Text(row, "title")) + Fingerprint(date + "|" + time + "|" +
+                       std::to_string(t.end_date) + "|" + std::to_string(t.end_minutes)) +
+                       (t.done ? "1" : "0") + Fingerprint(stamp + "|" + Text(row, "description"));
     t.delivery = Delivery::Clean;
     return planner::ValidTask(t);
 }
@@ -264,7 +277,7 @@ bool Synchronize(const std::string &device, const std::string &installation, int
     int writes = 0;
     bool ambiguous = false, missing = false;
     for (auto t : local) {
-        if (t.delivery == Delivery::Local || t.delivery == Delivery::Clean) continue;
+        if (t.delivery == Delivery::Local || t.delivery == Delivery::Clean || agenda::DeferredMigration(t)) continue;
         if (writes >= 4) {
             message = "官方待办继续同步";
             return true;
@@ -315,11 +328,14 @@ bool Synchronize(const std::string &device, const std::string &installation, int
             found = std::find_if(remote.begin(), remote.end(), [&](const Task& r) { return matches(r, tag); });
         const auto path = "/todos/" + std::to_string(found == remote.end() ? t.cloud_id : found->cloud_id);
         if (t.delivery == Delivery::Remove) {
-            if (t.auto_purge && found != remote.end() &&
-                (!found->done || found->title != t.title || found->minutes != t.minutes ||
-                 (!t.undated && found->date != t.date))) {
-                planner::CancelPurge(t);
-                message = "清理冲突，已保留云端待办";
+            if (found != remote.end() &&
+                ((t.auto_purge && !found->done) ||
+                 (t.cloud_id && (found->done != t.done || found->title != t.title || found->minutes != t.minutes ||
+                   t.undated != found->undated || (!t.undated && found->date != t.date) ||
+                   (!t.remote_version.empty() && found->remote_version != t.remote_version))))) {
+                if (t.auto_purge) planner::CancelPurge(t);
+                else if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, {}, found->remote_version)) return false;
+                message = "删除前云端待办已变化，已保留";
                 return false;
             }
             if (found != remote.end() && !Result(req("DELETE", path, {}))) return false;
@@ -336,16 +352,39 @@ bool Synchronize(const std::string &device, const std::string &installation, int
             const bool write_span = (t.calendar != planner::CalendarLink::None ||
                                      t.end_date != found->end_date || t.end_minutes != found->end_minutes) &&
                                     (t.changes & planner::kScheduleMask);
-            if (rename || schedule || write_span || has_receipt(*found, tag)) {
+            if (t.remote_version.size() == found->remote_version.size() && t.remote_version.size() >= 32 &&
+                ((rename && t.remote_version.compare(0, 16, found->remote_version, 0, 16) != 0) ||
+                 ((schedule || (write_span && (t.end_date != found->end_date || t.end_minutes != found->end_minutes))) &&
+                  t.remote_version.compare(16, 16, found->remote_version, 16, 16) != 0))) {
+                message = "两端修改了同一字段，已保留两端待办";
+                return false;
+            }
+            const bool details = rename || schedule || write_span || has_receipt(*found, tag);
+            if (details) {
                 const auto note = descriptions.find(t.cloud_id);
                 auto body = Payload(t, {}, rename ? t.title : "", schedule || write_span,
                                     note == descriptions.end() ? "" : std::string(note->second), &*found, tag);
                 if (body.empty() || !Result(req("PUT", path, body))) return false;
             }
-            if ((t.changes & planner::kDoneChanged) && t.done != found->done &&
-                !Result(req("PUT", path + "/complete", {})))
-                return false;
-            if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id)) return false;
+            const bool toggle = (t.changes & planner::kDoneChanged) && t.done != found->done;
+            if (toggle && !Result(req("PUT", path + "/complete", {}))) return false;
+            auto version = found->remote_version;
+            if (details || toggle) {
+                auto verified = Result(req("GET", "/todos?deviceId=" + encoded, {}));
+                const auto* items = Field(verified.get(), "data");
+                if (!cJSON_IsArray(items)) return false;
+                version.clear();
+                for (auto* item = items->child; item; item = item->next) {
+                    const auto* id = Field(item, "id");
+                    if (!cJSON_IsNumber(id) || id->valuedouble != t.cloud_id) continue;
+                    Task stored;
+                    if (!SameDevice(Text(item, "deviceId"), device) || !Parse(item, today, stored)) return false;
+                    version = stored.remote_version;
+                    break;
+                }
+                if (version.empty()) return false;
+            }
+            if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, {}, version)) return false;
         }
         ++writes;
     }

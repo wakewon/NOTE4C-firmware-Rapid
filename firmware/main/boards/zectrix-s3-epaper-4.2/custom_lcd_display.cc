@@ -464,6 +464,16 @@ bool CustomLcdDisplay::FramebufferDiffersFromLastRefresh(uint32_t timeout_ms) {
 
 // Compare the actual completed glass image with the requested image. A pending
 // idle colour recovery alone does not hide a menu which is already readable.
+bool CustomLcdDisplay::FrameWaitingToStart(int64_t input_us) {
+    if (!IsRefreshPending()) return false;
+    if (!LockFramebuffer(10)) return false;
+    const auto* last = sending_frame_ ? tx_buf : prev_buffer;
+    const bool waiting = last_snapshot_us_ < input_us && buffer && ((!sending_frame_ && !prev_buffer_synced) || !last ||
+                         memcmp(buffer, last, lcd_spi_data.buffer_len) != 0);
+    UnlockFramebuffer();
+    return waiting;
+}
+
 bool CustomLcdDisplay::FrameWasVisibleAt(int64_t release_us) {
     if (!LockFramebuffer(10)) return false;
     const auto n = lcd_spi_data.buffer_len;
@@ -881,6 +891,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         menu_entry = menu_preflash_requested_;
         menu_preflash_requested_ = false;
         sending_frame_ = true;
+        last_snapshot_us_ = esp_timer_get_time();
         memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
         xSemaphoreGive(dirty_mutex);
         last_sample_tick = xTaskGetTickCount();

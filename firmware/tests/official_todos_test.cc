@@ -161,6 +161,18 @@ int main(int argc, char **argv) {
     span.end_minutes = 780;
     assert(ChangeTask(Operation::Edit, span, Revision()) == Result::Saved && sync());
     assert(description == "用户备注\n2026-12-04 10:00 – 2026-12-04 13:00");
+    // A queued deletion must not discard an edit made on the phone after the last sync.
+    assert(ChangeTask(Operation::Remove, task, Revision()) == Result::Saved);
+    remote = "phone edit during delete";
+    assert(!sync() && !remote.empty());
+    assert(sync() && rows()[1].title == remote);
+    auto offline = rows()[1];
+    offline.title = "offline rename";
+    assert(ChangeTask(Operation::Edit, offline, Revision()) == Result::Saved);
+    remote = "second phone rename";
+    assert(!sync() && remote == "second phone rename" && rows()[1].title == "offline rename");
+    offline.title = remote; // Accept the remote title and reconcile the pending edit.
+    assert(ChangeTask(Operation::Edit, offline, Revision()) == Result::Saved && sync());
     assert(ChangeTask(Operation::Remove, task, Revision()) == Result::Saved);
     assert(sync() && remote.empty() && rows().size() == 1 && rows()[0].delivery == Delivery::Local);
     Task calendar{0, 20261202, 600, "meeting", false, 0, 20261202, 630};
@@ -221,6 +233,37 @@ int main(int argc, char **argv) {
     assert(retained != records.end() && retained->done && retained->calendar == CalendarLink::None &&
            retained->delivery == Delivery::Create && !retained->outside_calendar);
 
+    Task imported{0, 20261212, 600, "subscription policy", false, 0, 20261212, 645};
+    imported.kind = ItemKind::Calendar;
+    imported.event_key = "subscription-policy-event";
+    auto project = [&] { assert(ReconcileCalendar({imported}, 0, 0, true, true)); };
+    auto eventRow = [&] {
+        const auto all = rows();
+        auto it = std::find_if(all.begin(), all.end(), [&](const Task& t) { return t.event_key == imported.event_key; });
+        assert(it != all.end());
+        return *it;
+    };
+    project();
+    assert(CheckCalendarEvent(imported, true, Revision()));
+    project();
+    assert(eventRow().done && eventRow().delivery == Delivery::Local);
+    assert(SetDone(eventRow().id, false) && eventRow().delivery == Delivery::Local);
+    imported.delivery = Delivery::Create;
+    project();
+    assert(eventRow().delivery == Delivery::Create);
+    assert(StoreSyncResult(eventRow(), Delivery::Clean, 933, "standalone", "v1"));
+    imported.delivery = Delivery::Local;
+    project();
+    assert(!eventRow().cloud_id && eventRow().delivery == Delivery::Local);
+    assert(SetDone(eventRow().id, true));
+    auto after = rows();
+    assert(std::any_of(after.begin(), after.end(), [](const Task& t) {
+        return t.cloud_id == 933 && !t.done && t.calendar == CalendarLink::None && t.delivery == Delivery::Clean;
+    }));
+    imported.kind = ItemKind::Holiday; project();
+    assert(eventRow().outside_calendar);
+    imported.kind = ItemKind::Calendar; imported.delivery = Delivery::Create; project();
+    assert(eventRow().cloud_id == 933 && eventRow().delivery == Delivery::Clean && !eventRow().done);
     assert(chdir("/") == 0);
     std::filesystem::remove_all(temp);
     puts("Official sync, recovery and calendar reminder checks passed.");

@@ -42,12 +42,21 @@ std::mutex mutex;
 std::string client_id, refresh, message;
 std::string session_access;
 int64_t access_until = 0;
-std::string verification_site = "www.microsoft.com/link";
+std::string verification_uri;
+bool login_active = false, audit_requested = false;
 Events cached;
+std::vector<std::string> legacy_keys;
+RTC_DATA_ATTR FetchReport last_report{};
+RTC_DATA_ATTR uint32_t history_cursor=0;
+RTC_DATA_ATTR bool last_sync_failed = false;
 Subscriptions subscriptions;
-std::atomic<bool> needs_station{false};
 std::string last_command, last_job, write_state, written_id;
-Mutation pending_write;
+Outbox outbox;
+std::string active_job;
+uint32_t subscription_generation = 0;
+bool QueueDue() {
+    return std::any_of(outbox.begin(),outbox.end(),[](const auto& e){return e.issue.empty();});
+}
 int active_slot = -1;
 bool loaded = false;
 std::atomic<bool> running{false};
@@ -55,6 +64,13 @@ std::atomic<uint32_t> revision{0};
 int64_t requested_until = 0;
 // Civil epoch survives deep sleep. Cap the comparison if SNTP corrects the RTC.
 RTC_DATA_ATTR int64_t retry_after = 0;
+RTC_DATA_ATTR agenda::SyncBackoff backoff{};
+RTC_DATA_ATTR int64_t throttle_until = 0;
+RTC_DATA_ATTR char last_failure[144]{};
+
+bool CalendarDue(int64_t now) {
+    return now >= throttle_until && backoff.Due(now, retry_after, agenda::calendar_interval);
+}
 
 struct Nvs {
     nvs_handle_t h = 0;
@@ -64,39 +80,60 @@ struct Nvs {
     }
 };
 
-bool LoadCache() {
-    if (loaded || active_slot < 0) return true;
-    if (!esp_spiffs_mounted("assets")) return false;
-    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(kFiles[active_slot], "rb"), fclose);
+bool ReadSnapshot(int slot, std::string& data) {
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(kFiles[slot], "rb"), fclose);
     if (!file || fseek(file.get(), 0, SEEK_END)) return false;
     long size = ftell(file.get());
     if (size < 2 || size > 512 * 1024 || fseek(file.get(), 0, SEEK_SET)) return false;
-    std::string data(size, '\0');
-    if (fread(data.data(), 1, size, file.get()) != size_t(size)) return false;
+    data.resize(size);
+    return fread(data.data(), 1, size, file.get()) == size_t(size);
+}
+bool LoadCache() {
+    if (loaded || active_slot < 0) return true;
+    if (!esp_spiffs_mounted("assets")) return false;
+    std::string data;
+    if (!ReadSnapshot(active_slot, data)) return false;
     const auto split = data.find('\n');
     Subscriptions saved;
     if (split != data.npos && !DecodeSubscriptions(data.substr(0, split), saved)) return false;
-    loaded = Decode(split == data.npos ? data : data.substr(split + 1), cached);
+    const auto second = split == data.npos ? data.npos : data.find('\n', split + 1);
+    Outbox restored;
+    if (second != data.npos && !DecodeOutbox(data.substr(split + 1, second - split - 1), restored)) return false;
+    loaded = Decode(split == data.npos ? data : data.substr((second == data.npos ? split : second) + 1), cached);
+    if (loaded) outbox = std::move(restored);
     if (loaded) {
-        for (auto &source : saved.sources)
+        for (auto& source : saved.sources)
             if (source.role == 2) source.role = 1;
-        for (auto &event : cached) {
+        for (auto& event : cached) {
             event.labels.clear();
             event.done = false;
             event.completed_date = 0;
         }
         subscriptions = std::move(saved);
+        // Older firmware dropped finished appointments on the next fetch. An ID from
+        // the previous generation is only a hint: Graph must return it again.
+        if (second == data.npos && ReadSnapshot(1 - active_slot, data)) {
+            Events prior;
+            const auto pos = data.rfind('\n');
+            if (Decode(pos == data.npos ? data : data.substr(pos + 1), prior))
+                for (auto& e : prior)
+                    if (!e.done && !e.holiday && !e.reference) legacy_keys.push_back(std::move(e.key));
+        }
     }
     return loaded;
 }
 
-bool InstallLocked(Events next, Subscriptions prefs) {
-    if (LoadCache() && active_slot >= 0 && next == cached && subscriptions == prefs) return true;
+bool InstallLocked(Events next, Subscriptions prefs, Outbox* changed = nullptr) {
+    if (!LoadCache()) return false;
+    if (!changed && active_slot >= 0 && next == cached && subscriptions == prefs) return true;
     auto data = Encode(next);
     if (data.empty() || !esp_spiffs_mounted("assets")) return false;
     const auto meta = EncodeSubscriptions(prefs);
     if (meta.empty()) return false;
-    data = meta + "\n" + data;
+    const auto journal = EncodeOutbox(changed ? *changed : outbox);
+    if (journal.empty()) return false;
+    data = meta + "\n" + journal + "\n" + data;
+    if (data.size() > 512 * 1024) return false;
     int slot = active_slot == 0 ? 1 : 0;
     FILE* f = fopen(kFiles[slot], "wb");
     if (!f) return false;
@@ -106,6 +143,7 @@ bool InstallLocked(Events next, Subscriptions prefs) {
     Nvs store(NVS_READWRITE);
     if (!store.h || nvs_set_u8(store.h, "slot", slot) || nvs_commit(store.h)) return false;
     active_slot = slot;
+    if (changed) outbox = std::move(*changed);
     cached = std::move(next);
     subscriptions = std::move(prefs);
     loaded = true;
@@ -259,7 +297,7 @@ bool Login(std::string& access, std::string& error) {
     }
     {
         std::lock_guard lock(mutex);
-        verification_site = uri.substr(8);
+        verification_uri = uri;
         message = "登录码 " + user;
     }
     int delay = std::clamp(Seconds(flow.get(), "interval"), 1, 60);
@@ -313,28 +351,57 @@ class GraphReader {
     ~GraphReader() {
         if (client_) esp_http_client_cleanup(client_);
     }
-    Response Read(const std::string& url, const std::string& zone) {
+    std::string failure;
+    int retry_seconds = 0;
+    Response Read(const std::string& url, const std::string& zone, int64_t deadline) {
+        failure.clear();
         if (!client_ || !url.starts_with("https://graph.microsoft.com/v1.0/") ||
             esp_http_client_set_url(client_, url.c_str()) ||
             esp_http_client_set_header(client_, "Prefer", ("outlook.timezone=\"" + zone + "\"").c_str()))
             return {};
-        for (int i = 0; i < 2; ++i) {
+        bool retrying = false;
+        for (;;) {
+            const auto remaining = (deadline - esp_timer_get_time()) / 1000;
+            if (remaining <= 0) { failure = "日历读取超时"; return {}; }
+            esp_http_client_set_timeout_ms(client_, static_cast<int>(std::min<int64_t>(retrying ? 20000 : 12000, remaining)));
             data_.clear();
             overflow_ = false;
-            if (esp_http_client_perform(client_) == ESP_OK && !overflow_ &&
-                esp_http_client_is_complete_data_received(client_)) {
-                const auto status = esp_http_client_get_status_code(client_);
-                if (i || (status != 502 && status != 503 && status != 504)) return {status, std::move(data_)};
-            }
+            const auto err = esp_http_client_perform(client_);
+            const bool complete = err == ESP_OK && esp_http_client_is_complete_data_received(client_);
+            const int status = esp_http_client_get_status_code(client_);
+            if (overflow_) failure = "日历单页超过容量";
+            else if (err == ESP_ERR_HTTP_CONNECT) failure = "无法连接日历服务";
+            else if (err == ESP_ERR_HTTP_EAGAIN) failure = "日历响应超时";
+            else if (err == ESP_ERR_HTTP_READ_TIMEOUT || err == ESP_ERR_TIMEOUT) failure = "日历读取超时";
+            else if (!complete) failure = "日历连接中断或响应不完整";
+            const bool temporary = !complete || status == 502 || status == 503 || status == 504;
+            if (complete && !overflow_ && (!temporary || !retry_available_ || retry_seconds))
+                return {status, std::move(data_)};
+            const char* stage = url.find("/calendarView?") != std::string::npos ? "events" :
+                                url.find("/calendars?") != std::string::npos ? "directory" : "event";
+            printf("Graph GET failed stage=%s err=%d http=%d complete=%d overflow=%d bytes=%u\n",
+                   stage, int(err), status, complete, overflow_, unsigned(data_.size()));
             esp_http_client_close(client_);
-            if (overflow_) break;
-            if (!i) vTaskDelay(pdMS_TO_TICKS(1000));
+            if (overflow_ || !retry_available_ || retry_seconds || deadline - esp_timer_get_time() < 2 * kSecond) {
+                if (complete && !overflow_) return {status, std::move(data_)};
+                return {};
+            }
+            retry_available_ = false; // One reconnect for the entire calendar snapshot.
+            retrying = true;
+            vTaskDelay(pdMS_TO_TICKS(750));
+            failure.clear();
         }
-        return {};
     }
 
    private:
     static esp_err_t OnEvent(esp_http_client_event_t* event) {
+        if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+            !strcasecmp(event->header_key, "Retry-After")) {
+            char* end = nullptr;
+            const long seconds = strtol(event->header_value, &end, 10);
+            if (end != event->header_value && !*end && seconds > 0)
+                static_cast<GraphReader*>(event->user_data)->retry_seconds = std::min<long>(seconds, INT32_MAX);
+        }
         if (event->event_id == HTTP_EVENT_ON_DATA) {
             auto& self = *static_cast<GraphReader*>(event->user_data);
             if (event->data_len < 0 || self.data_.size() + event->data_len > 96 * 1024)
@@ -346,8 +413,12 @@ class GraphReader {
     }
     esp_http_client_handle_t client_{};
     std::string data_;
-    bool overflow_ = false;
+    bool overflow_ = false, retry_available_ = true;
 };
+
+bool WritableDestination(const Source& s) {
+    return s.primary && (s.role == 1 || s.role == 4) && s.writable;
+}
 
 void Worker(void* arg) {
     // Mutations of the client ID and removal are excluded while running.
@@ -366,66 +437,261 @@ void Worker(void* arg) {
     } else if (manual)
         Login(access, error);
     Mutation edit;
+    uint32_t generation;
+    bool audit = false;
     Subscriptions prefs;
     {
         std::lock_guard lock(mutex);
         if (!LoadCache()) error = "日历缓存无法读取";
         prefs = subscriptions;
-        edit = std::move(pending_write);
-        pending_write = {};
+        audit = audit_requested;
+        audit_requested = false;
+        generation = subscription_generation;
+        if (!audit) {
+            auto it = std::find_if(outbox.begin(), outbox.end(),
+                                   [](const auto& e) { return !e.confirmed && e.issue.empty(); });
+            if (it != outbox.end() && error.empty()) {
+                edit = it->change;
+                if (!it->attempted) {
+                    auto next = outbox;
+                    next[static_cast<size_t>(it - outbox.begin())].attempted = true;
+                    if (!InstallLocked(cached, subscriptions, &next)) error = "未能保存日历发送状态";
+                }
+                if (error.empty()) active_job = edit.job;
+            }
+        }
     }
-    const bool fetch_only = edit.op == "sync" || edit.op == "subscriptions";
-    if (edit.op == "subscriptions" && !SelectSubscriptions(edit.payload, prefs))
-        error = "订阅目录已变化，请刷新";
+    if (access.empty() && error.empty()) error = "缺少日历访问凭据";
     bool wrote = false;
-    if (!edit.op.empty() && !fetch_only && error.empty() && !access.empty()) {
-        const auto method = edit.op == "create"                           ? HTTP_METHOD_POST
+    if (!edit.op.empty() && error.empty() && !access.empty()) {
+        const auto method = edit.op == "create"   ? HTTP_METHOD_POST
                             : edit.op == "update" ? HTTP_METHOD_PATCH
-                                                                          : HTTP_METHOD_DELETE;
-        const auto r =
-            Http(EventUrl(edit.key, edit.calendar), edit.payload, access, "UTC", method, edit.etag);
+                                                  : HTTP_METHOD_DELETE;
+        const auto r = Http(EventUrl(edit.key, edit.calendar), edit.payload, access, "UTC", method, edit.etag);
         wrote = r.status == (edit.op == "create" ? 201 : edit.op == "delete" ? 204 : 200);
-        if (wrote && edit.op == "delete" && !planner::CalendarDeleted(edit.key)) error = "清单删除待核对";
-        if (wrote && edit.op == "create") {
-            Json saved(cJSON_Parse(r.body.c_str()), cJSON_Delete);
-            std::lock_guard lock(mutex);
-            written_id = Field(saved.get(), "id");
-        }
+        if (edit.op == "delete" && (r.status == 404 || r.status == 410)) wrote = true;
         if (r.status == 401) access_until = 0;
-        if (!wrote) {
-            if (!r.status)
-                error = "结果待确认，请刷新核对";
-            else if (r.status == 412 || r.status == 404)
-                error = "云端日程已更改，请刷新";
-            else
-                error = "写入失败 HTTP " + std::to_string(r.status);
-        }
+        const bool permanent =
+            r.status >= 400 && r.status < 500 && r.status != 401 && r.status != 408 && r.status != 429;
+        if (wrote || permanent) {
+            std::lock_guard lock(mutex);
+            auto next = outbox;
+            auto it =
+                std::find_if(next.begin(), next.end(), [&](const auto& e) { return e.change.job == edit.job; });
+            if (it != next.end()) {
+                it->confirmed = wrote;
+                if (wrote && edit.op == "create") {
+                    Json saved(cJSON_Parse(r.body.c_str()), cJSON_Delete);
+                    it->cloud_key = Field(saved.get(), "id");
+                    if (it->cloud_key.empty()) {
+                        it->confirmed = false;
+                        error = "云端未返回日程编号，等待核对";
+                    }
+                } else if (!wrote) {
+                    it->issue = r.status == 412 || r.status == 404
+                                    ? "云端日程已更改，请核对"
+                                    : "Outlook 未接受此项 HTTP " + std::to_string(r.status);
+                }
+                if (!InstallLocked(cached, subscriptions, &next)) error = "日历回执未能保存";
+            }
+        } else
+            error = r.status ? "日历写入待重试 HTTP " + std::to_string(r.status) : "日历写入未获响应，设备会再试";
     }
-    bool needs_directory = false, missing_destination = false;
+    bool missing_destination = false;
+    int service_delay = 0;
     std::vector<planner::Task> drafts;
     size_t delivered = 0;
-    if (error.empty() && !access.empty() && (edit.op.empty() || edit.op == "sync") &&
-        planner::ReadSyncRows(drafts)) {
+    const int64_t deadline = esp_timer_get_time() + 100 * kSecond;
+    if (error.empty() && !access.empty()) {
+        SetStatus("同步中");
+        const auto now = time(nullptr);
+        struct tm t{};
+        localtime_r(&now, &t);
+        Events events;
+        GraphReader reader(access);
+        auto get = [&](const std::string& url, const std::string& zone) -> std::string {
+            if (esp_timer_get_time() >= deadline) {
+                error = "同步超时";
+                return {};
+            }
+            auto r = reader.Read(url, zone, deadline);
+            service_delay = reader.retry_seconds;
+            if (r.status == 200) return std::move(r.body);
+            if ((r.status == 404 || r.status == 410) && url.find("/events/") != std::string::npos &&
+                url.find("?$select=id,subject,") != std::string::npos)
+                return R"({"isCancelled":true})";
+            if (r.status == 401) access_until = 0;
+            error = r.status == 429          ? "日历服务限流"
+                    : r.status               ? "日历服务 HTTP " + std::to_string(r.status)
+                    : reader.failure.empty() ? "日历请求未能启动"
+                                             : reader.failure;
+            return {};
+        };
+        // Fetch without the store lock. The generation check below preserves subscriptions edited during the request.
+        FetchReport report;
+        Events tracked;
+        if (!audit) {
+            std::lock_guard lock(mutex);
+            for (const auto& e : cached)
+                if (!e.reference && !e.holiday && !planner::HiddenCalendar(e.key)) tracked.push_back(e);
+            for (const auto& q : outbox) {
+                if (q.change.op != "create" || !q.confirmed || q.cloud_key.empty()) continue;
+                auto e = q.preview;
+                e.key = q.cloud_key;
+                e.awaiting_readback = true;
+                e.source = q.change.calendar;
+                if (e.source.empty()) {
+                    const auto dest = std::find_if(prefs.sources.begin(),prefs.sources.end(),[](const auto& c){return c.primary;});
+                    if (dest != prefs.sources.end()) e.source=dest->id;
+                }
+                tracked.push_back(std::move(e));
+            }
+            for (const auto& key : legacy_keys) {
+                Event e;
+                e.key = key;
+                tracked.push_back(std::move(e));
+            }
+            // Keep bindings from an older version even when its view already hid the row.
+            std::vector<planner::Task> rows;
+            if (planner::ReadSyncRows(rows)) {
+                for (const auto& t : rows) {
+                    if (t.cal_scope || t.calendar != planner::CalendarLink::Linked || t.event_key.empty() ||
+                        t.kind == planner::ItemKind::Holiday || t.auto_purge ||
+                        agenda::Expired(t, planner::Today()) ||
+                        std::any_of(tracked.begin(), tracked.end(),
+                                    [&](const auto& e) { return e.key == t.event_key; }))
+                        continue;
+                    Event e;
+                    e.key = t.event_key;
+                    tracked.push_back(std::move(e));
+                }
+            }
+        }
+        if (audit) {
+            // Read the complementary calendars without publishing a snapshot or processing drafts.
+            prefs.months = 1;
+            prefs.days = 0;
+            prefs.chosen = true;
+            for (auto& source : prefs.sources) source.role = source.role ? 0 : 1;
+            auto count = [](const Source& source, int items) {
+                // A physical diagnostic prints calendar names and counts only.
+                const auto name = planner::DisplayTitle(source.name);
+                printf("Calendar audit source: %d %s\n", items, name.c_str());
+            };
+            if (Fetch(get, planner::Today(), events, error, &prefs, time_zone::OffsetMinutes(),
+                      planner::LocalMinute(), &report, count))
+                printf("Calendar audit: %d %d calendars=%d selected=%d received=%d kept=%d\n", report.first,
+                       report.until, report.calendars, report.subscribed, report.returned, report.kept);
+        } else if (Fetch(get, (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday, events, error, &prefs,
+                         time_zone::OffsetMinutes(), t.tm_hour * 60 + t.tm_min, &report, {}, tracked,
+                         history_cursor)) {
+            std::vector<planner::Task> bindings;
+            if (!planner::ReadSyncRows(bindings)) error = "日程关联读取失败";
+            for (const auto& bound : bindings) {
+                if (esp_timer_get_time() >= deadline) break;
+                if (bound.cal_scope || bound.calendar != planner::CalendarLink::Linked ||
+                    bound.event_key.empty() || !bound.cloud_id ||
+                    std::any_of(events.begin(), events.end(),
+                                [&](const auto& e) { return e.key == bound.event_key; }))
+                    continue;
+                auto lookup = reader.Read(EventUrl(bound.event_key) + "?$select=id", "UTC", deadline);
+                if (lookup.status != 200 && lookup.status != 404 && lookup.status != 410) {
+                    service_delay = reader.retry_seconds;
+                    error = lookup.status ? "日历关联查询 HTTP " + std::to_string(lookup.status) : reader.failure;
+                    if (error.empty()) error = "日历关联查询失败";
+                    break;
+                }
+                if ((lookup.status == 404 || lookup.status == 410) && !planner::CalendarDeleted(bound.event_key)) {
+                    error = "日历删除状态待核对";
+                    break;
+                }
+            }
+            std::lock_guard lock(mutex);
+            const bool current_selection = generation == subscription_generation;
+            if (current_selection && error.empty()) {
+                auto remaining = outbox;
+                for (const auto& q : outbox) {
+                    if (!q.confirmed) continue;
+                    if (q.change.op == "delete" && !planner::CalendarDeleted(q.change.key))
+                        error = "日程本机清理待重试";
+                    if (q.change.op != "create" || !q.preview.done) continue;
+                    auto event = q.preview;
+                    const auto remote = std::find_if(events.begin(), events.end(), [&](const auto& e) {
+                        return e.key == q.cloud_key || e.transaction == q.change.job;
+                    });
+                    if (remote != events.end())
+                        event = *remote;
+                    else
+                        event.key = q.cloud_key;
+                    if (event.reference || event.holiday) continue;
+                    event.done = false;
+                    event.completed_date = 0;
+                    std::vector<planner::Task> projected;
+                    AppendToPlanner({event}, time_zone::OffsetMinutes(), projected);
+                    if (!planner::CheckCalendarEvent(projected.front(), true)) error = "日程完成状态待同步";
+                }
+                std::erase_if(remaining, [](const auto& q) { return q.confirmed; });
+                if (error.empty() && !InstallLocked(std::move(events), prefs,
+                                                    remaining.size() == outbox.size() ? nullptr : &remaining))
+                    error = "日历缓存保存失败";
+            }
+            if (current_selection && error.empty()) {
+                last_report = report;
+                history_cursor += 3;
+                legacy_keys.clear();
+                std::vector<planner::Task> projected, linked;
+                AppendToPlanner(cached, time_zone::OffsetMinutes(), projected);
+                const auto installation = Board::GetInstance().GetUuid();
+                for (auto& t : projected) {
+                    const auto& e = cached[t.id - 1];
+                    t.event_version = e.etag;
+                    if (t.kind == planner::ItemKind::Checklist) continue;
+                    t.id = 0;
+                    if (e.transaction.size() == 32) {
+                        char* end = nullptr;
+                        const auto id = strtoul(e.transaction.c_str() + 24, &end, 16);
+                        if (id && !*end && e.transaction == official::JobId(installation, id)) t.id = id;
+                    }
+                    linked.push_back(std::move(t));
+                }
+                if (!planner::ReconcileCalendar(linked, planner::AddDays(planner::Today(), -8), 0, true, true))
+                    error = "日历清单缓存待重试";
+            }
+        }
+    }
+    if (audit) {
+        std::lock_guard lock(mutex);
+        if (!error.empty()) printf("Calendar audit failed: %s\n", error.c_str());
+        message = error.empty() ? "未订阅日历核对完成" : error;
+        running = false;
+        return;
+    }
+    // Merge a fresh subscription snapshot before publishing migrated drafts.
+    if (error.empty() && !access.empty() && edit.op.empty() && planner::ReadSyncRows(drafts)) {
         for (auto task : drafts) {
             using planner::CalendarLink;
-            if (task.cal_scope) continue;
+            if (task.cal_scope ||
+                (task.calendar != CalendarLink::Create && task.calendar != CalendarLink::Sending &&
+                 task.calendar != CalendarLink::Remove))
+                continue;
+            if (esp_timer_get_time() >= deadline) {
+                if (!delivered) error = "日历处理超时";
+                break;
+            }
             if (task.calendar == CalendarLink::Remove) {
                 if (!agenda::PurgeAllowed(task, planner::Today())) {
                     planner::CancelPurge(task);
                     continue;
                 }
                 if (!planner::CalendarPurgeReady(task)) continue;
-                auto r = Http(EventUrl(task.event_key) + "?$select=id,attendees,isOrganizer,type,changeKey",
-                              {}, access, "UTC");
+                auto r = Http(EventUrl(task.event_key) + "?$select=id,attendees,isOrganizer,type,changeKey", {},
+                              access, "UTC");
                 bool removed = r.status == 404;
                 if (r.status == 200) {
                     Json j(cJSON_Parse(r.body.c_str()), cJSON_Delete);
                     auto attendees = cJSON_GetObjectItemCaseSensitive(j.get(), "attendees");
                     auto etag = Field(j.get(), "@odata.etag");
-                    auto cached_row = std::find_if(cached.begin(), cached.end(),
-                                                   [&](const auto& e) { return e.key == task.event_key; });
-                    const std::string expected =
-                        cached_row == cached.end() ? task.event_version : cached_row->etag;
+                    const auto& expected = task.event_version;
                     if (etag.empty() || etag != expected || Field(j.get(), "type") != "singleInstance" ||
                         !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(j.get(), "isOrganizer")) ||
                         !cJSON_IsArray(attendees) || cJSON_GetArraySize(attendees)) {
@@ -440,17 +706,14 @@ void Worker(void* arg) {
                     error = "日程清理待核对";
                     break;
                 }
+                if (++delivered == 4) break;
                 continue;
             }
-            if (task.calendar != CalendarLink::Create && task.calendar != CalendarLink::Sending)
-                continue;
-            auto dest = std::find_if(prefs.sources.begin(), prefs.sources.end(),
-                                     [](const Source &s) { return s.primary && (s.role == 1 || s.role == 4) && s.writable; });
+            auto dest = std::find_if(prefs.sources.begin(), prefs.sources.end(), WritableDestination);
             if (dest == prefs.sources.end()) {
-                needs_directory = prefs.sources.empty();
-                missing_destination = !needs_directory;
+                missing_destination = true;
                 break;
-            } // Fetch the calendar directory before routing a draft.
+            }  // Fetch the calendar directory before routing a draft.
             const auto job = official::JobId(Board::GetInstance().GetUuid(), task.id);
             const bool all = task.minutes < 0;
             const int end = all && !task.end_date ? planner::AddDays(task.date, 1) : task.end_date;
@@ -459,8 +722,8 @@ void Worker(void* arg) {
                 "{\"op\":\"create\",\"job\":\"" + job + "\",\"type\":" + std::to_string(int(all)) +
                 ",\"start\":" + std::to_string(task.date) + ",\"m\":" + std::to_string(all ? 0 : task.minutes) +
                 ",\"end\":" + std::to_string(end) + ",\"n\":" + std::to_string(all ? 0 : task.end_minutes) +
-                ",\"offset\":" + std::to_string(offset) +
-                ",\"title\":" + voice::contract::JsonString(task.title) + "}";
+                ",\"offset\":" + std::to_string(offset) + ",\"title\":" + voice::contract::JsonString(task.title) +
+                "}";
             Mutation create;
             if (!PrepareMutation(request, {}, offset, create, error)) break;
             if (task.calendar == CalendarLink::Create) {
@@ -476,73 +739,48 @@ void Worker(void* arg) {
                 error = "Outlook 日程待重试";
                 break;
             }
-            Json response(cJSON_Parse(r.body.c_str()),cJSON_Delete);
-            const auto key = Field(response.get(),"id");
-            if (key.empty() || !planner::UpdateCalendarLink(task,CalendarLink::Linked,key)) {
+            Json response(cJSON_Parse(r.body.c_str()), cJSON_Delete);
+            const auto key = Field(response.get(), "id");
+            if (key.empty() || !planner::UpdateCalendarLink(task, CalendarLink::Linked, key)) {
                 error = "日历回执待重试";
                 break;
             }
             if (++delivered == 4) break;
         }
     }
-    if (error.empty() && !access.empty()) {
-        SetStatus("同步中");
-        const auto now = time(nullptr);
-        struct tm t{};
-        localtime_r(&now, &t);
-        Events events;
-        GraphReader reader(access);
-        const int64_t deadline = esp_timer_get_time() + 100 * kSecond;
-        auto get = [&](const std::string& url, const std::string& zone) -> std::string {
-            if (esp_timer_get_time() >= deadline) {
-                error = "同步超时";
-                return {};
-            }
-            auto r = reader.Read(url, zone);
-            if (r.status == 200) return std::move(r.body);
-            if (r.status == 401) access_until = 0;
-            error = r.status ? "日历服务 " + std::to_string(r.status) : "日历网络失败";
-            return {};
-        };
-        // All writers to cached are excluded while this worker is running.
-        if (Fetch(get, (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday, events, error,
-                  &prefs, time_zone::OffsetMinutes(), cached)) {
-            std::lock_guard lock(mutex);
-            if (!InstallLocked(std::move(events), std::move(prefs))) error = "日历缓存保存失败";
-            else {
-                std::vector<planner::Task> projected, linked;
-                AppendToPlanner(cached, time_zone::OffsetMinutes(), projected);
-                const auto installation = Board::GetInstance().GetUuid();
-                for (auto& t : projected) {
-                    const auto& e = cached[t.id - 1];
-                    t.event_version = e.etag;
-                    if (t.kind == planner::ItemKind::Checklist) continue;
-                    t.id = 0;
-                    if (e.transaction.size() == 32) {
-                        char* end = nullptr;
-                        const auto id = strtoul(e.transaction.c_str() + 24, &end, 16);
-                        if (id && !*end && e.transaction == official::JobId(installation, id)) t.id = id;
-                    }
-                    // A newly created event in the device Outlook editor also gets an official checkbox.
-                    if (e.mirror || (wrote && edit.op == "create" && e.key == written_id))
-                        t.delivery = planner::Delivery::Create;
-                    linked.push_back(std::move(t));
-                }
-                if (!planner::ReconcileCalendar(linked, planner::AddDays(planner::Today(), -8)))
-                    error = "日历清单缓存待重试";
-            }
-        }
-    }
     {
         std::lock_guard lock(mutex);
-        retry_after =
-            time(nullptr) + (error.empty() ? ((delivered == 4 || needs_directory) ? 2 : 3600) : 90);
-        message = error.empty() ? "已同步 " + std::to_string(cached.size()) + " 项" : error;
-        if (missing_destination && error.empty()) message = "请订阅可写的默认日历以发送草稿";
-        if (!edit.op.empty()) {
-            write_state = (wrote || (fetch_only && error.empty())) ? "saved" : "failed";
-            if (wrote && !error.empty()) message = "云端已保存，缓存待刷新";
+        last_sync_failed = !error.empty();
+        const auto now = time(nullptr);
+        if (last_sync_failed) {
+            throttle_until = std::max<int64_t>(throttle_until, service_delay ? now + service_delay : 0);
+            retry_after = std::max<int64_t>(throttle_until, backoff.Fail(now));
+            snprintf(last_failure, sizeof(last_failure), "%s", error.c_str());
+        } else {
+            backoff = {};
+            throttle_until = 0;
+            last_failure[0] = 0;
+            retry_after = now + ((delivered || QueueDue() || generation != subscription_generation)
+                                     ? 2
+                                     : agenda::calendar_interval.load() * 60);
         }
+        message = error.empty() ? "已同步 " + std::to_string(cached.size()) + " 项" : error;
+        if (error.empty() && cached.empty())
+            message = !last_report.calendars    ? "账号未返回日历目录"
+                      : !last_report.subscribed ? "未订阅任何日历"
+                      : last_report.returned    ? "范围内无未结束日程"
+                                                : "所选日历在范围内无日程";
+        if (missing_destination && error.empty()) message = "请订阅可写的默认日历以发送草稿";
+        active_job.clear();
+        if (QueueDue())
+            write_state = error.empty() ? "pending" : "deferred";
+        else if (outbox.empty())
+            write_state = error.empty() ? "saved" : "failed";
+        else
+            write_state = "review";
+        ++revision;
+        login_active = false;
+        verification_uri.clear();
         running = false;
     }
 }
@@ -575,12 +813,23 @@ void AlmanacTask(void*) {
 void WorkerTask(void* arg) {
     {
         std::shared_lock session(agenda::ServiceLock());
-        if (!agenda::calendar_scope)
-            Worker(arg);
-        else {
+        if (!agenda::calendar_scope) {
+            try {
+                Worker(arg);
+            } catch (const std::bad_alloc&) {
+                std::lock_guard lock(mutex);
+                active_job.clear();
+                login_active = false;
+                last_sync_failed = true;
+                snprintf(last_failure, sizeof(last_failure), "可用内存不足，稍后重试");
+                retry_after = backoff.Fail(time(nullptr));
+                write_state = "deferred";
+                ++revision;
+                running = false;
+            }
+        } else {
             std::lock_guard lock(mutex);
             running = false;
-            pending_write = {};
             requested_until = 0;
             write_state = "failed";
             message = "当前日历使用 CalDAV";
@@ -607,7 +856,8 @@ void Init() {
 }
 
 bool SetClient(const std::string& id) {
-    if (id.size() != 36) return false;
+    std::unique_lock session(agenda::ServiceLock(), std::try_to_lock);
+    if (!session || agenda::calendar_scope || id.size() != 36) return false;
     for (size_t i = 0; i < id.size(); ++i) {
         bool dash = i == 8 || i == 13 || i == 18 || i == 23;
         if (dash ? id[i] != '-' : !std::isxdigit(static_cast<unsigned char>(id[i]))) return false;
@@ -621,13 +871,11 @@ bool SetClient(const std::string& id) {
     return true;
 }
 bool Forget() {
+    std::unique_lock session(agenda::ServiceLock(), std::try_to_lock);
+    return session && agenda::DisconnectNative(true);
+}
+bool ClearConnection() {
     std::lock_guard lock(mutex);
-    std::vector<planner::Task> rows;
-    if (running || !planner::ReadSyncRows(rows) || std::any_of(rows.begin(), rows.end(), [](const auto &t) {
-            return t.calendar == planner::CalendarLink::Sending;
-        }))
-        return false;
-    if (!planner::ReconcileCalendar({})) return false;
     Nvs store(NVS_READWRITE);
     if (!store.h || nvs_erase_all(store.h) || nvs_commit(store.h)) return false;
     active_slot = -1;
@@ -641,10 +889,20 @@ bool Forget() {
     refresh.clear();
     session_access.clear();
     access_until = 0;
+    last_report = {};
+    last_sync_failed = false;
+    last_failure[0] = 0;
+    backoff = {};
+    throttle_until = 0;
+    retry_after = 0;
+    verification_uri.clear();
+    login_active = false;
     requested_until = 0;
     client_id.clear();
-    pending_write = {};
-    needs_station = false;
+    outbox.clear();
+    legacy_keys.clear();
+    active_job.clear();
+    ++subscription_generation;
     message.clear();
     ++revision;
     bool ok = true;
@@ -652,13 +910,18 @@ bool Forget() {
         if (remove(path) && errno != ENOENT) ok = false;
     return ok;
 }
-bool Request() {
+bool Request(bool login, bool audit) {
     if (agenda::calendar_scope) {
-        official::RequestSync();
+        if (audit || login || agenda::calendar_scope == agenda::kNoService) return false;
+        official::RequestSync(true);
         return true;
     }
     std::lock_guard lock(mutex);
-    if (running || requested_until || client_id.empty()) return false;
+    if (!login && throttle_until > time(nullptr)) { message = "日历服务限流，稍后再试"; return false; }
+    if (login && login_active) return true;
+    if (running || requested_until || client_id.empty() || (login ? !refresh.empty() : refresh.empty())) return false;
+    audit_requested = audit;
+    login_active = login;
     requested_until = esp_timer_get_time() + 42 * kSecond;
     message = "等待联网校时";
     return true;
@@ -683,6 +946,24 @@ UsbAction PollUsb() {
                 } else if (line == "todo sync") {
                     official::RequestSync();
                     request = UsbAction::Official;
+                } else if (line == "todo queue") {
+                    std::vector<planner::Task> rows;
+                    if (planner::ReadSyncRows(rows)) {
+                        unsigned create=0, sending=0, edit=0, remove=0, clean=0;
+                        for (const auto& t : rows) {
+                            if (t.task_scope != agenda::reminder_scope || agenda::DeferredMigration(t)) continue;
+                            using planner::Delivery;
+                            switch (t.delivery) {
+                                case Delivery::Create: ++create; break;
+                                case Delivery::Sending: ++sending; break;
+                                case Delivery::Edit: ++edit; break;
+                                case Delivery::Remove: ++remove; break;
+                                case Delivery::Clean: ++clean; break;
+                                default: break;
+                            }
+                        }
+                        printf("Task queue: create=%u sending=%u edit=%u remove=%u clean=%u\n",create,sending,edit,remove,clean);
+                    }
                 } else if (line == "todo status") {
                     printf("Official status: %s\n", official::Status().c_str());
                 } else if (line.starts_with("calendar client ")) {
@@ -691,10 +972,17 @@ UsbAction PollUsb() {
                     request = UsbAction::Sync;
                 } else if (line == "calendar web") {
                     request = UsbAction::Web;
+                } else if (line == "calendar audit") {
+                    request = UsbAction::Audit;
+                } else if (line == "calendar coverage") {
+                    std::lock_guard lock(mutex);
+                    printf("Calendar coverage: %d %d calendars=%d selected=%d received=%d kept=%d\n",
+                           last_report.first,last_report.until,last_report.calendars,last_report.subscribed,
+                           last_report.returned,last_report.kept);
+                    if (last_sync_failed) printf("Calendar retry: failures=%u seconds=%lld\n", backoff.failures,
+                        static_cast<long long>(std::max<int64_t>(0, retry_after - time(nullptr))));
                 } else if (line == "calendar status") {
                     printf("Outlook: %s\n", Status().c_str());
-                    if (Status().starts_with("登录码"))
-                        printf("Microsoft verification: https://%s\n", VerificationSite().c_str());
                 }
             }
             overflow = false;
@@ -711,7 +999,7 @@ UsbAction PollUsb() {
 }
 std::string EditorState(bool with_events) {
     std::lock_guard lock(mutex);
-    if (with_events && !LoadCache()) return {};
+    if (!LoadCache()) return {};
     Json root(cJSON_CreateObject(), cJSON_Delete);
     if (!root || !cJSON_AddStringToObject(root.get(), "job", last_job.c_str()) ||
         !cJSON_AddStringToObject(root.get(), "result", write_state.c_str()) ||
@@ -721,19 +1009,45 @@ std::string EditorState(bool with_events) {
         !cJSON_AddNumberToObject(root.get(), "offset", time_zone::OffsetMinutes()) ||
         !cJSON_AddBoolToObject(root.get(), "linked", !refresh.empty()))
         return {};
+    if (!cJSON_AddNumberToObject(root.get(),"epoch",time(nullptr)) || !cJSON_AddNumberToObject(root.get(),"revision",Revision()) ||
+        !cJSON_AddBoolToObject(root.get(),"running",running.load())) return {};
+    auto jobs = cJSON_AddArrayToObject(root.get(),"outbox");
+    if (!jobs) return {};
+    for (const auto& e : outbox) {
+        auto* row = cJSON_CreateObject();
+        if (!row || !cJSON_AddItemToArray(jobs,row) ||
+            !cJSON_AddStringToObject(row,"job",e.change.job.c_str()) ||
+            !cJSON_AddStringToObject(row,"op",e.change.op.c_str()) ||
+            !cJSON_AddStringToObject(row,"key",e.preview.key.c_str()) ||
+            !cJSON_AddStringToObject(row,"title",e.preview.title.c_str()) ||
+            !cJSON_AddStringToObject(row,"issue",e.issue.c_str()) ||
+            !cJSON_AddBoolToObject(row,"confirmed",e.confirmed) ||
+            !cJSON_AddBoolToObject(row,"attempted",e.attempted) ||
+            !cJSON_AddBoolToObject(row,"active",e.change.job==active_job)) return {};
+    }
     if (with_events) {
         const auto year = LocalYear(time(nullptr));
         if (!cJSON_AddNumberToObject(root.get(), "fold_cutoff", planner::AddDays(planner::Today(), -3))) return {};
         cJSON_AddNumberToObject(root.get(), "publicYear", year);
         cJSON_AddBoolToObject(root.get(), "publicBundled", almanac::HasBundledYear(year));
         cJSON_AddNumberToObject(root.get(), "publicCoverage", almanac::Coverage(year));
+        cJSON_AddBoolToObject(root.get(), "sync_failed", last_sync_failed);
+        if (last_sync_failed) cJSON_AddStringToObject(root.get(), "sync_error", last_failure);
+        if (last_report.first) {
+            const auto& r = last_report;
+            const std::string coverage = std::to_string(r.first) + " 至 " +
+                std::to_string(planner::AddDays(r.until, -1)) + " · 已查 " + std::to_string(r.subscribed) +
+                "/" + std::to_string(r.calendars) + " 个日历 · 返回 " + std::to_string(r.returned) +
+                " 项，范围内 " + std::to_string(r.kept) + " 项";
+            cJSON_AddStringToObject(root.get(), "coverage", coverage.c_str());
+        }
         const auto meta = EncodeSubscriptions(subscriptions);
         if (meta.empty() || !cJSON_AddRawToObject(root.get(), "subscriptions", meta.c_str())) return {};
         std::vector<planner::Task> rows;
         uint32_t version = 0;
         if (!planner::ReadTasks(rows,&version) || !cJSON_AddNumberToObject(root.get(),"planner_revision",version))
             return {};
-        Events visible = agenda::calendar_scope ? Events{} : cached;
+        Events visible = agenda::calendar_scope ? Events{} : WithLocalChanges(cached,outbox);
         std::erase_if(visible, [](const Event& e) { return planner::HiddenCalendar(e.key); });
         for (auto& e : visible) {
             auto item = std::find_if(rows.begin(),rows.end(),[&](const auto& t){return t.event_key == e.key;});
@@ -751,7 +1065,20 @@ std::string EditorState(bool with_events) {
 bool CheckEvent(const std::string& key, bool done, uint32_t expected_revision) {
     if (agenda::calendar_scope) return false;
     std::lock_guard lock(mutex);
-    if (key.empty() || !LoadCache() || planner::Revision() != expected_revision) return false;
+    if (key.empty() || !LoadCache() || (expected_revision && planner::Revision() != expected_revision))
+        return false;
+    const auto draft = std::find_if(outbox.begin(), outbox.end(), [&](const auto& q) {
+        return q.change.op == "create" && q.preview.key == key;
+    });
+    if (draft != outbox.end()) {
+        if (draft->preview.reference || draft->preview.holiday) return false;
+        if (draft->preview.done == done) return true;
+        auto next = outbox;
+        auto& preview = next[static_cast<size_t>(draft - outbox.begin())].preview;
+        preview.done = done;
+        preview.completed_date = done ? planner::Today() : 0;
+        return InstallLocked(cached, subscriptions, &next);
+    }
     auto it = std::find_if(cached.begin(), cached.end(), [&](const auto& e) { return e.key == key; });
     if (it == cached.end() || it->reference || it->holiday) return false;
     std::vector<planner::Task> event;
@@ -760,71 +1087,120 @@ bool CheckEvent(const std::string& key, bool done, uint32_t expected_revision) {
 }
 
 bool Submit(const std::string& json, std::string& error) {
+    std::shared_lock session(agenda::ServiceLock(), std::try_to_lock);
+    if (!session) {
+        error = "正在更换同步配置，请稍后保存";
+        return false;
+    }
     if (agenda::calendar_scope) {
-        error = "当前日历使用 CalDAV";
+        error = "当前未启用 Outlook 日历";
         return false;
     }
     std::lock_guard lock(mutex);
-    if (json == last_command && (write_state == "saved" || write_state == "pending")) return true;
-    if (running || requested_until || official::Busy()) {
-        error = "设备正在同步，请稍后重试";
-        return false;
-    }
-    if (refresh.empty()) {
-        error = "请先在设备上授权日历读写";
-        return false;
-    }
     if (!LoadCache()) {
         error = "日历缓存读取失败";
         return false;
     }
-    Mutation m;
-    if (!PrepareMutation(json, cached, time_zone::OffsetMinutes(), m, error)) return false;
+    Json input(cJSON_ParseWithOpts(json.c_str(), nullptr, true), cJSON_Delete);
+    const auto op = Field(input.get(), "op"), job = Field(input.get(), "job");
+    if (op == "withdraw") {
+        auto next = outbox;
+        auto it = std::find_if(next.begin(), next.end(), [&](const auto& e) { return e.change.job == job; });
+        if (it == next.end() || active_job == job ||
+            ((it->attempted || it->confirmed) && it->issue.empty() &&
+             !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(input.get(), "accept_uncertain")))) {
+            error = "日程状态已更新，请重新查看";
+            return false;
+        }
+        next.erase(it);
+        if (!InstallLocked(cached, subscriptions, &next)) {
+            error = "未能保存更改";
+            return false;
+        }
+        last_command.clear();
+        write_state = outbox.empty() ? "saved" : QueueDue() ? "pending" : "review";
+        return true;
+    }
+    for (const auto& existing : outbox)
+        if (existing.change.job == job) {
+            if (existing.request == json) return true;
+            error = "请求号已使用";
+            return false;
+        }
+    if (json == last_command) return true;
+    if (refresh.empty()) {
+        error = "请在同步设置中连接 Outlook 账号";
+        return false;
+    }
+    QueuedEdit entry;
+    if (!PrepareMutation(json, cached, time_zone::OffsetMinutes(), entry.change, error, &entry.preview))
+        return false;
+    auto& m = entry.change;
     if (m.op == "subscriptions") {
         auto prefs = subscriptions;
-        if (!SelectSubscriptions(json, prefs) || std::any_of(prefs.sources.begin(), prefs.sources.end(),
-                                                             [](const Source &s) { return s.role == 2; })) {
-            error = "订阅已更改或选项无效";
+        if (!SelectSubscriptions(json, prefs) ||
+            std::any_of(prefs.sources.begin(), prefs.sources.end(), [](const Source& s) { return s.role == 2; })) {
+            error = "订阅目录有变化，请重新打开";
             return false;
         }
-        m.payload = json;
-    }
-    if (m.op == "create" && !subscriptions.sources.empty()) {
-        auto s = std::find_if(subscriptions.sources.begin(), subscriptions.sources.end(), [&](const auto& v) {
-            return m.calendar.empty() ? v.primary : v.id == m.calendar;
-        });
-        if (s == subscriptions.sources.end() || !s->role || !s->writable) {
-            error = "请选择已订阅的可写日历";
+        if (!InstallLocked(cached, prefs)) {
+            error = "订阅未能保存到设备";
             return false;
         }
-    }
-    if (m.job == last_job && json != last_command) {
-        error = "请求号已使用";
-        return false;
+        ++subscription_generation;
+    } else if (m.op != "sync") {
+        if (outbox.size() >= kOutboxLimit) {
+            error = "设备已有 32 笔日历变更，待同步后可继续添加";
+            return false;
+        }
+        if (m.op == "create") {
+            const auto source =
+                std::find_if(subscriptions.sources.begin(), subscriptions.sources.end(),
+                             [&](const auto& s) { return m.calendar.empty() ? s.primary : s.id == m.calendar; });
+            if (source == subscriptions.sources.end() || !source->role || !source->writable) {
+                error = "请选择已订阅的可写日历";
+                return false;
+            }
+            entry.preview.reference = source->role == 3;
+            entry.preview.mirror = source->role == 4;
+            if (std::any_of(cached.begin(), cached.end(), [&](const auto& e) { return e.transaction == job; }))
+                return true;
+        } else {
+            if (std::any_of(outbox.begin(), outbox.end(), [&](const auto& e) { return e.change.key == m.key; })) {
+                error = "这条日程已有本机修改，请先同步或撤回";
+                return false;
+            }
+            entry.original =
+                *std::find_if(cached.begin(), cached.end(), [&](const auto& e) { return e.key == m.key; });
+        }
+        entry.request = json;
+        auto next = outbox;
+        next.push_back(std::move(entry));
+        if (!InstallLocked(cached, subscriptions, &next)) {
+            error = "日程未能保存到设备";
+            return false;
+        }
     }
     last_command = json;
-    last_job = m.job;
-    pending_write = std::move(m);
+    last_job = job;
     written_id.clear();
     write_state = "pending";
-    running = true;
-    message = "写入日历中";
-    if (xTaskCreate(WorkerTask, "outlook", 10240, nullptr, 3, nullptr) != pdPASS) {
-        pending_write = {};
-        running = false;
-        write_state = "failed";
-        message = error = "内存不足";
-        return false;
-    }
+    if (!last_sync_failed || op == "sync") retry_after = 0;
     return true;
 }
-bool TakeStationRequest() { return needs_station.exchange(false); }
+bool HasQueuedChanges() {
+    std::lock_guard lock(mutex);
+    return !LoadCache() || !outbox.empty();
+}
+
 bool RequestCheck(uint32_t row, uint32_t version, bool done) {
     if (agenda::calendar_scope) return false;
     {
         std::lock_guard lock(mutex);
-        if (!LoadCache() || version != Revision() || !row || row > cached.size()) return false;
-        const auto& e = cached[row - 1];
+        if (!LoadCache() || version != Revision() || !row) return false;
+        const auto visible = WithLocalChanges(cached,outbox);
+        if (row > visible.size()) return false;
+        const auto& e = visible[row - 1];
         if (e.labels.empty() || e.holiday || e.reference) return false;
         std::vector<planner::Task> tasks;
         AppendToPlanner({e}, time_zone::OffsetMinutes(), tasks);
@@ -832,7 +1208,6 @@ bool RequestCheck(uint32_t row, uint32_t version, bool done) {
         if (!planner::CheckCalendarEvent(tasks.front(), done)) return false;
     }
     official::RequestSync();
-    needs_station = true;
     return true;
 }
 bool MaintainCompleted(int today) {
@@ -840,7 +1215,7 @@ bool MaintainCompleted(int today) {
     const int cutoff = agenda::Cutoff(today, agenda::event_days);
     if (!cutoff) return true;
     std::lock_guard lock(mutex);
-    if (running || !pending_write.op.empty() || !LoadCache()) return false;
+    if (running || !LoadCache()) return false;
     const int offset = time_zone::OffsetMinutes();
     auto expired = [&](const Event& e) { return CompletedExpired(e, cutoff, offset); };
     const auto undated = [](const Event& e) { return e.done && !e.labels.empty() && !e.completed_date; };
@@ -855,44 +1230,46 @@ bool MaintainCompleted(int today) {
 
 void RefreshLinked() {
     std::lock_guard lock(mutex);
-    if (!agenda::calendar_scope && !refresh.empty()) retry_after = 0;
+    if (!agenda::calendar_scope && !refresh.empty() && throttle_until <= time(nullptr)) retry_after = 0;
 }
 
+static void ObserveCalendarDrafts(int64_t now) {
+    static uint32_t checked_revision = 0;
+    if (!last_sync_failed && !agenda::calendar_scope && !refresh.empty() && checked_revision != planner::Revision()) {
+        std::vector<planner::Task> rows;
+        if (planner::ReadSyncRows(rows)) {
+            checked_revision = planner::Revision();
+            const bool writable = std::any_of(subscriptions.sources.begin(), subscriptions.sources.end(), WritableDestination);
+            if (std::any_of(rows.begin(), rows.end(), [writable](const auto& t) {
+                    return !t.cal_scope && ((writable && t.calendar == planner::CalendarLink::Create) ||
+                                            (t.calendar == planner::CalendarLink::Remove && planner::CalendarPurgeReady(t)));
+                }))
+                retry_after = std::min<int64_t>(retry_after, now);
+        }
+    }
+}
 bool Due() {
     if (agenda::calendar_scope) return false;
     std::lock_guard lock(mutex);
     auto now = time(nullptr);
-    return !refresh.empty() && (now >= retry_after || retry_after - now > 3600);
+    ObserveCalendarDrafts(now);
+    return !refresh.empty() && CalendarDue(now);
 }
 void Tick(bool online) {
     std::lock_guard lock(mutex);
     if (running) return;
     if (requested_until && esp_timer_get_time() >= requested_until) {
         requested_until = 0;
+        login_active = false;
+        audit_requested = false;
         message = "请检查网络和时间";
-        if (!pending_write.op.empty()) {
-            pending_write = {};
-            write_state = "failed";
-            ++revision;
-        }
     }
     auto now = time(nullptr);
-    static uint32_t checked_revision = 0;
-    if (!agenda::calendar_scope && !refresh.empty() && checked_revision != planner::Revision()) {
-        std::vector<planner::Task> rows;
-        if (planner::ReadSyncRows(rows)) {
-            checked_revision = planner::Revision();
-            if (std::any_of(rows.begin(), rows.end(), [](const auto& t) {
-                    return !t.cal_scope && (t.calendar == planner::CalendarLink::Create ||
-                                            t.calendar == planner::CalendarLink::Remove);
-                }))
-                retry_after = std::min<int64_t>(retry_after, time(nullptr) + 1);
-        }
-    }
+    ObserveCalendarDrafts(now);
     const bool manual = requested_until != 0;
     if (!online || now < 1577836800) return;
     if (agenda::calendar_scope ||
-        (!manual && (refresh.empty() || (retry_after > now && retry_after - now <= 3600)))) {
+        (!manual && (refresh.empty() || !CalendarDue(now)))) {
         static int64_t next_allocation_attempt = 0;
         if (esp_timer_get_time() >= next_allocation_attempt && almanac::Due(LocalYear(now))) {
             running = true;
@@ -909,27 +1286,34 @@ void Tick(bool online) {
     if (xTaskCreate(WorkerTask, "outlook", 10240, manual ? reinterpret_cast<void*>(1) : nullptr, 3,
                     nullptr) != pdPASS) {
         running = false;
-        retry_after = now + 900;
+        retry_after = backoff.Fail(now);
+        login_active = false;
         message = "内存不足";
-        if (!pending_write.op.empty()) {
-            pending_write = {};
-            write_state = "failed";
-            ++revision;
-        }
     }
 }
 bool Busy() { return running.load(); }
 std::string Status() {
-    if (agenda::calendar_scope) return "CalDAV · 网页管理";
+    if (agenda::calendar_scope == agenda::kNoService) return "日历同步已关闭";
+    if (agenda::calendar_scope) return official::CalendarStatus();
     std::lock_guard lock(mutex);
+    if (login_active) return "请在网页完成登录";
     if (!message.empty()) return message;
+    if (last_sync_failed && *last_failure) return last_failure;
     if (client_id.empty()) return "请在同步设置填写应用ID";
-    return refresh.empty() ? "按键登录" : "按键同步";
+    return refresh.empty() ? "请在网页授权" : "按键同步";
 }
-std::string VerificationSite() {
-    if (agenda::calendar_scope) return "在网页配置";
+std::string LoginState() {
     std::lock_guard lock(mutex);
-    return verification_site;
+    Json root(cJSON_CreateObject(), cJSON_Delete);
+    const bool code = login_active && refresh.empty() && message.starts_with("登录码 ");
+    if (!root || !cJSON_AddBoolToObject(root.get(), "configured", !client_id.empty()) ||
+        !cJSON_AddBoolToObject(root.get(), "linked", !refresh.empty()) ||
+        !cJSON_AddBoolToObject(root.get(), "active", login_active) ||
+        !cJSON_AddStringToObject(root.get(), "code", code ? message.c_str() + std::string_view("登录码 ").size() : "") ||
+        !cJSON_AddStringToObject(root.get(), "url", code ? verification_uri.c_str() : "") ||
+        !cJSON_AddStringToObject(root.get(), "message", code ? "等待微软确认" : message.c_str())) return {};
+    std::unique_ptr<char, decltype(&cJSON_free)> result(cJSON_PrintUnformatted(root.get()), cJSON_free);
+    return result ? result.get() : "";
 }
 uint32_t Revision() { return revision.load() + agenda::settings_revision.load(); }
 bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) {
@@ -940,11 +1324,14 @@ bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) 
     std::lock_guard lock(mutex);
     if (!LoadCache()) return false;
     std::vector<planner::Task> projected;
-    AppendToPlanner(cached, offset, projected);
+    Events overlay;
+    if (!outbox.empty()) overlay = WithLocalChanges(cached, outbox);
+    const auto& visible = outbox.empty() ? cached : overlay;
+    AppendToPlanner(visible, offset, projected);
     const auto installation = Board::GetInstance().GetUuid();
     for (auto& e : projected) {
         if (planner::HiddenCalendar(e.event_key)) continue;
-        const auto& transaction = cached[e.id - 1].transaction;
+        const auto& transaction = visible[e.id - 1].transaction;
         const auto existing = std::find_if(tasks.begin(), tasks.end(), [&](const auto& row) {
             if (!row.event_key.empty()) return row.event_key == e.event_key;
             return row.calendar != planner::CalendarLink::None && transaction.size() == 32 &&
@@ -954,7 +1341,21 @@ bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int offset) 
             tasks.push_back(std::move(e));
         else if (e.kind == planner::ItemKind::Holiday)
             *existing = std::move(e);
+        else if (std::any_of(outbox.begin(), outbox.end(), [&](const auto& q) {
+                     return q.change.op == "update" && q.change.key == e.event_key;
+                 })) {
+            existing->title = e.title;
+            existing->date = e.date;
+            existing->minutes = e.minutes;
+            existing->end_date = e.end_date;
+            existing->end_minutes = e.end_minutes;
+        }
     }
+    std::erase_if(tasks, [&](const auto& t) {
+        return std::any_of(outbox.begin(), outbox.end(), [&](const auto& q) {
+            return q.change.op == "delete" && q.issue.empty() && t.event_key == q.change.key;
+        });
+    });
     std::stable_sort(tasks.begin(), tasks.end(), [](const auto& a, const auto& b) {
         return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
     });

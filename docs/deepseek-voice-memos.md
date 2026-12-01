@@ -4,21 +4,25 @@
 
 ## 第一次配置
 
-1. 先让设备联网一次，时间会自动校准；时区可在手机管理页的「日程待办」底部选择，默认 UTC+08:00。一条备忘里说的“明天”按录音当天的本地日期计算；录音时日期无效，转写会暂存在设备上，可在网页手动添加事项。
+1. 先让设备联网一次，时间会自动校准；时区可在手机管理页的「同步设置」中选择，默认 UTC+08:00。一条备忘里说的“明天”按录音当天的本地日期计算；录音时日期无效，转写会暂存在设备上，可在网页手动添加事项。
 2. 在设备上进入「网页管理」。手机连接同一 Wi-Fi，在浏览器打开屏幕地址，输入本次 8 位编辑码，选择「语音服务」。未联网时可按屏幕提示连接临时热点。
-3. 连接方式选「直连云端」。填入下表字段并点「保存配置」。DeepSeek 语音识别和合成使用同一个云端账户，整理待办可选另一个支持 OpenAI Chat Completions 和 JSON 对象输出的服务。[DeepSeek 模型与价格](https://api-docs.deepseek.com/quick_start/pricing/) · [JSON 输出要求](https://api-docs.deepseek.com/guides/json_mode/)
+3. 连接方式选「直连云端」。填入下表字段并点「保存配置」。转写、合成和对话可以分别指定兼容接口。对话服务须支持 Chat Completions 和 JSON 对象输出。[DeepSeek 模型与价格](https://api-docs.deepseek.com/quick_start/pricing/) · [JSON 输出要求](https://api-docs.deepseek.com/guides/json_mode/)
 4. 勾选「预先合成提醒语音」后，设备会把未来 24 小时内有明确时刻的事项标题及时间发送至语音服务，包含网页手工添加的事项、极趣云定时待办以及 Outlook 定时日程，仅包含该类型选择「语音播报」的事项。首次配置可选择是否开启。旧固件升级后，请在此页主动打开这一项。
 5. 保存后退出网页管理，让设备连接能访问互联网的 Wi-Fi。设备可以直连云端，电脑无需开机。
 
-| 页面字段 | 全部用 DeepSeek | 改用另一个对话服务 |
-| --- | --- | --- |
-| 语音服务地址 | `https://api.deepseek.com` | 同左，语音识别和合成使用 DeepSeek 原生接口 |
-| 语音 API 密钥 | 自己的 DeepSeek API 密钥 | 自己的 DeepSeek API 密钥 |
-| 对话服务地址 | 默认 `https://api.deepseek.com` | 该服务公布的 HTTPS 基址，按需保留 `/v1`，设备会追加 `/chat/completions` |
-| 对话模型 | 默认 `deepseek-flash` | 填该账户可用且支持 JSON 输出的聊天模型名 |
-| 对话 API 密钥 | 勾选「同一服务共用语音密钥」，或填另一把 DeepSeek 密钥 | 填该对话服务单独签发的密钥 |
+默认使用基础地址 `https://api.deepseek.com` 和模型 `deepseek-flash`。基础地址模式会为转写、对话、朗读分别补上 `/v1/tools/asr`、`/chat/completions` 和 `/v1/tools/tts`。升级会沿用已保存的地址、密钥和预合成开关。
 
-页面仅显示每把密钥是否已设置。保留原地址并留空密钥框，会沿用已有密钥；更改地址时应重新填写。语音和对话地址的协议、主机和端口相同，才能勾选共用密钥。
+如果服务商给出的是完整接口地址，在「地址格式」选择「完整 URL」。三个接口分别填写，设备会保留路径、末尾斜杠和查询参数。例如下面三个地址使用不同的路由。
+
+| 网页字段 | 完整 URL 示例 | 接口要求 |
+| --- | --- | --- |
+| 语音转写完整 URL | `https://voice.example.org/tools/transcribe?version=2` | 接收 multipart WAV，返回含文字的 JSON |
+| 对话完整 URL | `https://ai.example.org/deployments/notes/generate?api-version=2` | 接收 Chat Completions 格式，支持 JSON 输出 |
+| 语音合成完整 URL | `https://voice.example.org/read-aloud` | 接收文本和 `format: pcm`，返回 24 kHz 单声道 PCM |
+
+关闭「预先合成提醒语音」时，合成地址可以留空。云服务使用 HTTPS。把密钥填在对应的密码框中，设备通过 Bearer 请求头发送。转写和合成同源时沿用语音密钥，合成位于另一来源时会出现单独的密钥框。对话可使用独立密钥，同源时也可以勾选共用语音密钥。每个完整地址最多 240 个 ASCII 字符，中文路径请使用服务商提供的 URL 编码。
+
+![语音网页选择完整 URL 后分别配置转写、合成和对话接口的示例](web-voice.png)
 
 ## 按住说话，松手提交
 
@@ -43,7 +47,7 @@
 | 事项已勾选完成 | 跳过提醒。修改开始时刻会按新时刻重新安排 |
 | 设备深睡 | 按最近的定时事项安排唤醒。重新上电或恢复后仅补报最近 10 分钟内的事项，电量保护期间暂停提醒 |
 
-开启预合成后，设备优先为接下来 24 小时内最早的事项缓存语音，最多 12 条，共 512 KiB，为共享文件区保留至少 1 MiB 或总容量的八分之一，取较大值。日程更新时重新计算，过期、删除或内容已改变的旧缓存会被回收。关闭预合成后仍可用长按语音添加事项。
+开启预合成后，设备利用已有 Wi-Fi 连接预取，离线时等待下一次联网。设备优先为接下来 24 小时内最早的事项缓存语音，最多 12 条，共 512 KiB，为共享文件区保留至少 1 MiB 或总容量的八分之一，取较大值。日程更新时重新计算，过期、删除或内容已改变的旧缓存会被回收。关闭预合成后仍可用长按语音添加事项。
 
 ## 数据与密钥
 
@@ -51,9 +55,9 @@
 
 ## 请求与响应
 
-**转写。** 设备以 `multipart/form-data` 请求 `POST /v1/tools/asr`，文件字段名为 `file`，内容为 16 kHz 单声道、16 位 PCM WAV。响应使用 UTF-8 JSON，设备读取 `text`，最多 4096 字节。[DeepSeek 语音识别](https://api-docs.deepseek.com/api/asr/)
+**转写。** 设备以 `multipart/form-data` 请求配置的转写地址（基础地址模式使用 `POST /v1/tools/asr`），文件字段名为 `file`，内容为 16 kHz 单声道、16 位 PCM WAV。响应使用 UTF-8 JSON，设备读取 `text`，最多 4096 字节。[DeepSeek 语音识别](https://api-docs.deepseek.com/api/asr/)
 
-**提取。** 设备请求对话服务的 `POST /chat/completions`，设置 `stream: false` 和 `response_format: {"type":"json_object"}`。系统消息包含格式约定和录音本地时间，用户消息仅包含转写。成功响应的 `choices` 里须有一条回复，`finish_reason` 为 `stop`，`message.role` 为 `assistant`，`message.content` 为 JSON 字符串。下例为该字符串解码后的内容。[DeepSeek 对话接口](https://api-docs.deepseek.com/api/create-chat-completion/)
+**提取。** 设备向配置的对话接口发送 POST 请求，设置 `stream: false` 和 `response_format: {"type":"json_object"}`。系统消息包含格式约定和录音本地时间，用户消息仅包含转写。成功响应的 `choices` 里须有一条回复，`finish_reason` 为 `stop`，`message.role` 为 `assistant`，`message.content` 为 JSON 字符串。下例为该字符串解码后的内容。[DeepSeek 对话接口](https://api-docs.deepseek.com/api/create-chat-completion/)
 
 ```json
 {
@@ -71,7 +75,7 @@
 
 模型偶尔会在 JSON 对象前后附上简短说明、用 Markdown 代码块包裹结果，或在最后一个成员后多写一个逗号。设备可以从这样的回复中读取唯一的事项对象，随后照常校验每项的字段、日期和时间。如果一条回复给出两份候选对象，例如同一事项分别写了明天和后天，设备会保留转写供重试，两个候选都不会加入日程。
 
-**合成。** 预缓存时向 `POST /v1/tools/tts` 发送 `{"text":"…事项时间和标题…","format":"pcm"}`。服务返回 `audio/pcm`，格式为 24 kHz 单声道有符号 16 位 PCM。缓存压缩为 8 kHz μ-law，提醒时在设备上解码播放。[DeepSeek 语音合成](https://api-docs.deepseek.com/guides/tts/)
+**合成。** 预缓存时向配置的合成接口发送 `{"text":"…事项时间和标题…","format":"pcm"}`。服务返回 `audio/pcm`，格式为 24 kHz 单声道有符号 16 位 PCM。缓存压缩为 8 kHz μ-law，提醒时在设备上解码播放。[DeepSeek 语音合成](https://api-docs.deepseek.com/guides/tts/)
 
 ## 用本地模拟服务验证
 

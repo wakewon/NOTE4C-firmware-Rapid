@@ -1119,7 +1119,23 @@ bool RawDrawUiManager::CanStartVoiceCapture() const {
            (current_page_ == RawDrawPageId::Gallery && !photo_gallery_renderer_->IsDeleteDialogOpen()));
 }
 
+bool RawDrawUiManager::WaitingInputPulse(int64_t now) {
+    constexpr int64_t threshold = 1500000;
+    auto input = wait_input_us_.load();
+    if (!input || now - input < threshold || !wait_input_us_.compare_exchange_strong(input, 0)) return false;
+    return lcd_ && lcd_->FrameWaitingToStart(input);
+}
+
 bool RawDrawUiManager::HandleInput(const rawdraw::ButtonEvent& event) {
+    const auto input = esp_timer_get_time();
+    const bool handled = DispatchInput(event);
+    const bool menu = current_page_ == RawDrawPageId::Settings || quick_switch_open_ ||
+                      current_page_ == RawDrawPageId::APTransfer;
+    // Only signal a still-queued menu change, once after the last press in a burst.
+    wait_input_us_ = handled && menu && lcd_ && lcd_->FrameWaitingToStart(input) ? input : 0;
+    return handled;
+}
+bool RawDrawUiManager::DispatchInput(const rawdraw::ButtonEvent& event) {
     if (event.type == rawdraw::ButtonEvent::kBootDoubleClick &&
         (current_page_ != RawDrawPageId::Calendar || quick_switch_open_ || !reminder_lines_.empty())) return false;
     if (!reminder_lines_.empty()) {

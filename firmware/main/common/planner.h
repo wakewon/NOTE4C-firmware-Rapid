@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,7 @@ struct Task {
     std::string remote_key{}, remote_version{}, event_version{};
     bool auto_purge = false, purge_hold = false;
     uint8_t migration_sides = 0; // Explicit destinations for a copy of an existing item.
+    uint8_t detached_sides = 0; // Local content eligible to match the newly selected source; contains no provider identity.
     bool operator==(const Task &) const = default;
 };
 
@@ -53,10 +55,13 @@ constexpr size_t kMaxTasks = 96;
 constexpr size_t kMaxTitleBytes = 120;
 constexpr size_t kMaxMemoTasks = 4;
 bool ValidDate(int date);
+int LocalMinute();
+bool CalendarEnded(const Task& t, int today, int minute);
 int Today();  // Device civil date, zero until the clock is set.
 int DaysInMonth(int year, int month);
 int Weekday(int date);  // Monday = 0
 int MondayOfWeek(int date);
+int DaysBetween(int from, int to);
 int AddDays(int date, int days);
 int AddMonths(int date, int months);
 bool ValidTask(const Task& task);
@@ -74,8 +79,10 @@ bool HiddenCalendar(const std::string& key);
 bool MemoRecorded(uint32_t memo);
 bool ReadReminderTasks(std::vector<Task> &out, uint32_t *revision = nullptr);
 bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::string& key = {});
+bool MatchCalendarCopies(const std::vector<Task>& events, uint32_t scope);
 bool ReconcileCalendar(const std::vector<Task>& events, int window_start = 0, uint32_t scope = 0,
-                       bool complete_snapshot = true);
+                       bool complete_snapshot = true, bool subscription_roles = false,
+                       const std::function<bool(const std::string&)>& subscribed = {});
 bool CalendarDeleted(const std::string& key, uint32_t scope = 0);
 bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision = 0);
 bool Overdue(const Task& task, int today, int minute);
@@ -86,17 +93,29 @@ std::vector<const Task*> TasksOnDate(const std::vector<Task>& tasks, int date);
 
 // Read a consistent snapshot sorted by date, time and ID. Reading is lazy:
 // other firmware screens do not open the planner files at boot.
-bool ReadTasks(std::vector<Task>& out, uint32_t* revision = nullptr);
+bool ReadTasks(std::vector<Task>& out, uint32_t* revision = nullptr, bool include_missing_receipts = false);
 uint32_t Revision();
 bool SetDone(uint32_t id, bool done);
 
 enum class Operation { Add, Edit, Check, Remove, Retry, Mirror };
 enum class Result { Saved, Invalid, Conflict, Full, Missing, StorageError };
+bool ResetProviderBindings(uint8_t sides);
 Result CopyExisting(bool reminders, bool events, MigrationCounts& queued);
 
 // expected_revision protects a browser edit from overwriting intervening
 // changes on another phone or the device itself.
 Result MaintainCompleted(int today);
+bool DidaDueOnly(const Task& local, const Task& remote);
+bool CanAttachDidaReceipt(const Task& pending, const Task& copy);
+struct TaskAction {
+    Operation op = Operation::Check;
+    uint32_t id = 0;
+    uint32_t copy = 0; // With Retry, select an existing Dida copy instead of resending.
+    bool done = false;
+    uint32_t seen = 0;
+};
+Result ApplyTaskBatch(const std::vector<TaskAction>& actions, uint32_t observed_revision, uint32_t& conflict_id);
+Result AttachReminderReceipt(uint32_t pending_id, uint32_t local_copy_id, uint32_t expected_revision);
 Result ChangeTask(Operation operation, const Task& task, uint32_t expected_revision);
 Result AddMemoTasks(uint32_t source_memo, const std::vector<Task>& tasks);
 // Marks every listed task done in one commit, or none. Each entry must still

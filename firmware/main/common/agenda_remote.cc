@@ -3,6 +3,7 @@
 #include "sync_policy.h"
 #include <cJSON.h>
 #include <algorithm>
+#include <cstdio>
 #include <memory>
 #include <set>
 
@@ -117,21 +118,22 @@ std::string DidaBody(const Task& t, const std::string& project, const std::strin
     return Print(j.get());
 }
 using Write =
-    std::function<bool(const Task&, const Resource*, const std::string&, std::string&, std::string&)>;
+    std::function<bool(Task&, const Resource*, std::string&, std::string&, std::string&, bool&)>;
 bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mirror_new, bool complete,
            const std::function<std::string(const Task&)>& key_for, const Write& write, std::string& msg) {
+    const bool dida = (scope & 0x80000000u) != 0;
     std::vector<Task> local, download;
     if (!planner::ReadSyncRows(local)) return false;
     std::erase_if(local, [&](const Task& t) { return t.task_scope != scope; });
+    std::set<uint32_t> ambiguous;
     // Copied legacy tags must never let an ambiguous receipt bind an unrelated task.
     for (const auto& pending : local) {
-        if (!pending.remote_key.empty() || pending.delivery != Delivery::Sending) continue;
+        if (pending.cloud_id || pending.delivery != Delivery::Sending) continue;
         const auto key = key_for(pending);
         if (std::count_if(resources.begin(), resources.end(), [&](const Resource& r) {
                 return r.key == key || r.creation_marker == key;
             }) > 1) {
-            msg = "多条远端待办有相同创建回执，请核对";
-            return false;
+            ambiguous.insert(pending.id);
         }
     }
     std::set<uint32_t> ids;
@@ -146,7 +148,8 @@ bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mir
             return false;
         }
         bool pending = std::any_of(local.begin(), local.end(), [&](const Task& l) {
-            return (l.delivery == Delivery::Create || l.delivery == Delivery::Sending) &&
+            return !ambiguous.contains(l.id) && ((l.delivery == Delivery::Create && !(l.migration_sides & planner::CopyReminders)) ||
+                    l.delivery == Delivery::Sending) &&
                    (key_for(l) == r.key || key_for(l) == r.creation_marker);
         });
         if (!pending) download.push_back(t);
@@ -157,19 +160,26 @@ bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mir
         return false;
     }
     bool conflict = false;
+    std::string first_rejection;
+    unsigned review_count = 0;
     for (auto t : local) {
-        if (t.task_scope != scope || t.delivery == Delivery::Local || t.delivery == Delivery::Clean) continue;
+        if (t.task_scope != scope || t.delivery == Delivery::Local || t.delivery == Delivery::Clean ||
+            DeferredMigration(t)) continue;
+        if (ambiguous.contains(t.id)) {
+            ++review_count;
+            continue;
+        }
         if (t.auto_purge && !PurgeAllowed(t, today)) {
             planner::CancelPurge(t);
             continue;
         }
         auto key = t.remote_key.empty() ? key_for(t) : t.remote_key;
         auto found = std::find_if(resources.begin(), resources.end(), [&](const Resource& r) {
-            return r.key == key || (t.remote_key.empty() && r.creation_marker == key);
+            return r.key == key || (!t.cloud_id && r.creation_marker == key);
         });
         if (found != resources.end()) key = found->key;
         const Resource* old = found == resources.end() ? nullptr : &*found;
-        if (!old && !complete) {
+        if (!complete && (!old || t.delivery == Delivery::Remove)) {
             conflict = true;
             continue;
         }
@@ -179,9 +189,12 @@ bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mir
             if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, key, old->version)) return false;
             continue;
         }
-        if (old && (!old->safe_to_edit || (!t.remote_version.empty() && t.remote_version != old->version)) &&
+        if (old && !(t.delivery == Delivery::Sending && same) &&
+            (!old->safe_to_edit || (!t.remote_version.empty() && t.remote_version != old->version)) &&
             (t.delivery != Delivery::Edit || !old->safe_to_edit || (t.changes != planner::kDoneChanged))) {
             if (t.auto_purge) planner::CancelPurge(t);
+            else if (t.delivery == Delivery::Remove &&
+                     !planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, key, old->version)) return false;
             conflict = true;
             continue;
         }
@@ -192,21 +205,33 @@ bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mir
             continue;
         }
         std::string version;
+        bool row_rejected = false;
         if (t.delivery == Delivery::Create || t.delivery == Delivery::Sending) {
-            if ((scope & 0x80000000u) && t.delivery == Delivery::Sending && !old) {
-                msg = "滴答创建回执待核对，可在网页确认后重试";
-                return false;
+            // Dida can replace the submitted ID. A missing client ID never proves
+            // that the previous POST failed. Other rows can still be delivered.
+            if (dida && t.delivery == Delivery::Sending && !old) {
+                if (t.cloud_id) first_rejection = "滴答已返回编号，联网后自动复查";
+                else ++review_count;
+                continue;
             }
             if (t.delivery == Delivery::Create && old) {
                 msg = "远端标识已存在，待核对";
                 return false;
             }
             if (t.delivery == Delivery::Create) {
-                if (!planner::StoreSyncResult(t, Delivery::Sending)) return false;
+                const auto receipt = (scope & 0x80000000u) ? key : std::string{};
+                if (!planner::StoreSyncResult(t, Delivery::Sending, 0, receipt)) return false;
+                t.changes = 0;
+                t.remote_key = receipt;
                 t.delivery = Delivery::Sending;
             }
-            if (!old && !write(t, nullptr, key, version, msg)) return false;
-            if (!planner::StoreSyncResult(t, Delivery::Edit, KeyNumber(key), key,
+            if (!old && !write(t, nullptr, key, version, msg, row_rejected)) {
+                if (!row_rejected) return false;
+                if (first_rejection.empty()) first_rejection = msg;
+                continue;
+            }
+            const auto state = (same || (!old && dida)) ? Delivery::Clean : Delivery::Edit;
+            if (!planner::StoreSyncResult(t, state, KeyNumber(key), key,
                                           old ? old->version : version))
                 return false;
         } else {
@@ -214,24 +239,36 @@ bool Tasks(std::vector<Resource>& resources, uint32_t scope, int today, bool mir
                 msg = "远端事项已变动，保留本机修改";
                 return false;
             }
-            if (old && !write(t, old, key, version, msg)) return false;
+            if (old && !write(t, old, key, version, msg, row_rejected)) {
+                if (!row_rejected) return false;
+                if (first_rejection.empty()) first_rejection = msg;
+                continue;
+            }
             if (!planner::StoreSyncResult(t,
                                           t.delivery == Delivery::Remove ? Delivery::Remove : Delivery::Clean,
                                           t.cloud_id, key, version))
                 return false;
         }
     }
-    if (conflict) msg = "部分事项有冲突，已保留两端";
+    if (!first_rejection.empty()) { msg = first_rejection; return false; }
+    if (review_count) msg = std::to_string(review_count) + " 项滴答回执缺失，可在待办编辑核对";
+    else if (conflict) msg = "部分事项有冲突，已保留两端";
     return true;
 }
 } // namespace
 bool SyncDida(const std::string& project, uint32_t scope, const std::string& install, int today, int offset,
               const Transport& http, std::string& msg, bool mirror_new) {
     constexpr auto base = "https://api.dida365.com/open/v1";
-    if (!TokenId(project)) return false;
+    if (!TokenId(project) || official::JobId(install, 1).empty()) {
+        msg = "滴答清单或设备编号无效";
+        return false;
+    }
     auto req = [&](const char* m, const std::string& path, const std::string& body = {}) {
         auto r = http(m, base + path, body, "", "");
-        if (!OK(r)) msg = "滴答清单 HTTP " + std::to_string(r.status);
+        if (!OK(r)) msg = !r.status ? "滴答网络中断，联网后自动重试" :
+            r.status == 401 ? "滴答令牌无效，请更新同步设置" :
+            r.status == 403 ? "滴答拒绝访问，请检查清单权限" :
+            r.status == 429 ? "滴答请求受限，稍后自动重试" : "滴答清单 HTTP " + std::to_string(r.status);
         return r;
     };
     auto active = req("GET", "/project/" + project + "/data");
@@ -251,62 +288,80 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
         }
         return true;
     };
-    if (!append(Get(j.get(), "tasks"))) return false;
+    if (!append(Get(j.get(), "tasks"))) { msg = "滴答清单数据不完整，保留本机记录"; return false; }
     j.reset();
     active.body.clear();
 
-    // Limit the completion query to the retention window. Older bound IDs
-    // still receive an individual read before an absence can remove a row.
-    int start = Cutoff(today, reminder_days);
-    int calendar_start = Cutoff(today, event_days);
-    if (mirror_intervals) start = std::min(start, calendar_start);
-    std::string filter = "{\"projectIds\":[\"" + project + "\"]";
-    if (start) filter += ",\"startDate\":\"" + Utc(planner::AddDays(start, -1), 0, offset, true) + "\"";
-    auto completed = req("POST", "/task/completed", filter + "}");
-    if (!OK(completed)) return false;
-    auto dones = Parse(completed.body);
-    if (!cJSON_IsArray(dones.get()) || cJSON_GetArraySize(dones.get()) >= 200) {
-        msg = "已完成清单不完整，保留缓存";
-        return false;
-    }
-    if (!append(dones.get())) return false;
-    dones.reset();
+    // Completed history is never imported as new work. Read by stable ID only when a
+    // known row has disappeared from the active project or a create is awaiting its receipt.
+    auto legacy_key = [&](const Task& t) { return official::JobId(install, t.id).substr(8); };
+    auto key = [&](const Task& t) {
+        if (!t.remote_key.empty()) return t.remote_key;
+        auto id = legacy_key(t);
+        if ((t.detached_sides & planner::CopyReminders) && t.delivery == Delivery::Create) {
+            // The old project may still own the original device-generated ID.
+            char prefix[9];
+            snprintf(prefix, sizeof(prefix), "%08lx", static_cast<unsigned long>(KeyNumber(install + "/" + project)));
+            id.replace(0, 8, prefix);
+        }
+        return id;
+    };
     std::vector<Task> tracked;
     if (!planner::ReadSyncRows(tracked)) return false;
     for (const auto& t : tracked) {
-        if (t.task_scope != scope || t.remote_key.empty() || !t.cloud_id ||
-            std::any_of(rs.begin(), rs.end(), [&](const Resource& r) { return r.key == t.remote_key; }))
-            continue;
-        auto latest =
-            http("GET", std::string(base) + "/project/" + project + "/task/" + t.remote_key, "", "", "");
-        if (latest.status == 404) continue;
+        if (t.task_scope != scope) continue;
+        const bool awaiting = t.delivery == Delivery::Sending && !t.cloud_id;
+        if (!awaiting && (t.remote_key.empty() || !t.cloud_id)) continue;
+        const auto id = awaiting ? key(t) : t.remote_key;
+        if (std::any_of(rs.begin(), rs.end(), [&](const Resource& r) {
+                return r.key == id || (awaiting && r.creation_marker == id);
+            })) continue;
+        auto latest = req("GET", "/project/" + project + "/task/" + id);
+        if (latest.status == 404 || latest.status == 410) continue;
+        if (!OK(latest)) return false;
         auto obj = Parse(latest.body);
         Resource r;
-        if (!OK(latest) || !DidaResource(obj.get(), project, today, offset, r) || r.key != t.remote_key) {
-            msg = "已绑定任务状态待核对，保留缓存";
+        if (!DidaResource(obj.get(), project, today, offset, r) || r.key != id) {
+            msg = "滴答任务详情不完整，保留本机记录";
             return false;
         }
-        rs.push_back(std::move(r));
+        // Soft-deleted tasks can still answer the detail GET with 200 and
+        // their former open status. Only the complete active list asserts
+        // membership. A completed detail is useful for a known binding.
+        if (r.task.done || t.delivery == Delivery::Sending) rs.push_back(std::move(r));
     }
-    auto key = [&](const Task& t) {
-        auto id = official::JobId(install, t.id);
-        return id.substr(8);
-    };
-    auto write = [&](const Task& t, const Resource* old, const std::string& id, std::string& version,
-                     std::string& detail) {
+    bool due_only = false;
+    for (auto& r : rs) {
+        auto bound = std::find_if(tracked.begin(), tracked.end(), [&](const Task& t) {
+            return t.task_scope == scope && t.cloud_id && t.remote_key == r.key;
+        });
+        if (bound == tracked.end() || !planner::DidaDueOnly(*bound, r.task)) continue;
+        due_only = true;
+        if (bound->delivery == Delivery::Edit && (bound->changes & planner::kScheduleMask)) continue;
+        // Keep the interval on this known row when Dida returned just its due point.
+        // If the user moves that point in Dida, the new schedule is imported normally.
+        r.task.date = bound->date;
+        r.task.minutes = bound->minutes;
+        r.task.end_date = bound->end_date;
+        r.task.end_minutes = bound->end_minutes;
+    }
+    msg.clear(); // A missing ID is an expected outcome of the detail lookup.
+    auto write = [&](Task& t, const Resource* old, std::string& id, std::string& version,
+                     std::string& detail, bool& row_rejected) {
         auto taskpath = "/project/" + project + "/task/" + id;
         if (t.delivery == Delivery::Remove) {
-            if (t.auto_purge) {
+            {
                 auto latest = req("GET", taskpath);
                 if (latest.status == 404) return true;
                 if (!OK(latest)) return false;
                 auto j = Parse(latest.body);
                 Resource checked;
                 if (!DidaResource(j.get(), project, today, offset, checked) || checked.key != id ||
-                    !checked.task.done || !checked.safe_to_edit || checked.task.title != t.title ||
-                    !DatesEqual(t, checked.task) || !old || old->version.empty() ||
+                    (t.auto_purge && !checked.task.done) || checked.task.done != t.done || !checked.safe_to_edit || checked.task.title != t.title ||
+                    (!DatesEqual(t, checked.task) && !planner::DidaDueOnly(t, checked.task)) || !old || old->version.empty() ||
                     checked.version != old->version) {
-                    planner::CancelPurge(t);
+                    if (t.auto_purge) planner::CancelPurge(t);
+                    else if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, id, checked.version)) return false;
                     detail = "滴答事项已改动，保留云端";
                     return false;
                 }
@@ -320,93 +375,202 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
             wanted = old->task;
             wanted.done = t.done;
         }
-        auto body = DidaBody(t, project, id, offset, old, key(t));
+        auto body = DidaBody(t, project, id, offset, old, legacy_key(t));
         if (body.empty()) return false;
         auto r =
             req("POST", "/task/batch", "{\"" + std::string(old ? "update" : "add") + "\":[" + body + "]}");
-        if (!OK(r)) return false;
+        if (!OK(r)) {
+            if (!old && (r.status == 400 || r.status == 401 || r.status == 403 || r.status == 429))
+                planner::StoreSyncResult(t, Delivery::Create, 0, id); // Explicit refusal before acceptance.
+            return false;
+        }
         auto result = Parse(r.body);
-        version = Str(Get(result.get(), "id2etag"), id.c_str());
-        if (version.empty() || Get(Get(result.get(), "id2error"), id.c_str())) {
-            detail = "滴答未确认写入，已保留本机记录";
+        const auto* accepted = Get(result.get(), "id2etag");
+        const auto* errors = Get(result.get(), "id2error");
+        const auto* rejected = cJSON_IsObject(errors) ? errors->child : nullptr;
+        const std::string code = cJSON_IsString(rejected) ? rejected->valuestring : "";
+        const auto* ack = cJSON_IsObject(accepted) ? accepted->child : nullptr;
+        // We submit exactly one task per request. The service owns the ID on
+        // creation. Updates and EXISTED recovery must refer to our exact ID.
+        if (ack && !ack->next && !rejected && cJSON_IsString(ack) && ack->string &&
+            TokenId(ack->string) && (!old || id == ack->string)) {
+            version = ack->valuestring;
+            if (!old && !version.empty()) {
+                id = ack->string;
+                const auto cloud_id = KeyNumber(id);
+                if (!planner::StoreSyncResult(t, Delivery::Sending, cloud_id, id, version)) {
+                    detail = "本机事项已变更，联网后自动复查";
+                    return false;
+                }
+                t.cloud_id = cloud_id;
+                t.remote_key = id;
+                t.remote_version = version;
+                t.changes = 0;
+                taskpath = "/project/" + project + "/task/" + id;
+            }
+        }
+        if (rejected && code != "EXISTED") {
+            row_rejected = true;
+            if (!old && !ack && !rejected->next && (code == "EXCEED_QUOTA" || code == "NO_PROJECT_PERMISSION" ||
+                code == "NO_TEAM_PERMISSION")) planner::StoreSyncResult(t, Delivery::Create, 0, id);
+            if (code == "DELETED") detail = "滴答已删除该编号，已保留本机事项";
+            else if (code == "EXCEED_QUOTA") detail = "滴答清单已达容量上限";
+            else if (code == "NO_PROJECT_PERMISSION" || code == "NO_TEAM_PERMISSION") detail = "滴答拒绝写入，请检查清单权限";
+            else if (code == "NOT_EXISTED" || code == "PROJECT_MOVE_ERROR") detail = "滴答事项已移动或不存在";
+            else detail = "滴答拒绝此项写入，其他事项继续同步";
+            return false;
+        }
+        if (version.empty() && !(code == "EXISTED" && rejected && !rejected->next &&
+                                 rejected->string && id == rejected->string && !ack)) {
+            row_rejected = true;
+            detail = "滴答写入回执不完整，联网后自动复查";
             return false;
         }
         auto check = req("GET", taskpath);
-        if (!OK(check)) return false;
-        auto record = Parse(check.body);
-        Resource v;
-        if (!DidaResource(record.get(), project, today, offset, v) || v.key != id ||
-            v.task.done != wanted.done || v.task.title != wanted.title || !DatesEqual(v.task, wanted)) {
-            detail = "滴答状态未确认，请核对";
+        if (!OK(check)) {
+            if (check.status == 404 || check.status == 410) {
+                row_rejected = true;
+                detail = code == "EXISTED" ? "滴答编号存在但不在本清单，其他事项继续同步" : "滴答写入后暂未查到，联网后自动复查";
+            }
             return false;
         }
-        version = v.version;
+        auto record = Parse(check.body);
+        Resource v;
+        if (!DidaResource(record.get(), project, today, offset, v) || v.key != id || v.task.title != wanted.title) {
+            row_rejected = true;
+            detail = "滴答读回的事项不一致，请核对标题";
+            return false;
+        }
+        const bool collapsed = planner::DidaDueOnly(wanted, v.task);
+        if (!DatesEqual(v.task, wanted) && !collapsed) {
+            row_rejected = true;
+            detail = "滴答返回的时间不一致，已保留本机修改";
+            return false;
+        }
+        due_only |= collapsed;
+        // The real create endpoint accepts status=2 but returns an open task.
+        // Complete only the verified new object. A lost response resumes by ID.
+        if (!old && t.done && !v.task.done) {
+            auto completed = req("POST", taskpath + "/complete");
+            if (!OK(completed)) return false;
+            auto readback = req("GET", taskpath);
+            if (!OK(readback)) return false;
+            auto doc = Parse(readback.body);
+            Resource verified;
+            if (!DidaResource(doc.get(), project, today, offset, verified) || verified.key != id ||
+                verified.task.title != wanted.title ||
+                (!DatesEqual(verified.task, wanted) && !planner::DidaDueOnly(wanted, verified.task))) {
+                row_rejected = true;
+                detail = "滴答完成状态读回不一致，已保留本机记录";
+                return false;
+            }
+            v = std::move(verified);
+        }
+        if (v.task.done != wanted.done) {
+            row_rejected = true;
+            detail = "滴答完成状态尚未更新，联网后复查";
+            return false;
+        }
+        if (!v.version.empty()) version = v.version;
         return true;
     };
     if (!Tasks(rs, scope, today, mirror_new, true, key, write, msg)) return false;
-    if (msg.empty()) msg = "滴答清单已同步";
+    if (msg.empty()) msg = due_only ? "滴答已同步，云端仅返回区间截止时刻" : "滴答清单已同步";
     return true;
 }
-bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::string& install, int today,
-             int offset, const Transport& http, std::string& msg, bool mirror_new) {
-    const auto& url = cfg.collection;
+bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::string& install, int today, int offset,
+             const Transport& http, std::string& msg, bool mirror_new, const std::vector<DavCalendar>& calendars) {
+    std::vector<DavCalendar> sources = event ? calendars : std::vector<DavCalendar>{};
+    if (sources.empty()) sources.push_back({cfg.collection, {}, 1, true});
+    const auto destination =
+        std::find_if(sources.begin(), sources.end(), [](const auto& c) { return c.destination; });
+    const std::string url = destination == sources.end() ? "" : destination->url;
+    auto owner = [&](const std::string& key) {
+        return std::find_if(sources.begin(), sources.end(), [&](const auto& c) {
+            const auto resource = key.substr(0, key.find('#'));
+            return c.role && !resource.empty() && ChildUrl(c.url, resource) == resource;
+        });
+    };
     const std::string opener = "xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"";
     const std::string comp = event ? "VEVENT" : "VTODO";
-    std::vector<DavEntry> entries;
-    auto cap =
-        http("PROPFIND", url,
-             "<d:propfind " + opener +
-                 "><d:prop><d:resourcetype/><c:supported-calendar-component-set/></d:prop></d:propfind>",
-             "Depth", "0");
-    if (cap.status != 207 || !DavResponse(cap.body, entries) || entries.size() != 1 || !entries[0].calendar ||
-        (entries[0].components && !(event ? entries[0].event : entries[0].todo))) {
-        msg = "请核对集合地址、授权和 " + comp + " 支持";
-        return false;
-    }
-    const auto from = Utc(planner::AddDays(today, -8), 0, offset),
-               until = Utc(planner::AddMonths(today, 2), 0, offset);
-    std::string range = "start=\"" + from + "\" end=\"" + until + "\"";
-    std::string data =
-        event ? "<c:calendar-data><c:expand " + range + "/></c:calendar-data>" : "<c:calendar-data/>";
-    auto res = http("REPORT", url,
-                    "<c:calendar-query " + opener + "><d:prop><d:getetag/>" + data +
-                        "</d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"" + comp +
-                        "\">" + (event ? "<c:time-range " + range + "/>" : "") +
-                        "</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>",
-                    "Depth", "1");
-    if (res.status != 207 || !DavResponse(res.body, entries)) {
-        msg = "CalDAV 列表不完整 HTTP " + std::to_string(res.status);
-        return false;
-    }
+    bool needs_destination = false;
     std::vector<Resource> rows;
     int skipped = 0;
-    for (auto& e : entries) {
-        e.href = ChildUrl(url, e.href);
-        if (e.href.empty() || e.data.empty() || e.version.empty() ||
-            !CalendarResource(e, event, today, offset, rows, skipped)) {
-            msg = "CalDAV 资源不完整";
+    for (auto& source : sources) {
+        if (!source.role) continue;
+        const auto& url = source.url;
+        std::vector<DavEntry> entries;
+        auto cap = http(
+            "PROPFIND", url,
+            "<d:propfind " + opener +
+                "><d:prop><d:resourcetype/><d:current-user-privilege-set/><c:supported-calendar-component-set/></d:prop></d:propfind>",
+            "Depth", "0");
+        if (cap.status != 207 || !DavResponse(cap.body, entries) || entries.size() != 1 || !entries[0].calendar ||
+            (entries[0].components && !(event ? entries[0].event : entries[0].todo))) {
+            msg = "请核对集合地址、授权和 " + comp + " 支持";
             return false;
         }
+        if (entries[0].privileges) source.can_create = entries[0].bind;
+        const auto from = Utc(today, 0, offset), until = Utc(planner::AddMonths(today, 2), 0, offset);
+        std::string range = "start=\"" + from + "\" end=\"" + until + "\"";
+        std::string data =
+            event ? "<c:calendar-data><c:expand " + range + "/></c:calendar-data>" : "<c:calendar-data/>";
+        auto res = http("REPORT", url,
+                        "<c:calendar-query " + opener + "><d:prop><d:getetag/>" + data +
+                            "</d:prop><c:filter><c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"" + comp +
+                            "\">" + (event ? "<c:time-range " + range + "/>" : "") +
+                            "</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>",
+                        "Depth", "1");
+        if (res.status != 207 || !DavResponse(res.body, entries)) {
+            msg = "CalDAV 列表不完整 HTTP " + std::to_string(res.status);
+            return false;
+        }
+        for (auto& e : entries) {
+            e.href = ChildUrl(url, e.href);
+            const size_t before = rows.size();
+            if (e.href.empty() || e.data.empty() || e.version.empty() ||
+                !CalendarResource(e, event, today, offset, rows, skipped)) {
+                msg = "CalDAV 资源不完整";
+                return false;
+            }
+            if (rows.size() > planner::kMaxTasks && event) {
+                msg = "日历超出本机容量";
+                return false;
+            }
+            for (size_t i = before; event && i < rows.size(); ++i) {
+                auto& task = rows[i].task;
+                if (!calendars.empty())
+                    task.kind = source.role == 3 ? planner::ItemKind::Holiday : planner::ItemKind::Calendar;
+                if (task.kind != planner::ItemKind::Holiday && source.role == 4)
+                    task.delivery = planner::Delivery::Create;
+            }
+        }
     }
-    auto key = [&](const Task& t) { return url + "note4c-" + official::JobId(install, t.id) + ".ics"; };
+    auto uid = [&](const Task& t) {
+        return (event ? "note4c-event-" : "note4c-") + official::JobId(install, t.id);
+    };
+    auto key = [&](const Task& t) { return url + uid(t) + ".ics"; };
     auto write = [&](const Task& t, const Resource* old, const std::string& id, std::string& version,
-                     std::string& detail) {
-        if (ChildUrl(url, id) != id) return false;
-        bool del = t.delivery == Delivery::Remove || t.calendar == CalendarLink::Remove;
+                     std::string& detail, const bool& = false) {
+        auto collection = owner(id);
+        if (collection == sources.end()) return false;
+        if (!old && !collection->can_create) {
+            detail = "服务器禁止在此集合中新建事项";
+            return false;
+        }
+        const bool del = event ? t.calendar == CalendarLink::Remove : t.delivery == Delivery::Remove;
         Task desired = t;
         if (old && !event && t.changes == planner::kDoneChanged) {
             desired = old->task;
             desired.done = t.done;
             desired.completed_date = t.completed_date;
         }
-        auto body = del ? std::string{}
-                        : CalendarDocument(desired, event, "note4c-" + official::JobId(install, t.id), offset,
-                                           old ? old->document : "");
+        auto body =
+            del ? std::string{} : CalendarDocument(desired, event, uid(t), offset, old ? old->document : "");
         if (!del && old && !event && t.changes == planner::kDoneChanged)
-            body = CalendarCompletion(old->document, t.done, t.completed_date ? t.completed_date : today,
-                                      offset);
-        auto r = http(del ? "DELETE" : "PUT", id, body, old ? "If-Match" : "If-None-Match",
-                      old ? old->version : "*");
+            body = CalendarCompletion(old->document, t.done, t.completed_date ? t.completed_date : today, offset);
+        auto r =
+            http(del ? "DELETE" : "PUT", id, body, old ? "If-Match" : "If-None-Match", old ? old->version : "*");
         if (!OK(r)) {
             detail = "CalDAV 写入待核对 HTTP " + std::to_string(r.status);
             return false;
@@ -420,14 +584,91 @@ bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::stri
         if (!Tasks(rows, scope, today, mirror_new, !skipped, key, write, msg)) return false;
     } else {
         std::vector<Task> local, projected;
+        const int minute = planner::LocalMinute();
         if (!planner::ReadSyncRows(local)) return false;
         for (auto& r : rows) {
+            if (planner::CalendarEnded(r.task, today, minute) &&
+                (r.task.kind == planner::ItemKind::Holiday ||
+                 std::none_of(local.begin(), local.end(), [&](const Task& t) {
+                     return t.cal_scope == scope && t.event_key == r.key && !t.auto_purge &&
+                            !agenda::Expired(t, today);
+                 })))
+                continue;
             r.task.event_key = r.key;
             r.task.event_version = r.safe_to_edit ? r.version : "";
             projected.push_back(r.task);
         }
-        for (auto t : local) {
-            if (t.cal_scope != scope) continue;
+        if ((!skipped && !planner::MatchCalendarCopies(projected, scope)) || !planner::ReadSyncRows(local))
+            return false;
+        // A draft created on this device already owns its calendar and reminder bindings.
+        for (auto& e : projected) {
+            const auto c = owner(e.event_key);
+            if (c == sources.end()) continue;
+            for (const auto& t : local) {
+                if (t.cal_scope == scope && !t.event_key.empty() && t.event_key == e.event_key &&
+                    e.event_key == c->url + uid(t) + ".ics") {
+                    e.id = t.id;
+                    break;
+                }
+            }
+        }
+        static size_t history_cursor = 0;
+        const auto first = local.empty() ? 0 : history_cursor % local.size();
+        history_cursor += 3;
+        for (size_t i = 0; i < local.size(); ++i) {
+            auto t = local[i];
+            if (t.cal_scope != scope || (skipped && t.calendar == CalendarLink::Remove)) continue;
+            const auto source = owner(t.event_key);
+            if (source == sources.end() && !t.event_key.empty()) continue;
+            if (source != sources.end() && source->role == 3 &&
+                (t.calendar == CalendarLink::Remove || t.calendar == CalendarLink::Edit))
+                continue;
+            if (!skipped && t.calendar == CalendarLink::Linked &&
+                (t.cloud_id || planner::Overdue(t, today, minute)) && source != sources.end() &&
+                std::none_of(projected.begin(), projected.end(),
+                             [&](const Task& e) { return e.event_key == t.event_key; })) {
+                // A time-range REPORT also omits moved events. Only a resource read can confirm deletion.
+                const auto fragment = t.event_key.find('#');
+                const bool late = planner::Overdue(t, today, minute);
+                auto keep = [&] {
+                    Task e{0, t.date, t.minutes, t.title, false, 0, t.end_date, t.end_minutes};
+                    e.kind = source->role == 3 ? planner::ItemKind::Holiday : planner::ItemKind::Calendar;
+                    e.event_key = t.event_key;
+                    e.event_version = t.event_version;
+                    if (source->role == 4) e.delivery = Delivery::Create;
+                    projected.push_back(std::move(e));
+                };
+                if (late && (i + local.size() - first) % local.size() >= 3) {
+                    keep();
+                    continue;
+                }
+                const auto r = http("GET", t.event_key.substr(0, fragment), "", "", "");
+                if (r.status == 404 || r.status == 410) {
+                    if (!planner::CalendarDeleted(t.event_key, scope)) return false;
+                } else if (r.status == 200 && late && fragment != std::string::npos) {
+                    keep();  // The series still exists. An expanded instance is read-only.
+                } else if (r.status == 200 && late) {
+                    std::vector<Resource> originals;
+                    int ignored = 0;
+                    if (!CalendarResource({t.event_key, r.etag, r.body}, true, today, offset, originals, ignored))
+                        return false;
+                    if (originals.size() == 1 && !ignored) {
+                        auto event = std::move(originals.front().task);
+                        event.event_key = t.event_key;
+                        event.event_version = originals.front().safe_to_edit ? r.etag : "";
+                        if (source->role == 3)
+                            event.kind = planner::ItemKind::Holiday;
+                        else if (source->role == 4)
+                            event.delivery = Delivery::Create;
+                        projected.push_back(std::move(event));
+                    } else if (ignored) {
+                        keep();
+                    }
+                } else if (r.status != 200) {
+                    msg = "CalDAV 日程核对失败，保留已有清单";
+                    return false;
+                }
+            }
             if (t.calendar == CalendarLink::Edit || t.calendar == CalendarLink::Remove) {
                 if (t.auto_purge && !PurgeAllowed(t, today)) {
                     planner::CancelPurge(t);
@@ -436,7 +677,7 @@ bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::stri
                 if (t.calendar == CalendarLink::Remove && !planner::CalendarPurgeReady(t)) continue;
                 // Expanded calendarView data cannot safely be written back. GET the original object.
                 auto current = http("GET", t.event_key, "", "", "");
-                if (current.status == 404 && t.calendar == CalendarLink::Remove) {
+                if (current.status == 404 || current.status == 410) {
                     if (!planner::CalendarDeleted(t.event_key, scope)) return false;
                     std::erase_if(projected, [&](const Task& p) { return p.event_key == t.event_key; });
                     continue;
@@ -444,10 +685,14 @@ bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::stri
                 std::vector<Resource> originals;
                 int ignored = 0;
                 if (current.status != 200 || current.etag.empty() || current.etag != t.event_version ||
-                    !CalendarResource({t.event_key, current.etag, current.body}, true, today, offset,
-                                      originals, ignored) ||
+                    !CalendarResource({t.event_key, current.etag, current.body}, true, today, offset, originals,
+                                      ignored) ||
                     originals.size() != 1 || !originals.front().safe_to_edit) {
-                    if (t.auto_purge) planner::CancelPurge(t);
+                    if (t.auto_purge)
+                        planner::CancelPurge(t);
+                    else if (t.calendar == CalendarLink::Remove && current.status == 200 &&
+                             !planner::UpdateCalendarLink(t, CalendarLink::Linked, t.event_key))
+                        return false;
                     msg = "日历版本已变化，两端均保留";
                     return false;
                 }
@@ -464,19 +709,49 @@ bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::stri
                 continue;
             }
             if (t.calendar != CalendarLink::Create && t.calendar != CalendarLink::Sending) continue;
-            auto id = key(t);
-            auto found = std::find_if(rows.begin(), rows.end(), [&](auto& r) { return r.key == id; });
+            if (t.event_key.empty() && (url.empty() || !destination->can_create)) {
+                needs_destination = true;
+                msg = "请在网页选择可新建日程的写入日历";
+                continue;
+            }
+            auto id = t.event_key.empty() ? key(t) : t.event_key;
+            auto expected_uid = uid(t);
+            if (t.calendar == CalendarLink::Sending && t.event_key.empty()) {
+                // An interrupted older create used the same filename as the VTODO in a mixed collection.
+                const auto legacy_uid = "note4c-" + official::JobId(install, t.id);
+                const auto legacy = url + legacy_uid + ".ics";
+                auto r = http("GET", legacy, "", "", "");
+                if (r.status != 404 && r.status != 410) {
+                    std::vector<Resource> prior;
+                    int ignored = 0;
+                    if (!OK(r) || !CalendarResource({legacy, r.etag, r.body}, true, today, offset, prior, ignored))
+                        return false;
+                    if (prior.size() == 1 && prior.front().uid == legacy_uid) {
+                        id = legacy;
+                        expected_uid = legacy_uid;
+                    } else if (r.body.find("BEGIN:VTODO") == r.body.npos) {
+                        msg = "旧日历创建回执待核对";
+                        return false;
+                    }
+                }
+            }
+            auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& r) { return r.key == id; });
             if (t.calendar == CalendarLink::Create) {
-                if (found != rows.end() || !planner::UpdateCalendarLink(t, CalendarLink::Sending))
+                if (found != rows.end() || !planner::UpdateCalendarLink(t, CalendarLink::Sending, id))
                     return false;
                 t.calendar = CalendarLink::Sending;
+                t.event_key = id;
             }
+            if (found != rows.end() && found->uid != expected_uid) return false;
             std::string v;
             if (found == rows.end()) {
                 auto r = http("GET", id, "", "", "");
-                if (r.status != 404) {
+                if (r.status != 404 && r.status != 410) {
+                    std::vector<Resource> observed;
+                    int ignored = 0;
                     if (!OK(r) ||
-                        r.body.find("UID:note4c-" + official::JobId(install, t.id)) == r.body.npos) {
+                        !CalendarResource({id, r.etag, r.body}, true, today, offset, observed, ignored) ||
+                        observed.size() != 1 || observed.front().uid != expected_uid) {
                         msg = "日历回执待核对";
                         return false;
                     }
@@ -488,9 +763,12 @@ bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::stri
             }
             if (!planner::UpdateCalendarLink(t, CalendarLink::Linked, id)) return false;
         }
-        if (!planner::ReconcileCalendar(projected, planner::AddDays(today, -8), scope, !skipped))
+        if (!planner::ReconcileCalendar(projected, planner::AddDays(today, -8), scope, !skipped,
+                                        !calendars.empty(),
+                                        [&](const auto& k) { return owner(k) != sources.end(); }))
             return false;
     }
+    if (needs_destination) return false;
     if (msg.empty()) msg = skipped ? "CalDAV 已同步，部分日程格式暂不支持" : "CalDAV 已同步";
     return true;
 }

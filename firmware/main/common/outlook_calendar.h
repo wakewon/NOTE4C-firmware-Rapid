@@ -15,6 +15,8 @@ struct Event {
     int completed_date = 0;
     std::string transaction{};
     bool reference = false, mirror = false;
+    std::string source{};  // Owning calendar of the last verified event.
+    bool awaiting_readback = false; // Transient input for a confirmed create missing from calendarView.
     bool operator==(const Event&) const = default;
 };
 constexpr size_t kMaxEvents = 256;
@@ -31,10 +33,16 @@ struct Subscriptions {
     int months = 1;
     bool chosen = false;
     std::vector<Source> sources;
+    int days = 0; // 7/14-day windows, or zero to use calendar months.
     bool operator==(const Subscriptions&) const = default;
 };
+struct FetchReport {
+    int first = 0, until = 0, calendars = 0, subscribed = 0, returned = 0, kept = 0;
+};
+using SourceCount = std::function<void(const Source&, int)>;
 bool Fetch(const GetPage& get, int today, Events& result, std::string& error, Subscriptions* subs = nullptr,
-           int offset = 0, const Events& previous = {});
+           int offset = 0, int minute = 0, FetchReport* report = nullptr, const SourceCount& count = {},
+           const Events& tracked = {}, size_t history_cursor = 0);
 bool CompletedExpired(const Event& event, int cutoff, int offset);
 std::string EncodeSubscriptions(const Subscriptions& subs);
 bool DecodeSubscriptions(const std::string& data, Subscriptions& subs);
@@ -45,7 +53,18 @@ struct Mutation {
 };
 // Validate device-local dates, compare the edit version and build a Graph request.
 bool PrepareMutation(const std::string& json, const Events& cache, int offset, Mutation& out,
-                     std::string& error);
+                     std::string& error, Event* preview = nullptr);
+struct QueuedEdit {
+    std::string request, issue, cloud_key;
+    Event original, preview;
+    Mutation change;
+    bool confirmed = false, attempted = false;
+};
+using Outbox = std::vector<QueuedEdit>;
+constexpr size_t kOutboxLimit = 32;
+std::string EncodeOutbox(const Outbox& queue);
+bool DecodeOutbox(const std::string& data, Outbox& queue);
+Events WithLocalChanges(const Events& cached, const Outbox& queue);
 std::string EventUrl(const std::string& id, const std::string& calendar = {});
 std::string Encode(const Events& events);
 bool Decode(const std::string& data, Events& events);

@@ -10,9 +10,10 @@ R"VOICE(</style><script src="/manage.js"></script></head><body><main>
 <p id="result" role="status" aria-live="polite">正在连接设备…</p>
 
 <form id="form" autocomplete="off" hidden><section><label for="mode">连接方式</label><select id="mode"><option value="cloud">直连云端</option><option value="mock">局域网模拟服务</option></select>
-<small id="modeHelp"></small><label for="audio">语音服务地址</label><input id="audio" type="url" required maxlength="240" autocapitalize="none" spellcheck="false">
+<small id="modeHelp"></small><label for="format">地址格式</label><select id="format"><option value="base">基础地址 · 自动补全路径</option><option value="full">完整 URL · 使用服务商提供的接口</option></select><label for="audio" id="audioLabel">语音服务地址</label><input id="audio" type="url" required maxlength="240" autocapitalize="none" spellcheck="false">
 <div id="audioSecret"><label for="audioKey">语音 API 密钥</label><input id="audioKey" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></div>
-</section><section><h2>整理为待办</h2><label for="chat">对话服务地址</label><input id="chat" type="url" required maxlength="240" autocapitalize="none" spellcheck="false">
+<div id="speechFields" hidden><label for="speech">语音合成完整 URL</label><input id="speech" type="url" maxlength="240" autocapitalize="none" spellcheck="false"><small>使用预合成提醒时填写。同一来源使用语音密钥。</small><div id="speechSecret" hidden><label for="speechKey">合成服务 API 密钥</label><input id="speechKey" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></div></div>
+</section><section><h2>整理为待办</h2><label for="chat" id="chatLabel">对话服务地址</label><input id="chat" type="url" required maxlength="240" autocapitalize="none" spellcheck="false">
 <label for="model">对话模型</label><input id="model" required maxlength="96" autocapitalize="none" spellcheck="false">
 <div id="chatSecret"><label><input id="share" type="checkbox"> 同一服务共用语音密钥</label><label for="chatKey">对话 API 密钥</label><input id="chatKey" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></div>
 </section><section><h2>到期提醒</h2><label><input id="cacheReminders" type="checkbox"> 预先合成提醒语音</label>
@@ -24,15 +25,19 @@ const el=id=>document.getElementById(id),defaults='https://api.deepseek.com';
 let saved=null;
 function sync(){
   const mock=el('mode').value==='mock';
-  el('audio').readOnly=!mock;
+  const full=el('format').value==='full';
+  el('audioLabel').textContent=full?'语音转写完整 URL':'语音基础地址';el('chatLabel').textContent=full?'对话完整 URL':'对话基础地址';
+  el('speechFields').hidden=!full;el('speech').required=full&&el('cacheReminders').checked;
+  let separate=false;try{separate=new URL(el('speech').value).origin!==new URL(el('audio').value).origin}catch(e){}
+  el('speechSecret').hidden=!full||mock||!separate;
   el('audioSecret').hidden=mock; el('chatSecret').hidden=mock;
   let same=false;try{same=new URL(el('audio').value).origin===new URL(el('chat').value).origin}catch(e){}
   if(mock||!same)el('share').checked=false;
   el('share').disabled=mock||!same;el('chatKey').disabled=mock||el('share').checked;
-  el('modeHelp').textContent=mock?'填写电脑的私网 IPv4 地址和端口，两项均使用 HTTP。模拟服务不携带密钥。':'语音识别和朗读使用 DeepSeek，对话可填写支持聊天接口的 HTTPS 服务。';
+  el('modeHelp').textContent=mock?'填写电脑的私网 IPv4 地址和端口，两项均使用 HTTP。模拟服务不携带密钥。':'云端使用 HTTPS。完整 URL 会原样请求，可包含自定义路径和查询参数。';
 }
 function loadFields(j){
-  saved=j;
+  saved=j;el('format').value=j.full_urls?'full':'base';el('speech').value=j.tts_url||'';el('speechKey').value='';el('speechKey').placeholder=j.has_tts_key?'已设置，留空保留':'填写合成服务密钥';
   el('cacheReminders').checked=j.cache_reminders;
   el('mode').value=j.mock?'mock':'cloud';el('audio').value=j.audio_base;el('chat').value=j.chat_base;el('model').value=j.chat_model;
   el('audioKey').value='';el('chatKey').value='';
@@ -45,15 +50,29 @@ async function load(message){
   const r=await manageFetch('/api/voice/settings',{headers:{'X-Note4c-Voice':'1'},cache:'no-store'});
   if(!r.ok)throw Error('读取配置失败');const j=await r.json();loadFields(j);
   el('form').hidden=false;
-  el('result').textContent=j.unreadable?'原有配置读取失败，可清除后重新填写。':message||(j.configured?'设备已有配置':'首次设置');
+  if(message&&!j.unreadable)manageSaved(el('result'),message);else el('result').textContent=j.unreadable?'原有配置读取失败，可清除后重新填写。':j.configured?'设备已有配置':'首次设置';
 }
+const paths={audio:'/v1/tools/asr',chat:'/chat/completions',speech:'/v1/tools/tts'};
+let previousBases=null;
+el('format').onchange=()=>{
+  if(el('format').value==='full'){
+    previousBases={audio:el('audio').value,chat:el('chat').value};
+    for(const [id,path] of Object.entries(paths)){const base=previousBases[id==='speech'?'audio':id];el(id).value=base?base.replace(/\/$/,'')+path:''}
+  }else{
+    for(const id of ['audio','chat']){
+      const url=el(id).value;el(id).value=url.endsWith(paths[id])?url.slice(0,-paths[id].length):(previousBases?.[id]??'');
+    }
+  }
+  sync();
+};
 el('mode').onchange=()=>{
   const mock=el('mode').value==='mock',reuse=saved&&saved.mock===mock;
+  previousBases=null;el('format').value=reuse&&saved.full_urls?'full':'base';el('speech').value=reuse?saved.tts_url||'':'';el('speechKey').value='';
   const base=mock?'':defaults;el('audio').value=reuse?saved.audio_base:base;el('chat').value=reuse?saved.chat_base:base;
   el('audio').placeholder='http://192.168.1.10:8787';el('chat').placeholder=el('audio').placeholder;
   el('audioKey').value='';el('chatKey').value='';el('share').checked=!mock&&el('audio').value===el('chat').value;sync();
 };
-el('chat').oninput=sync;el('audio').oninput=sync;el('share').onchange=sync;
+el('speech').oninput=sync;el('cacheReminders').onchange=sync;el('chat').oninput=sync;el('audio').oninput=sync;el('share').onchange=sync;
 async function write(body,message){
   el('save').disabled=true;el('clear').disabled=true;
   try {
@@ -64,8 +83,8 @@ async function write(body,message){
 }
 el('form').onsubmit=e=>{
   e.preventDefault();const mock=el('mode').value==='mock';
-  write({op:'save',mock,cache_reminders:el('cacheReminders').checked,audio_base:el('audio').value.trim(),chat_base:el('chat').value.trim(),chat_model:el('model').value.trim(),audio_key:mock?'':el('audioKey').value,chat_key:mock||el('share').checked?'':el('chatKey').value,use_audio_key:!mock&&el('share').checked},'配置已保存到设备');
+  write({op:'save',mock,full_urls:el('format').value==='full',tts_url:el('speech').value.trim(),tts_key:el('speechSecret').hidden?'':el('speechKey').value,cache_reminders:el('cacheReminders').checked,audio_base:el('audio').value.trim(),chat_base:el('chat').value.trim(),chat_model:el('model').value.trim(),audio_key:mock?'':el('audioKey').value,chat_key:mock||el('share').checked?'':el('chatKey').value,use_audio_key:!mock&&el('share').checked},'配置已保存到设备');
 };
-el('clear').onclick=()=>{if(confirm('清除本机的语音配置及两项密钥？'))write({op:'clear'},'语音配置已清除')};
+el('clear').onclick=()=>{if(confirm('清除本机的语音配置和已保存的密钥？'))write({op:'clear'},'语音配置已清除')};
 load('').catch(()=>{el('result').textContent='设备未响应，请检查设备连接后刷新。'});
 </script></body></html>)VOICE"

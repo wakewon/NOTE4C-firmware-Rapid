@@ -22,6 +22,7 @@ namespace almanac { Info Lookup(int) {return {};} uint32_t Revision() {return 0;
 namespace management { std::string ScreenCode() {return "01234567";} }
 namespace outlook {
 uint32_t last_check=0;
+bool CheckEvent(const std::string& key,bool done,uint32_t) {planner::Task t;t.event_key=key;return planner::CheckCalendarEvent(t,done);}
 bool RequestCheck(uint32_t id,uint32_t,bool done) {last_check=done?id:0;return true;}
 bool Busy(){return false;}
 uint32_t Revision() { return 0; }
@@ -33,7 +34,7 @@ bool AppendCached(std::vector<planner::Task>& tasks, uint32_t& rev, int) {
 }
 namespace time_zone { int OffsetMinutes() { return 480; } }
 namespace planner {
-bool ReadTasks(std::vector<Task>& dest,uint32_t* rev) {dest=fixture;*rev=version;return true;}
+bool ReadTasks(std::vector<Task>& dest,uint32_t* rev,bool) {dest=fixture;*rev=version;return true;}
 uint32_t Revision() {return version;}
 std::string last_event;
 bool CheckCalendarEvent(const Task& t,bool done,uint32_t) { last_event = done ? t.event_key : ""; return true; }
@@ -93,6 +94,16 @@ int main(){
     // A bulletin preempts the board for its first slot. Normal turns resume
     // at the half hour. A single permanent entry never needs a timer wake.
     auto now=int64_t(1800000000);
+    assert(bulletin::SetRotationMinutes(10) && bulletin::RotationMinutes()==10);
+    assert(!bulletin::SetRotationMinutes(0) && bulletin::RotationMinutes()==10);
+    assert(bulletin::NextChange(now,2,{},0,600)==(now/600+1)*600);
+    assert(bulletin::SetRotationMinutes(30));
+    std::vector<planner::Task> anniversaries;
+    for (int d : {20270105,20270102,20270102}) {
+        planner::Task t{0,d,-1,"anniversary"};t.kind=planner::ItemKind::Holiday;anniversaries.push_back(t);
+    }
+    assert(rawdraw::NextAnniversaries(anniversaries,20261230).size()==2);
+    assert(planner::DaysBetween(20261230,20270102)==3);
     assert(!bulletin::NextChange(now,1,{}));
     auto next_slot=(now/bulletin::kPeriod+1)*bulletin::kPeriod;
     assert(bulletin::NextChange(now,2,{})==next_slot);
@@ -172,7 +183,9 @@ int main(){
     set.Init(400,300);
     auto key=[&](K::Type k){bool handled=set.HandleInput({k});set.Render(fb.data(),400,300);return handled;};
     assert(set.GetSelectedIndex()==0);key(K::kDownClick);assert(set.GetSelectedIndex()==2);
+    assert(get_pixel(fb.data(),400,148,49)==BLACK);
     key(K::kBootClick);assert(set.GetSelectedIndex()==3 && !actions);
+    assert(get_pixel(fb.data(),400,148,49)==YELLOW && get_pixel(fb.data(),400,148,71)==RED);
     auto first_option = fast_frame();
     key(K::kUpClick);assert(set.GetSelectedIndex()==4 && fast_frame() != first_option);
     key(K::kDownClick);assert(set.GetSelectedIndex()==3);key(K::kBootClick);assert(actions==1);

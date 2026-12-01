@@ -17,6 +17,99 @@ const char* field(const cJSON* j, const char* key) {
     auto v = cJSON_GetObjectItemCaseSensitive(j, key);
     return cJSON_IsString(v) ? v->valuestring : "";
 }
+void DavSubscriptions() {
+    const std::string root = "https://dav.example.org/";
+    std::vector<DavCalendar> sources{{root + "work/", "Work", 4, true},
+                                     {root + "club/", "Club", 1, false},
+                                     {root + "dates/", "Dates", 3, false},
+                                     {root + "skip/", "Skip", 0, false}};
+    const uint32_t scope = 0x40000901;
+    agenda::calendar_scope = scope;
+    agenda::reminder_scope = 91;
+    const int today = planner::Today();
+    const auto day = std::to_string(planner::AddDays(today, 2)), end = std::to_string(planner::AddDays(today, 3));
+    bool fail = false;
+    std::string created_url;
+    bool allow_write = true;
+    auto http = [&](const std::string& method, const std::string& url, const std::string&, const std::string&,
+                    const std::string&) -> Reply {
+        const auto name = url.substr(root.size(), url.find('/', root.size()) - root.size());
+        if (method == "GET" && url.find("/note4c-event-") != url.npos) return {404, {}, {}};
+        if (method == "PUT") {
+            assert(name == "work" && allow_write);
+            created_url = url;
+            return {201, {}, "v2"};
+        }
+        assert(name == "work" || name == "club" || name == "dates");
+        const std::string
+            begin = R"(<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response>)",
+            finish = "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        if (method == "PROPFIND")
+            return {
+                207,
+                begin + "<d:href>/" + name +
+                    "/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype>" +
+                    (allow_write
+                         ? ""
+                         : "<d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set>") +
+                    "</d:prop>" + finish,
+                {}};
+        assert(method == "REPORT");
+        if (name == "dates" && fail) return {503, {}, {}};
+        const auto data = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:same\r\nSUMMARY:" + name +
+                          "\r\nDTSTART;VALUE=DATE:" + day + "\r\nDTEND;VALUE=DATE:" + end +
+                          "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        return {207,
+                begin + "<d:href>/" + name +
+                    "/same.ics</d:href><d:propstat><d:prop><d:getetag>v1</d:getetag><c:calendar-data>" + data +
+                    "</c:calendar-data></d:prop>" + finish,
+                {}};
+    };
+    std::string msg;
+    Credentials cfg{root, "example", "example"};
+    assert(SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
+    std::vector<Task> rows;
+    assert(ReadSyncRows(rows));
+    auto item = [&](const char* title) -> Task {
+        auto it = std::find_if(rows.begin(), rows.end(),
+                               [&](const auto& t) { return t.cal_scope == scope && t.title == title; });
+        assert(it != rows.end());
+        return *it;
+    };
+    assert(item("work").delivery == Delivery::Create && item("club").delivery == Delivery::Local);
+    assert(item("dates").kind == ItemKind::Holiday && item("work").event_key != item("club").event_key);
+    assert(StoreSyncResult(item("work"), Delivery::Clean, 73, "linked-task", "v1"));
+    const auto revision = Revision();
+    fail = true;
+    assert(!SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
+    assert(Revision() == revision);
+    fail = false;
+    sources[0].role = 1;
+    sources[1].role = 3;
+    sources[2].role = 0;
+    assert(SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
+    assert(ReadSyncRows(rows) && item("club").kind == ItemKind::Holiday);
+    assert(item("work").cal_scope == scope && item("work").delivery == Delivery::Local);
+    assert(std::any_of(rows.begin(), rows.end(), [](const auto& t) {
+        return t.cloud_id == 73 && t.kind == ItemKind::Todo && t.calendar == CalendarLink::None;
+    }));
+    // A pending draft still gets sent after its scheduled interval has ended.
+    const int yesterday = AddDays(today, -1);
+    Task draft{0, yesterday, 1200, "late draft", false, 0, yesterday, 1380};
+    agenda::push_ended = false;
+    assert(RouteNew(draft, "calendar") && draft.calendar == CalendarLink::Create);
+    assert(ChangeTask(Operation::Add, draft, Revision()) == Result::Saved);
+    allow_write = false;
+    msg.clear();
+    assert(!SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
+    assert(created_url.empty() && msg.find("可新建") != msg.npos);
+    allow_write = true;
+    msg.clear();
+    assert(SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
+    assert(created_url.starts_with(root + "work/note4c-event-") && ReadSyncRows(rows) &&
+           item("late draft").event_key == created_url);
+    assert(item("late draft").calendar == CalendarLink::Linked && Overdue(item("late draft"), today, 0));
+}
 void Codec() {
     int d, m;
     assert(Stamp("2026-12-01T22:15:00.000-0500", false, 480, d, m) && d == 20261202 && m == 675);
@@ -30,6 +123,11 @@ void Codec() {
         R"(<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/c/</D:href><D:propstat><D:prop><D:resourcetype><C:calendar/></D:resourcetype><C:supported-calendar-component-set><C:comp name="VEVENT"/></C:supported-calendar-component-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>)";
     assert(DavResponse(capability, entries) && entries.size() == 1 && entries[0].calendar &&
            entries[0].event && !entries[0].todo);
+    const std::string discovery = R"(<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/one/</d:href><d:href>/two/</d:href></c:calendar-home-set><d:current-user-privilege-set><d:privilege><d:read/></d:privilege></d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>)";
+    assert(DavResponse(discovery,entries) && entries[0].homes.size()==2 && entries[0].privileges && !entries[0].bind);
+    auto writable=discovery;
+    writable.replace(writable.find("<d:read/>"),9,"<d:bind/>");
+    assert(DavResponse(writable,entries) && entries[0].bind);
     std::string doc =
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:fixture\r\nSUMMARY:买牛\\,奶\r\nDUE;VALUE=DATE:"
         "20261201\r\nCATEGORIES:work\r\nX-KEEP:private extension\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
@@ -51,28 +149,45 @@ void Codec() {
     }
 }
 void Dida() {
-    const std::string project = "synthetic", install = "0123456789abcdef0123456789abcdef";
+    std::string project = "synthetic";
+    const std::string install = "0123456789abcdef0123456789abcdef";
     std::string record, id, etag, msg;
     int writes = 0, version = 0;
+    bool drop_before_create = true, lookup_unavailable = false;
+    std::string first_attempt, last_proposal;
+    bool lose_receipt = true, fail_detail_after_ack = false;
     auto open = [&] { return !record.empty() && record.find("\"status\":0") != record.npos; };
     Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
         const std::string base = "https://api.dida365.com/open/v1";
         assert(url.starts_with(base));
         auto path = url.substr(base.size());
-        if (path == "/project/synthetic/data")
+        if (path == "/project/" + project + "/data")
             return {
-                200, "{\"project\":{\"id\":\"synthetic\"},\"tasks\":[" + (open() ? record : "") + "]}", {}};
-        if (path == "/task/completed") return {200, "[" + (!open() ? record : "") + "]", {}};
+                200, "{\"project\":{\"id\":\"" + project + "\"},\"tasks\":[" + (open() ? record : "") + "]}", {}};
+        assert(path != "/task/completed"); // No bulk scan of the account's completed history.
         if (path == "/task/batch") {
             Json j(cJSON_Parse(body.c_str()), cJSON_Delete);
             bool create = cJSON_HasObjectItem(j.get(), "add");
             auto row = cJSON_GetArrayItem(cJSON_GetObjectItem(j.get(), create ? "add" : "update"), 0);
             assert(row);
             assert(field(row, "projectId") == project);
-            id = field(row, "id");
-            assert(id.size() == 24);
-            if (create) assert(record.empty() && !cJSON_HasObjectItem(row, "tags"));
+            std::string requested = field(row, "id");
+            assert(requested.size() == 24);
+            if (create && drop_before_create) {
+                drop_before_create = false;
+                first_attempt = requested;
+                return {}; // Request never arrived.
+            }
+            if (create && !first_attempt.empty()) { assert(requested == first_attempt); first_attempt.clear(); }
+            if (create) {
+                assert(record.empty() && !cJSON_HasObjectItem(row, "tags"));
+                last_proposal = requested;
+                id = project == "synthetic" ? "1234567890abcdef00000001" : "1234567890abcdef00000002";
+                assert(id != requested);
+                cJSON_ReplaceItemInObject(row, "id", cJSON_CreateString(id.c_str()));
+            }
             else {
+                assert(requested == id);
                 auto tags = cJSON_GetObjectItem(row, "tags");
                 assert(cJSON_GetArraySize(tags) == 2);
                 assert(std::string(cJSON_GetArrayItem(tags, 0)->valuestring) == "工作");
@@ -84,22 +199,26 @@ void Dida() {
             std::unique_ptr<char, decltype(&cJSON_free)> raw(cJSON_PrintUnformatted(row), cJSON_free);
             record = raw.get();
             ++writes;
-            if (create) return {}; // The task exists but the response never reached the device.
+            if (create && lose_receipt) return {}; // The task exists under a server-assigned ID.
+            if (create && fail_detail_after_ack) lookup_unavailable = true;
             return {200, "{\"id2etag\":{\"" + id + "\":\"" + etag + "\"},\"id2error\":{}}", {}};
         }
-        assert(path == "/project/synthetic/task/" + id);
+        assert(path.starts_with("/project/" + project + "/task/"));
+        if (lookup_unavailable) return {503, {}, {}};
+        if (id.empty() || path != "/project/" + project + "/task/" + id) return {404, {}, {}};
         if (method == "DELETE") {
             assert(!record.empty());
             record.clear();
             return {200, "", {}};
         }
-        return {200, record, {}};
+        return record.empty() ? Reply{404, {}, {}} : Reply{200, record, {}};
     };
     reminder_scope = 0x80000001;
     calendar_scope = 0;
     mirror_intervals = false;
     Task task{0, 20261201, 600, "协议验证", false, 0, 20261201, 660};
     assert(RouteNew(task, "todo") && task.calendar == CalendarLink::None);
+    task.migration_sides = CopyReminders;
     assert(ChangeTask(Operation::Add, task, Revision()) == Result::Saved);
     auto sync = [&] {
         msg.clear();
@@ -110,14 +229,28 @@ void Dida() {
         assert(ReadTasks(r));
         return r;
     };
+    assert(SetDone(read().front().id, true));
+    sync();
+    assert(writes == 0 && record.empty());
+    assert(SetDone(read().front().id, false)); // An unsent migration becomes eligible on reopen.
+    assert(!SyncDida(project, reminder_scope, install, 20261201, 480, api, msg, true));
+    assert(writes == 0 && record.empty() && read().front().delivery == Delivery::Sending);
+    lookup_unavailable = true;
+    assert(!SyncDida(project, reminder_scope, install, 20261201, 480, api, msg, true));
+    assert(writes == 0 && record.empty()); // A failed GET is never permission to resend.
+    lookup_unavailable = false;
+    sync();
+    assert(msg.find("核对") != msg.npos);
+    assert(writes == 0 && record.empty()); // A 404 under the client ID is not proof that a POST failed.
+    assert(ChangeTask(Operation::Retry, read().front(), Revision()) == Result::Saved);
     assert(!SyncDida(project, reminder_scope, install, 20261201, 480, api, msg, true));
     assert(writes == 1 && !record.empty());
-    sync(); // Rebind by the submitted task ID without a label.
+    sync(); // Recover the lost receipt with the single exact match in the complete project.
     sync();
     assert(writes == 1 && read().size() == 1);
     auto original = read().front();
     assert(original.end_minutes == 660 && original.remote_key == id);
-    record.insert(1, "\"tags\":[\"工作\",\"note4c-" + id + "\",\"note4c-personal\"],");
+    record.insert(1, "\"tags\":[\"工作\",\"note4c-" + last_proposal + "\",\"note4c-personal\"],");
     sync();
     assert(writes == 1); // A read alone never edits the user's old tasks.
     assert(SetDone(original.id, true));
@@ -126,6 +259,31 @@ void Dida() {
     assert(SetDone(original.id, false));
     sync();
     assert(open());
+    // A copied Dida task must get a separate ID in a different project, even if
+    // both projects belong to the same account. Recover the lost create acknowledgement.
+    const auto first_id = id, first_record = record;
+    project = "second";
+    record.clear();
+    assert(ResetProviderBindings(CopyReminders));
+    reminder_scope = 0x80000002;
+    MigrationCounts migration;
+    assert(CopyExisting(true, false, migration) == Result::Saved && migration.reminders == 1);
+    lose_receipt = false;
+    fail_detail_after_ack = true;
+    assert(!SyncDida(project, reminder_scope, install, 20261201, 480, api, msg, true));
+    assert(id != first_id && read().front().remote_key == id && read().front().cloud_id != 0);
+    lookup_unavailable = false;
+    sync();
+    sync();
+    assert(read().size() == 1 && read().front().remote_key == id);
+    const int before_return = writes;
+    assert(ResetProviderBindings(CopyReminders));
+    reminder_scope = 0x80000001;
+    project = "synthetic";
+    record = first_record;
+    id = first_id;
+    sync();
+    assert(writes == before_return && read().size() == 1 && read().front().remote_key == first_id);
     // Switch accounts, explicitly copy once, and switch back without a second write to Dida.
     reminder_scope = 7;
     assert(read().empty());
@@ -166,7 +324,137 @@ void Dida() {
     assert(SyncDida(project, reminder_scope, install, future, 480, api, msg, true));
     assert(record.empty());
 }
+void DidaMissingReceiptDoesNotBlock() {
+    const auto scope = 0x80006102u;
+    reminder_scope = scope;
+    const std::string project = "receipt-test-project";
+    Task missing{0, 20261201, 600, "缺回执的测试事项", true, 0, 20261201, 660};
+    missing.task_scope = scope;
+    missing.delivery = Delivery::Sending;
+    missing.remote_key = "client-unknown";
+    assert(ChangeTask(Operation::Add, missing, Revision()) == Result::Saved);
+    Task fresh{0, 20261201, -1, "后续测试事项", false};
+    fresh.undated = true;
+    fresh.task_scope = scope;
+    fresh.delivery = Delivery::Create;
+    assert(ChangeTask(Operation::Add, fresh, Revision()) == Result::Saved);
+    const std::string base = "https://api.dida365.com/open/v1", created_id = "assigned-id";
+    auto candidate = [&](std::string id) {
+        return "{\"id\":\"" + id + "\",\"projectId\":\"" + project +
+               "\",\"title\":\"缺回执的测试事项\",\"status\":0,\"etag\":\"v1\",\"dueDate\":\"2026-12-01T03:00:00+0000\"}";
+    };
+    const auto created = "{\"id\":\"" + created_id + "\",\"projectId\":\"" + project +
+                         "\",\"title\":\"后续测试事项\",\"status\":0,\"etag\":\"v1\"}";
+    int posts = 0;
+    Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
+        if (url == base + "/project/" + project + "/data")
+            return {200, "{\"project\":{\"id\":\"" + project + "\"},\"tasks\":[" +
+                candidate("copy-a") + "," + candidate("copy-b") + (posts ? "," + created : "") + "]}", {}};
+        if (method == "POST") {
+            assert(url == base + "/task/batch" && body.find("后续测试事项") != body.npos && ++posts == 1);
+            return {200, "{\"id2etag\":{\"assigned-id\":\"v1\"},\"id2error\":{}}", {}};
+        }
+        if (url.ends_with("/assigned-id")) return {200, created, {}};
+        assert(url.ends_with("/client-unknown"));
+        return {404, {}, {}};
+    };
+    std::string msg;
+    for (int i = 0; i < 2; ++i) {
+        msg.clear();
+        assert(SyncDida(project, scope, "00112233445566778899aabbccddeeff", 20261201, 480, api, msg, false));
+        assert(posts == 1 && msg.find("核对") != msg.npos);
+    }
+    std::vector<Task> rows;
+    assert(ReadTasks(rows));
+    auto find = [&](auto f) {
+        auto it = std::find_if(rows.begin(), rows.end(), f);
+        assert(it != rows.end());
+        return *it;
+    };
+    const auto pending = find([](const Task& t) { return t.remote_key == "client-unknown"; });
+    const auto copy = find([](const Task& t) { return t.remote_key == "copy-a"; });
+    const auto other = find([](const Task& t) { return t.remote_key == "assigned-id"; });
+    assert(!CanAttachDidaReceipt(pending, other) && CanAttachDidaReceipt(pending, copy));
+    uint32_t conflict = 0;
+    auto seen = Revision();
+    // An unrelated change while the user chooses a copy is harmless.
+    Task unrelated{0, 20261201, -1, "其他事项", false};
+    assert(ChangeTask(Operation::Add, unrelated, seen) == Result::Saved);
+    assert(AttachReminderReceipt(pending.id, other.id, seen) == Result::Conflict);
+    assert(ApplyTaskBatch({{Operation::Retry, pending.id}}, seen, conflict) == Result::Conflict);
+    // A conflict on the second selection must roll back the first.
+    assert(ApplyTaskBatch({{Operation::Check, other.id, 0, true},
+                           {Operation::Retry, pending.id, other.id}}, seen, conflict) == Result::Conflict);
+    assert(ReadTasks(rows));
+    assert(!find([&](const Task& t) { return t.id == other.id; }).done);
+    assert(ApplyTaskBatch({{Operation::Check, other.id, 0, true},
+                           {Operation::Retry, pending.id, copy.id}}, seen, conflict) == Result::Saved);
+    assert(ApplyTaskBatch({{Operation::Remove, other.id}}, seen, conflict) == Result::Conflict && conflict == other.id);
+    assert(ReadTasks(rows));
+    auto linked = find([&](const Task& t) { return t.id == pending.id; });
+    assert(linked.remote_key == "copy-a" && linked.done && linked.end_minutes == 660 &&
+           linked.delivery == Delivery::Edit && linked.changes == (kScheduleChanged | kDoneChanged));
+    assert(find([](const Task& t) { return t.remote_key == "copy-b"; }).delivery == Delivery::Clean);
+    assert(posts == 1);
+}
+void DidaDuePointAndCompletion() {
+    reminder_scope = 0x80006a03u;
+    const std::string project = "duration";
+    const auto project_url = "https://api.dida365.com/open/v1/project/" + project;
+    const auto task_url = project_url + "/task/real-id";
+    Task t{0, 20261203, 540, "区间回读测试", true, 0, 20261203, 600};
+    t.task_scope = reminder_scope;
+    t.delivery = Delivery::Create;
+    push_completed = true;
+    assert(ChangeTask(Operation::Add, t, Revision()) == Result::Saved);
+    bool created = false, completed = false, removed = false;
+    std::string due = "2026-12-03T02:00:00+0000";
+    auto record = [&] { return "{\"id\":\"real-id\",\"projectId\":\"duration\",\"title\":\"区间回读测试\","
+        "\"etag\":\"v1\",\"status\":" + std::to_string(completed ? 2 : 0) +
+        ",\"startDate\":\"" + due + "\",\"dueDate\":\"" + due + "\"}"; };
+    Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
+        if (url == project_url + "/data") return {200, "{\"project\":{\"id\":\"duration\"},\"tasks\":[" +
+            (created && !completed && !removed ? record() : "") + "]}", {}};
+        if (url.ends_with("/task/batch")) {
+            assert(!created && body.find("\"add\"") != body.npos);
+            created = true;
+            return {200, R"({"id2etag":{"real-id":"v1"},"id2error":{}})", {}};
+        }
+        if (url == task_url + "/complete") {
+            assert(method == "POST" && created && !completed);
+            completed = true;
+            return {200, "", {}};
+        }
+        assert(method == "GET" && url == task_url && created);
+        return {200, record(), {}}; // Dida can still serve a soft-deleted object.
+    };
+    auto sync = [&] {
+        std::string msg;
+        assert(SyncDida(project, reminder_scope, "00112233445566778899aabbccddeeff", 20261202, 480, api, msg, false));
+    };
+    auto bound = [&] {
+        std::vector<Task> rows;
+        assert(ReadSyncRows(rows));
+        for (const auto& row : rows) if (row.task_scope == reminder_scope) return row;
+        return Task{};
+    };
+    sync();
+    assert(completed && bound().delivery == Delivery::Clean && bound().remote_key == "real-id");
+    sync();
+    assert(bound().done && bound().minutes == 540 && bound().end_minutes == 600);
+    completed = false;
+    sync();
+    assert(!bound().done && bound().minutes == 540 && bound().end_minutes == 600);
+    due = "2026-12-04T03:00:00+0000";
+    sync();
+    assert(bound().date == 20261204 && bound().minutes == 660 && !bound().end_date);
+    removed = true;
+    sync();
+    assert(!bound().id);
+    push_completed = false;
+}
 void LinkedCleanup() {
+    push_ended = true;
     reminder_scope = 117;
     calendar_scope = 239;
     mirror_intervals = true;
@@ -241,12 +529,27 @@ void ReboundOfficialList() {
 }
 } // namespace
 int main() {
+    SyncBackoff retry;
+    constexpr int64_t now = 1700000000;
+    int64_t next = now;
+    for (int delay : {900, 1800, 3600, 7200, 14400, 21600, 21600}) {
+        const int64_t last = next;
+        next = retry.Fail(last);
+        assert(next == last + delay && !retry.Due(next - 1, next, 5) && retry.Due(next, next, 5));
+    }
+    assert(retry.Due(now, 0, 30)); // A manual request can shorten the local delay.
+    retry = {};
+    assert(retry.Due(now, now + 7200, 30)); // A reduced normal interval takes effect.
+
     char dir[] = "/tmp/note4c-protocol-test-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir));
     Codec();
     Dida();
+    DidaMissingReceiptDoesNotBlock();
+    DidaDuePointAndCompletion();
     LinkedCleanup();
     ReboundOfficialList();
+    DavSubscriptions();
     assert(!chdir("/"));
     std::filesystem::remove_all(dir);
     puts("CalDAV codecs, versioned Dida writes, account isolation, migration and local retention passed.");

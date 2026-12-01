@@ -23,7 +23,7 @@ bool Preview(bool calendar = false);
 // 录音任务持有音频设备期间同步播放，返回是否启用过功放，以便清理麦克风队列。
 bool PlayRecordingTone(AudioCodec& codec, bool start);
 void Tick(bool station_connected, bool local_service);
-int NextWakeSeconds(bool wifi_enabled);
+int NextWakeSeconds();
 bool WantsCacheConnection();
 void NoteConnectionAttempt();
 bool CacheBusy();

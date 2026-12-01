@@ -84,6 +84,7 @@ public:
     // The async SSD2683 path snapshots the framebuffer, so navigation can keep
     // updating/queuing the latest frame while a fast waveform is in progress.
     bool AllowsInputDuringRefresh() const;
+    bool FrameWaitingToStart(int64_t input_us);
     bool FrameWasVisibleAt(int64_t release_us);
     // Force a full e-paper refresh on the next immediate update.
     void RequestUrgentFullRefresh() override;
@@ -241,6 +242,7 @@ private:
     void WaitForFastBySlot();
     void CommitWaveformLocked();
     bool sending_frame_ = false;
+    int64_t last_snapshot_us_ = 0;
     int64_t frame_visible_since_us_ = 0;
     bool prev_buffer_synced = false;  // 标志：prev_buffer 是否已与屏幕同步
     bool refresh_in_progress = false;

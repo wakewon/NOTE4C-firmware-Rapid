@@ -3,6 +3,7 @@
 #include <cJSON.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -39,11 +40,11 @@ bool PrivateV4(View host) {
            (parts[0] == 192 && parts[1] == 168);
 }
 
-bool ValidBase(View base, bool mock) {
+bool ValidAddress(View base, bool mock, bool full) {
     const View scheme = mock ? "http://" : "https://";
     if (base.size() > 240 || !base.starts_with(scheme)) return false;
     base.remove_prefix(scheme.size());
-    const auto slash = base.find('/');
+    const auto slash = base.find_first_of("/?");
     const auto authority = base.substr(0, slash);
     const auto colon = authority.find(':');
     const auto host = authority.substr(0, colon);
@@ -64,6 +65,19 @@ bool ValidBase(View base, bool mock) {
         if (i == host.size()) return false;
     }
     if (slash == View::npos) return true;
+    if (full) {
+        const auto tail = base.substr(slash);
+        constexpr View punctuation = "-._~:/?@!$&'()*+,;=";
+        for (size_t i = 0; i < tail.size(); ++i) {
+            if (tail[i] == '%') {
+                if (i + 2 >= tail.size() || !std::isxdigit(static_cast<unsigned char>(tail[i + 1])) ||
+                    !std::isxdigit(static_cast<unsigned char>(tail[i + 2]))) return false;
+                i += 2;
+            } else if (!Alnum(tail[i]) && punctuation.find(tail[i]) == View::npos) return false;
+        }
+        return true;
+    }
+    if (base[slash] != '/') return false;
     auto path = base.substr(slash + 1);
     while (!path.empty()) {
         const size_t next = path.find('/');
@@ -285,25 +299,50 @@ uint32_t Le32(const uint8_t* p) {
 }
 }  // namespace
 
+std::string ProviderOrigin(std::string_view url) {
+    const auto scheme = url.find("://");
+    if (scheme == url.npos) return {};
+    std::string origin(url.substr(0, url.find_first_of("/?#", scheme + 3)));
+    std::transform(origin.begin(), origin.end(), origin.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (origin.starts_with("https://") && origin.ends_with(":443")) origin.resize(origin.size() - 4);
+    if (origin.starts_with("http://") && origin.ends_with(":80")) origin.resize(origin.size() - 3);
+    return origin;
+}
+
+std::string ProviderConfig::Endpoint(VoiceApi api) const {
+    if (full_urls) return api == VoiceApi::Speech ? tts_url : api == VoiceApi::Chat ? chat_base : audio_base;
+    std::string base = api == VoiceApi::Chat ? chat_base : audio_base;
+    if (base.ends_with('/')) base.pop_back();
+    return base + (api == VoiceApi::Chat     ? "/chat/completions"
+                   : api == VoiceApi::Speech ? "/v1/tools/tts"
+                                             : "/v1/tools/asr");
+}
+
+const std::string& ProviderConfig::SpeechKey() const {
+    return full_urls && ProviderOrigin(tts_url) != ProviderOrigin(audio_base) ? tts_key : audio_key;
+}
+
 bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
     error.clear();
     auto valid_key = [](View key) {
         return key.size() <= 512 &&
                std::all_of(key.begin(), key.end(), [](char c) { return c >= 33 && c <= 126; });
     };
-    if (!ValidBase(c.chat_base, c.allow_lan_mock) || !ValidBase(c.audio_base, c.allow_lan_mock))
+    if (!ValidAddress(c.chat_base, c.allow_lan_mock, c.full_urls) ||
+        !ValidAddress(c.audio_base, c.allow_lan_mock, c.full_urls) ||
+        (c.full_urls && (c.cache_reminders || !c.tts_url.empty()) &&
+         !ValidAddress(c.tts_url, c.allow_lan_mock, true)))
         error = "服务地址格式不正确";
-    else if (c.allow_lan_mock && (!c.audio_key.empty() || !c.chat_key.empty()))
+    else if (c.allow_lan_mock && (!c.audio_key.empty() || !c.chat_key.empty() || !c.tts_key.empty()))
         error = "局域网模拟模式必须清空所有云密钥";
-    else if (!c.allow_lan_mock && c.audio_base != "https://api.deepseek.com" &&
-             c.audio_base != "https://api.deepseek.com/")
-        error = "语音服务地址须为 DeepSeek 官方 HTTPS 地址";
-    else if (!valid_key(c.audio_key) || !valid_key(c.chat_key))
+    else if (!valid_key(c.audio_key) || !valid_key(c.chat_key) || !valid_key(c.tts_key))
         error = "密钥格式不正确";
-    else if (!c.chat_key.empty() && c.chat_key == c.audio_key &&
-             c.chat_base != "https://api.deepseek.com" &&
-             !View(c.chat_base).starts_with("https://api.deepseek.com/"))
-        error = "不同聊天服务须使用独立密钥";
+    else if ((!c.chat_key.empty() && c.chat_key == c.audio_key &&
+              ProviderOrigin(c.chat_base) != ProviderOrigin(c.audio_base)) ||
+             (!c.tts_key.empty() &&
+              ((c.tts_key == c.audio_key && ProviderOrigin(c.tts_url) != ProviderOrigin(c.audio_base)) ||
+               (c.tts_key == c.chat_key && ProviderOrigin(c.tts_url) != ProviderOrigin(c.chat_base)))))
+        error = "不同来源的接口请使用各自的密钥";
     else if (c.chat_model.empty() || c.chat_model.size() > 96 ||
              !std::all_of(c.chat_model.begin(), c.chat_model.end(), [](char v) {
                  return Alnum(v) || v == '-' || v == '.' || v == '_' || v == '/' || v == ':';

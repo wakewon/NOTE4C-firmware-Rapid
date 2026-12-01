@@ -15,10 +15,12 @@ bool Synchronize(const std::string &device, const std::string &installation, int
 std::string JobId(const std::string &installation, uint32_t local_id);
 bool Configure(std::string key, std::string device); // Empty key disables sync.
 void Init();
+bool ClearConnection(); // Called under the exclusive service lock.
 bool Due();
 uint32_t Revision();
 bool Busy();
 void Tick(bool online);
-void RequestSync();
-std::string Status();
+void RequestSync(bool calendar = false);
+std::string CalendarStatus();
+std::string Status(bool compact = false);
 } // namespace official

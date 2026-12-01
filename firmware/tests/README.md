@@ -33,7 +33,7 @@ empty lists, settings tab/option focus, navigation wrap and help rendering.
 
 ## Outlook calendar snapshots
 
-From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, read compatibility for legacy checklist categories, rejection of category writes, and cache preservation on incomplete results. The UI test above also exercises an event and a local task with the same numeric ID.
+From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, read compatibility for legacy checklist categories, rejection of category writes, cache preservation on incomplete results, and round-tripping pending calendar edits with their transaction IDs and ETags. The UI test above also exercises an event and a local task with the same numeric ID.
 
 ```sh
 cc -fsanitize=address,undefined -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4c_outlook_json.o
@@ -219,6 +219,8 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread -DPLANNER_DIRECTORY='"."' \
   main/common/planner.cc main/common/official_todos.cc /tmp/n4-agenda-json.o -lexpat -o /tmp/n4-agenda-test
 /tmp/n4-agenda-test
 ```
+
+The Dida fixture covers server-assigned IDs, a lost create response, a failed ID lookup, multiple candidates, and later items in the same queue. It also covers completion readback, preservation of a local time range when the service returns only the due time, remote rescheduling and soft-deleted tasks.
 
 ### Independent migration of existing items
 

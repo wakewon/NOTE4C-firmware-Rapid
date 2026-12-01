@@ -4,6 +4,8 @@
 #include "common/voice_memos.h"
 #include "common/reminders.h"
 #include "common/outlook_sync.h"
+#include "common/agenda_settings.h"
+#include "common/calendar_bulletin.h"
 #include "common/official_todos.h"
 #include "common/almanac.h"
 #include "common/time_zone.h"
@@ -47,7 +49,8 @@ namespace {
 constexpr char kTag[] = "Application";
 constexpr char kSyncNamespace[] = "sync";
 constexpr char kSyncIntervalKey[] = "sync_interval";
-constexpr char kWifiEnabledKey[] = "wifi_enabled";
+constexpr char kWifiEnabledKey[] = "wifi_enabled"; // Previous two-state setting.
+constexpr char kWifiPolicyKey[] = "wifi_policy";
 constexpr char kGalleryNamespace[] = "gallery";
 constexpr char kSlideshowIntervalKey[] = "slide_min";
 // Positions in the settings item list built in Initialize(); checked against
@@ -57,8 +60,9 @@ constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
 constexpr int kSettingsReminderVolumeIndex = 6;
 constexpr int kSettingsOutlookIndex = 7;
-constexpr int kSettingsOfficialIndex = 9;
-constexpr int kSettingsSlideshowIndex = 11;
+constexpr int kSettingsOfficialIndex = 8;
+constexpr int kSettingsSlideshowIndex = 10;
+constexpr int kSettingsBoardIndex = 11;
 constexpr int kSettingsNetworkSyncIndex = 13;
 constexpr int kSettingsWifiIndex = 14;
 constexpr int kSettingsHttpServerIndex = 15;
@@ -187,7 +191,7 @@ constexpr bool ShouldRunScheduledNetworkSync(bool wifi_enabled,
     return wifi_enabled && interval_minutes > 0 && remaining_seconds == 0;
 }
 
-// The periodic setting is only a schedule. It must never override the user's
+// The periodic setting is the only background Wi-Fi wake source. It must never override the user's
 // persisted Wi-Fi switch, including on a timer wake with an already-due sync.
 static_assert(!ShouldRunScheduledNetworkSync(false, 10, 0));
 static_assert(!ShouldRunScheduledNetworkSync(true, 0, 0));
@@ -603,14 +607,16 @@ bool IsValidNetworkSyncInterval(int value) {
 // The three helpers below report whether they actually changed anything, so
 // UpdateStatusBarForUi() can tell a real state transition from an echo of one
 // a button handler already applied.
-bool UpdateWifiSettingsItem(rawdraw::SettingsRenderer* renderer, bool enabled, bool connected,
-                            const char* value = nullptr) {
+const char* WifiPolicyLabel(WifiPolicy policy) {
+    return policy == WifiPolicy::Always ? "保持开启" : policy == WifiPolicy::OnDemand ? "按需连接" : "关";
+}
+
+bool UpdateWifiSettingsItem(rawdraw::SettingsRenderer* renderer, WifiPolicy policy, bool connected,
+                            const char* status = nullptr) {
     if (!renderer) return false;
-    const bool checked_changed = renderer->UpdateChecked(kSettingsWifiIndex, enabled);
-    const bool value_changed = renderer->UpdateItem(
-        kSettingsWifiIndex,
-        value ? value : (!enabled ? "已关闭" : (connected ? "已连接" : "按需连接")));
-    return checked_changed || value_changed;
+    std::string value = WifiPolicyLabel(policy);
+    if (policy != WifiPolicy::Off && (status || connected)) value += std::string(" · ") + (status ? status : "已连接");
+    return renderer->UpdateItem(kSettingsWifiIndex, value);
 }
 
 bool UpdateLanIpSettingsItem(rawdraw::SettingsRenderer* renderer, const std::string& ip_address) {
@@ -671,9 +677,9 @@ void Application::Initialize(bool display_stall_recovery_boot,
         slideshow_interval_minutes_ = 5;
     }
     Settings sync_nvs(kSyncNamespace, false);
-    network_sync_interval_minutes_ = sync_nvs.GetInt(kSyncIntervalKey, 0);
-    wifi_enabled_.store(sync_nvs.GetBool(kWifiEnabledKey, false),
-                        std::memory_order_release);
+    network_sync_interval_minutes_ = sync_nvs.GetInt(kSyncIntervalKey, 30);
+    const int policy = sync_nvs.GetInt(kWifiPolicyKey, sync_nvs.GetBool(kWifiEnabledKey, false) ? 1 : 0);
+    wifi_policy_ = policy >= 0 && policy <= 2 ? static_cast<WifiPolicy>(policy) : WifiPolicy::Off;
     if (!IsValidNetworkSyncInterval(network_sync_interval_minutes_)) {
         network_sync_interval_minutes_ = 0;
     }
@@ -712,6 +718,8 @@ void Application::Initialize(bool display_stall_recovery_boot,
     reminder::LoadSettings();
     outlook::Init();
     official::Init();
+    bulletin::InitRotation();
+    agenda::InitSettings();
 
     const bool charger_wakeup =
         (wakeup_causes & (1UL << ESP_SLEEP_WAKEUP_EXT0)) != 0 ||
@@ -848,7 +856,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     if (scheduler_timer_wake_) {
         slideshow_due_ = IsSlideshowDue();
         network_sync_pending_ = ShouldRunScheduledNetworkSync(
-            wifi_enabled_.load(std::memory_order_acquire),
+            WifiEnabled(),
             network_sync_interval_minutes_,
             SecondsUntilNetworkSync());
         // Consuming a due job re-arms its own deadline, and only its own. The
@@ -869,7 +877,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
                  display_invalidation_due_ ? 1 : 0, retained_photo_index);
     }
     ESP_LOGI(kTag, "Network policy: wifi_enabled=%d sync_interval=%d scheduled_sync=%d",
-             wifi_enabled_.load(std::memory_order_acquire) ? 1 : 0,
+             WifiEnabled() ? 1 : 0,
              network_sync_interval_minutes_, network_sync_pending_ ? 1 : 0);
 
     SetDeviceState(kDeviceStateStarting);
@@ -1079,11 +1087,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
                          }});
         items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
-        items.push_back({"登录网址", outlook::VerificationSite(), nullptr, rawdraw::SettingsItemType::Normal, false});
         items.push_back(
-            {"待办同步", official::Status(), nullptr, rawdraw::SettingsItemType::Action, false, [this]() {
+            {"待办同步", official::Status(true), nullptr, rawdraw::SettingsItemType::Action, false, [this]() {
                  official::RequestSync();
-                 if (official::Due() && !wifi_connected_.load() && wifi_enabled_.load() &&
+                 if (official::Due() && !wifi_connected_.load() && WifiEnabled() &&
                      !wifi_connect_deadline_us_)
                      StartInteractiveWifiAttempt();
              }});
@@ -1094,11 +1101,17 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              ApplySlideshowInterval(
                                  NextSlideshowInterval(slideshow_interval_minutes_));
                          }});
+        items.push_back({"资讯轮播", FormatMinutesLabel(bulletin::RotationMinutes()), nullptr, rawdraw::SettingsItemType::Action, false,
+                         [sr]() {
+                             const int m = bulletin::RotationMinutes();
+                             if (bulletin::SetRotationMinutes(m == 5 ? 10 : m == 10 ? 30 : m == 30 ? 60 : m == 60 ? 120 : 5))
+                                 sr->UpdateItem(kSettingsBoardIndex, FormatMinutesLabel(bulletin::RotationMinutes()));
+                         }});
         items.push_back({"网络", "", nullptr, rawdraw::SettingsItemType::Section, false});
         items.push_back({"定时联网",
                          FormatNetworkSyncLabel(
                              network_sync_interval_minutes_,
-                             wifi_enabled_.load(std::memory_order_acquire)),
+                             WifiEnabled()),
                          nullptr,
                          rawdraw::SettingsItemType::Action, false,
                          [this, sr]() {
@@ -1111,40 +1124,24 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              sr->UpdateItem(kSettingsNetworkSyncIndex,
                                             FormatNetworkSyncLabel(
                                                 next,
-                                                wifi_enabled_.load(
-                                                    std::memory_order_acquire)));
+                                                WifiEnabled()));
                              ESP_LOGI(kTag, "Periodic network session set to %s",
                                       FormatMinutesLabel(next).c_str());
                          }});
-        items.push_back({"Wi-Fi",
-                         wifi_enabled_.load(std::memory_order_acquire)
-                             ? "未连接" : "已关闭",
-                         nullptr, rawdraw::SettingsItemType::Checkbox,
-                         wifi_enabled_.load(std::memory_order_acquire),
+        items.push_back({"Wi-Fi", WifiPolicyLabel(wifi_policy_), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this, sr]() {
-                             const bool enabled =
-                                 wifi_enabled_.load(std::memory_order_acquire);
-                             if (enabled) {
-                                 // Same teardown as a remote request, so the
-                                 // two entry points cannot drift apart.
-                                 DisableWifiAndPersist("settings toggle");
-                                 UpdateWifiSettingsItem(sr, false, false);
+                             const auto next = static_cast<WifiPolicy>((static_cast<int>(wifi_policy_.load()) + 1) % 3);
+                             if (next == WifiPolicy::Off) {
+                                 DisableWifiAndPersist("settings");
                                  UpdateLanIpSettingsItem(sr, "");
                              } else {
-                                 ESP_LOGI(kTag, "Wi-Fi setting toggled ON");
-                                 wifi_enabled_.store(true, std::memory_order_release);
-                                 Settings nvs(kSyncNamespace, true);
-                                 nvs.SetBool(kWifiEnabledKey, true);
+                                 wifi_policy_ = next;
+                                 Settings(kSyncNamespace, true).SetInt(kWifiPolicyKey, static_cast<int>(next));
+                                 wifi_retry_after_us_ = 0;
                                  ResetNetworkSyncDeadline();
-                                 UpdateWifiSettingsItem(sr, true, false, "连接中");
-                                 StartInteractiveWifiAttempt();
+                                 if (!wifi_connected_ && !wifi_connect_deadline_us_ && !battery_critical_)
+                                     StartInteractiveWifiAttempt();
                              }
-                             sr->UpdateItem(
-                                 kSettingsNetworkSyncIndex,
-                                 FormatNetworkSyncLabel(
-                                     network_sync_interval_minutes_,
-                                     wifi_enabled_.load(
-                                         std::memory_order_acquire)));
                              UpdateStatusBarForUi();
                          }});
         items.push_back({"网页管理", "打开", nullptr, rawdraw::SettingsItemType::Action, false,
@@ -1194,14 +1191,10 @@ void Application::Initialize(bool display_stall_recovery_boot,
         Schedule([this, event, data]() { HandleNetworkEvent(event, data); });
     });
 
-    const bool sync_clock_due = network_sync_pending_;
-    const bool warm_reminders = scheduler_timer_wake_ && !battery_critical_ && wifi_enabled_.load() &&
-                                reminder::WantsCacheConnection();
-    if (sync_clock_due || warm_reminders) {
-        network_sync_pending_ = true;
-        StartScheduledNetworkSync(sync_clock_due, warm_reminders);
+    if (network_sync_pending_ && !battery_critical_) {
+        StartScheduledNetworkSync();
         MarkBootRecord(kBootFlagNetworkSession);
-    } else if (!battery_critical_ && wifi_enabled_.load(std::memory_order_acquire) &&
+    } else if (!battery_critical_ && WifiEnabled() &&
                (boot_kind_ == BootKind::ColdBoot || boot_kind_ == BootKind::UserRestart ||
                 (waking_to_record && voice::MemoWorkerBusy() && VoiceProviderReady()))) {
         // Wi-Fi is joined when something needs it, not on every wake: a key
@@ -1379,7 +1372,7 @@ bool Application::ExitWifiConfigPortal(const char* trigger) {
     // 10 s scan running. IsConfigMode() then stayed true and blocked idle
     // sleep until the battery was empty.
     StopConfigApIfRunning();
-    if (wifi_enabled_.load(std::memory_order_acquire)) {
+    if (WifiEnabled()) {
         StartInteractiveWifiAttempt();
     }
     return true;
@@ -1479,7 +1472,7 @@ bool Application::ActivateDesktopItem(ui::RawDrawPageId page) {
         // Both shortcuts reach this path, including on a cold boot with Wi-Fi
         // disabled. The config portal must release its AP netif and port first.
         EnsureNetworkInitialized();
-        if (wifi_enabled_.load(std::memory_order_acquire) && !battery_critical_ && !was_config &&
+        if (WifiEnabled() && !battery_critical_ && !was_config &&
             !WifiManager::GetInstance().IsConnected()) {
             // Wi-Fi is no longer up after every wake. Join it first so the
             // page is served on the home network; the connection event (or
@@ -1496,7 +1489,7 @@ bool Application::ActivateDesktopItem(ui::RawDrawPageId page) {
             manager.StopApTransferMode(false);
         }
         manager.SwitchPage(page);
-        if (was_config && wifi_enabled_.load(std::memory_order_acquire)) StartInteractiveWifiAttempt();
+        if (was_config && WifiEnabled()) StartInteractiveWifiAttempt();
     }
     interactive_sleep_deadline_us_ = esp_timer_get_time() + InteractiveWindowUs();
     return true;
@@ -1756,7 +1749,7 @@ void Application::ApplyAlerts(ui::RawDrawStatusBarData& data, int level, bool ch
         else if (level >= kLowBatteryAlertClearPercent) battery_alert_ = false;
     }
     data.battery_alert = battery_alert_;
-    data.network_alert = wifi_enabled_.load(std::memory_order_acquire) &&
+    data.network_alert = WifiEnabled() &&
                          s_retained_schedule.network_failed != 0;
 }
 
@@ -1769,11 +1762,12 @@ void Application::SetNetworkFailed(bool failed) {
 }
 
 void Application::DisableWifiAndPersist(const char* reason) {
-    wifi_enabled_.store(false, std::memory_order_release);
+    wifi_policy_ = WifiPolicy::Off;
+    wifi_retry_after_us_ = 0;
     // Switched off on purpose: nothing to warn about, now or after re-enabling.
     SetNetworkFailed(false);
     Settings sync_nvs(kSyncNamespace, true);
-    sync_nvs.SetBool(kWifiEnabledKey, false);
+    sync_nvs.SetInt(kWifiPolicyKey, static_cast<int>(WifiPolicy::Off));
     wifi_connect_deadline_us_ = 0;
     if (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsLanHttpServerRunning()) {
         rawdraw_ui_manager_->StopLanHttpServer();
@@ -1806,9 +1800,9 @@ void Application::EnsureNetworkInitialized() {
 }
 
 bool Application::RequestVoiceConnection() {
-    if (!wifi_enabled_.load(std::memory_order_acquire)) return false;
+    if (!WifiEnabled()) return false;
     Schedule([this] {
-        if (battery_critical_ || !wifi_enabled_.load(std::memory_order_acquire) ||
+        if (battery_critical_ || !WifiEnabled() ||
             WifiManager::GetInstance().IsConnected() || wifi_connect_deadline_us_ > 0 ||
             (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsApTransferModeRunning()) ||
             WifiManager::GetInstance().IsConfigMode()) return;
@@ -1818,7 +1812,7 @@ bool Application::RequestVoiceConnection() {
 }
 
 void Application::StartInteractiveWifiAttempt() {
-    if (!wifi_enabled_.load(std::memory_order_acquire)) {
+    if (!WifiEnabled()) {
         ESP_LOGI(kTag, "Wi-Fi attempt suppressed because switch is OFF");
         return;
     }
@@ -1829,29 +1823,23 @@ void Application::StartInteractiveWifiAttempt() {
     WifiManager::GetInstance().StartStation();
 }
 
-void Application::RequestOutlookSync() {
-    if (outlook::Request() && !wifi_connected_.load() && wifi_enabled_.load() &&
+void Application::RequestOutlookSync(bool audit) {
+    if (outlook::Request(false, audit) && !wifi_connected_.load() && WifiEnabled() &&
         !battery_critical_ && !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()))
         StartInteractiveWifiAttempt();
 }
 
-void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminders) {
-    if (!wifi_enabled_.load(std::memory_order_acquire)) {
+void Application::StartScheduledNetworkSync() {
+    if (!WifiEnabled()) {
         ESP_LOGI(kTag, "Scheduled network session suppressed because Wi-Fi switch is OFF");
         network_sync_pending_ = false;
         scheduled_network_jobs_pending_ = 0;
         return;
     }
 
-    cache_connection_extended_ = false;
     network_session_connected_ = false;
-    scheduled_network_jobs_pending_ = sync_clock ? kScheduledNetworkJobTimeSync : 0;
-    if (outlook::Due() || official::Due() || almanac::Due(CurrentLocalDateKey() / 10000))
-        scheduled_network_jobs_pending_ |= kScheduledNetworkJobCalendar;
-    if (cache_reminders) {
-        scheduled_network_jobs_pending_ |= kScheduledNetworkJobReminderCache;
-        reminder::NoteConnectionAttempt();
-    }
+    network_sync_pending_ = true;
+    scheduled_network_jobs_pending_ = kScheduledNetworkJobTimeSync;
     ESP_LOGI(kTag,
              "Scheduled network session: starting Wi-Fi with %lld s timeout jobs=0x%lx",
              static_cast<long long>(kNetworkSyncTimeoutUs / 1000000),
@@ -1859,6 +1847,21 @@ void Application::StartScheduledNetworkSync(bool sync_clock, bool cache_reminder
     EnsureNetworkInitialized();
     network_sync_deadline_us_ = esp_timer_get_time() + kNetworkSyncTimeoutUs;
     WifiManager::GetInstance().StartStation();
+}
+
+void Application::CheckScheduledJobsOnConnection() {
+    if (!network_sync_pending_ || !wifi_connected_.load()) return;
+    const auto previous = scheduled_network_jobs_pending_;
+    if (outlook::Due() || official::Due() || almanac::Due(CurrentLocalDateKey() / 10000))
+        scheduled_network_jobs_pending_ |= kScheduledNetworkJobCalendar;
+    if (!(previous & kScheduledNetworkJobReminderCache) && reminder::WantsCacheConnection()) {
+        scheduled_network_jobs_pending_ |= kScheduledNetworkJobReminderCache;
+        reminder::NoteConnectionAttempt();
+    }
+    if (previous != scheduled_network_jobs_pending_) {
+        const int seconds = scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar ? 155 : 110;
+        network_sync_deadline_us_ = esp_timer_get_time() + int64_t(seconds) * 1000000;
+    }
 }
 
 void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data) {
@@ -1881,7 +1884,7 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
                 ESP_LOGI(kTag, "sys_evt stack headroom after connect: %u bytes",
                          static_cast<unsigned>(uxTaskGetStackHighWaterMark(event_task)));
             }
-            if (!wifi_enabled_.load(std::memory_order_acquire)) {
+            if (!WifiEnabled()) {
                 ESP_LOGW(kTag, "Ignoring late Wi-Fi connection because switch is OFF");
                 WifiManager::GetInstance().StopStation();
                 break;
@@ -1891,12 +1894,7 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             network_session_connected_ = true;
             SetNetworkFailed(false);
             OpenServicesWaitingForWifi(update_interactive_ui);
-            // Only extend after DHCP. An absent access point still receives
-            // the ordinary 35-second connection budget.
-            if ((scheduled_network_jobs_pending_ & (kScheduledNetworkJobReminderCache | kScheduledNetworkJobCalendar)) && !cache_connection_extended_) {
-                network_sync_deadline_us_ = esp_timer_get_time() + ((scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar) ? 155LL : 110LL) * 1000000;
-                cache_connection_extended_ = true;
-            }
+            CheckScheduledJobsOnConnection();
             if (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobTimeSync)) {
                 StartSntpClockSyncOnce();
                 sntp_wait_started_us_ = esp_timer_get_time();
@@ -1932,7 +1930,7 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             if (rawdraw_ui_manager_) {
                 UpdateWifiSettingsItem(
                     rawdraw_ui_manager_->GetSettingsRenderer(),
-                    wifi_enabled_.load(std::memory_order_acquire), false,
+                    wifi_policy_, false,
                     "连接中");
             }
             break;
@@ -1986,7 +1984,7 @@ void Application::CompleteScheduledNetworkJob(uint32_t job) {
 void Application::FinishScheduledNetworkSession(const char* reason) {
     // A timer wake sleeps right after this, so the radio goes now; a session
     // a key press turned interactive leaves it to the common linger.
-    if (scheduler_timer_wake_ || !wifi_connected_.load(std::memory_order_acquire)) {
+    if (!KeepWifiOn() && (scheduler_timer_wake_ || !wifi_connected_.load(std::memory_order_acquire))) {
         StopSntpIfStarted();
         if (network_initialized_) {
             WifiManager::GetInstance().StopStation();
@@ -1996,7 +1994,7 @@ void Application::FinishScheduledNetworkSession(const char* reason) {
     network_sync_pending_ = false;
     scheduled_network_jobs_pending_ = 0;
     network_sync_deadline_us_ = 0;
-    ESP_LOGI(kTag, "Scheduled network session finished: %s; Wi-Fi stopped",
+    ESP_LOGI(kTag, "Scheduled network session finished: %s",
              reason ? reason : "unspecified");
 }
 
@@ -2296,8 +2294,6 @@ void Application::CommitLowPowerSleep() {
     }
     if (network_sync_interval_minutes_ <= 0) {
         s_retained_schedule.sync_due_rtc_us = 0;
-    } else if (SecondsUntilNetworkSync() == 0) {
-        ResetNetworkSyncDeadline();
     }
     int display_invalidation_seconds = 0;
     const ui::PersistentDisplayMetadata committed_metadata = RetainedDisplayMetadata();
@@ -2314,7 +2310,7 @@ void Application::CommitLowPowerSleep() {
              display_invalidation_seconds);
 
     const int slideshow_remaining = SecondsUntilSlideshow();
-    const int sync_remaining = wifi_enabled_.load(std::memory_order_acquire)
+    const int sync_remaining = WifiEnabled()
                                    ? SecondsUntilNetworkSync()
                                    : -1;
 
@@ -2332,9 +2328,9 @@ void Application::CommitLowPowerSleep() {
                  battery_level_at_boot_);
     } else {
         consider_deadline(slideshow_remaining);
-        consider_deadline(sync_remaining);
+        consider_deadline(sync_remaining == 0 ? 1 : sync_remaining);
         consider_deadline(display_invalidation_seconds);
-        consider_deadline(reminder::NextWakeSeconds(wifi_enabled_.load(std::memory_order_acquire)));
+        consider_deadline(reminder::NextWakeSeconds());
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -2463,6 +2459,16 @@ bool Application::NetworkInUse(int64_t now_us) const {
 // has to be visible in NetworkInUse(); when the last one finishes, the radio
 // stays up for the linger and then goes, as after a scheduled sync.
 void Application::PumpNetworkLinger(int64_t now_us) {
+    if (KeepWifiOn()) {
+        network_release_at_us_ = 0;
+        if (!scheduler_timer_wake_ && !wifi_connected_ && !wifi_connect_deadline_us_ && !network_sync_pending_ &&
+            now_us >= wifi_retry_after_us_ && !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
+            (!network_initialized_ || !WifiManager::GetInstance().IsConfigMode()) && !manual_sleep_requested_) {
+            wifi_retry_after_us_ = now_us + 90LL * 1000000;
+            StartInteractiveWifiAttempt();
+        }
+        return;
+    }
     if (!wifi_connected_.load(std::memory_order_acquire)) {
         network_release_at_us_ = 0;
         return;
@@ -2503,6 +2509,8 @@ void Application::HandleSntpSynchronized() {
     if (network_sync_pending_) {
         // Also after a press turned the scheduled wake interactive: the
         // session it started still has to end with the radio off.
+        // A corrected RTC may have crossed a service deadline after DHCP.
+        CheckScheduledJobsOnConnection();
         CompleteScheduledNetworkJob(kScheduledNetworkJobTimeSync);
     } else if (!scheduler_timer_wake_ && sleep_phase_ == SleepPhase::Awake) {
         // Clock and status-bar text are monochrome. A successful sync must not
@@ -2551,18 +2559,30 @@ void Application::Run() {
             }
             if (external_power_present_) {
                 auto action=outlook::PollUsb();
-                if (action == outlook::UsbAction::Official && !wifi_connected_.load() && wifi_enabled_.load() &&
+                if (action == outlook::UsbAction::Official && !wifi_connected_.load() && WifiEnabled() &&
                     !wifi_connect_deadline_us_)
                     StartInteractiveWifiAttempt();
-                if (action==outlook::UsbAction::Sync) RequestOutlookSync();
+                if (action == outlook::UsbAction::Sync || action == outlook::UsbAction::Audit)
+                    RequestOutlookSync(action == outlook::UsbAction::Audit);
                 if (action == outlook::UsbAction::Web)
                     printf("Open Web Management on the device to start a session.\n");
             }
             if (rawdraw_ui_manager_ && !management::Active() && rawdraw_ui_manager_->IsHttpServerRunning())
                 rawdraw_ui_manager_->StopApTransferMode(false);
             const bool online = wifi_connected_.load(std::memory_order_acquire);
-            if (outlook::TakeStationRequest() && !online && wifi_enabled_.load() &&
-                !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) StartInteractiveWifiAttempt();
+            // On USB or external power there may be no deep-sleep wake to consume this deadline.
+            if (!scheduler_timer_wake_ && !network_sync_pending_ && !wifi_connect_deadline_us_ &&
+                ShouldRunScheduledNetworkSync(WifiEnabled(), network_sync_interval_minutes_, SecondsUntilNetworkSync()) &&
+                !(network_initialized_ && WifiManager::GetInstance().IsConfigMode())) {
+                ResetNetworkSyncDeadline();
+                if (online) {
+                    StopSntpIfStarted();
+                    StartSntpClockSyncOnce();
+                    sntp_wait_started_us_ = tick;
+                } else if (!IsLocalHttpServiceRunning(rawdraw_ui_manager_.get())) {
+                    StartScheduledNetworkSync();
+                }
+            }
             const bool sync_network =
                 online &&
                 (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar));
@@ -2578,8 +2598,7 @@ void Application::Run() {
             if (rawdraw_ui_manager_ && rawdraw_ui_manager_->GetCurrentPage() == ui::RawDrawPageId::Settings) {
                 auto* settings = rawdraw_ui_manager_->GetSettingsRenderer();
                 bool changed = settings && settings->UpdateItem(kSettingsOutlookIndex, outlook::Status());
-                if (settings) changed |= settings->UpdateItem(kSettingsOfficialIndex, official::Status());
-                if (settings) changed |= settings->UpdateItem(kSettingsOutlookIndex + 1, outlook::VerificationSite());
+                if (settings) changed |= settings->UpdateItem(kSettingsOfficialIndex, official::Status(true));
                 if (changed)
                     rawdraw_ui_manager_->RequestActivePageRefresh(ui::RefreshIntent::FastBwDeferredInteraction);
             }
@@ -2627,6 +2646,9 @@ void Application::Run() {
         auto* lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
         bool display_busy = lcd != nullptr && lcd->IsRefreshPending();
         const int64_t now_us = esp_timer_get_time();
+
+        if (sleep_phase_ == SleepPhase::Awake && rawdraw_ui_manager_ && rawdraw_ui_manager_->WaitingInputPulse(now_us))
+            Board::GetInstance().FlashActivityLed();
 
         if (restart_requested_ && !memo_busy &&
             (!display_busy || now_us - restart_requested_at_us_ >= kRestartDisplayWaitUs)) {
@@ -2744,7 +2766,7 @@ void Application::Run() {
             if (rawdraw_ui_manager_) {
                 const bool changed = UpdateWifiSettingsItem(
                     rawdraw_ui_manager_->GetSettingsRenderer(),
-                    wifi_enabled_.load(std::memory_order_acquire), false,
+                    wifi_policy_, false,
                     "连接超时");
                 if (changed && !InInputScope()) {
                     rawdraw_ui_manager_->RequestActivePageRefresh(
@@ -2822,7 +2844,8 @@ void Application::Run() {
                         continue;
                     }
                 }
-                EnterScheduledSleep();
+                if (KeepWifiOn()) PromoteScheduledWakeToInteractive("always-on Wi-Fi");
+                else EnterScheduledSleep();
             }
         } else {
             const bool manual_sleep_requested =
@@ -2854,7 +2877,7 @@ void Application::Run() {
             const bool idle_sleep_allowed =
                 ShouldEnterIdleSleep(idle_deadline_reached,
                                      external_power_present_) &&
-                !local_service_running;
+                !local_service_running && !KeepWifiOn();
             display_busy = lcd != nullptr && lcd->IsRefreshPending();
             if ((manual_sleep_requested || idle_sleep_allowed) && !display_busy) {
                 EnterLowPowerSleep(manual_sleep_requested ? "manual request"
@@ -2962,7 +2985,8 @@ void Application::StopSound() {
 bool Application::CanEnterSleepMode() const {
     auto* display = Board::GetInstance().GetDisplay();
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
-    return !network_sync_pending_ && !voice::MemoBusy() && !official::Busy() && !outlook::Busy() &&
+    return wifi_policy_.load() != WifiPolicy::Always && !network_sync_pending_ &&
+           !voice::MemoBusy() && !official::Busy() && !outlook::Busy() &&
            !reminder::Busy() && !IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()) &&
            (lcd == nullptr || !lcd->IsRefreshPending());
 }
@@ -2988,13 +3012,14 @@ void Application::UpdateStatusBarForUi(bool request_refresh) {
         auto* sr = rawdraw_ui_manager_->GetSettingsRenderer();
         // Evaluate every helper before OR-ing: || would short-circuit and skip
         // the remaining state pushes as soon as one reported a change.
+        dirty |= sr && sr->UpdateItem(kSettingsBoardIndex, FormatMinutesLabel(bulletin::RotationMinutes()));
         dirty |= UpdateWifiSettingsItem(
-            sr, wifi_enabled_.load(std::memory_order_acquire), wifi_connected);
+            sr, wifi_policy_, wifi_connected);
         dirty |= sr && sr->UpdateItem(
             kSettingsNetworkSyncIndex,
             FormatNetworkSyncLabel(
                 network_sync_interval_minutes_,
-                wifi_enabled_.load(std::memory_order_acquire)));
+                WifiEnabled()));
         const std::string lan_ip = wifi_connected ? WifiManager::GetInstance().GetIpAddress() : "";
         dirty |= UpdateLanIpSettingsItem(sr, lan_ip);
 

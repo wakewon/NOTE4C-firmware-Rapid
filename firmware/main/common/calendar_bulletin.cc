@@ -5,6 +5,7 @@
 #include <mutex>
 #ifdef ESP_PLATFORM
 #include <esp_attr.h>
+#include <nvs.h>
 #else
 #define RTC_DATA_ATTR
 #endif
@@ -16,8 +17,35 @@ struct Stored {
 };
 RTC_DATA_ATTR Stored stored{};
 std::mutex mutex;
+std::atomic<int> rotation_minutes{30};
 std::atomic<uint32_t> revision{0};
 }  // namespace
+static bool ValidRotation(int m) { return m == 5 || m == 10 || m == 30 || m == 60 || m == 120; }
+void InitRotation() {
+#ifdef ESP_PLATFORM
+    nvs_handle_t h;
+    if (nvs_open("display", NVS_READONLY, &h) != ESP_OK) return;
+    int32_t m;
+    if (nvs_get_i32(h, "board_min", &m) == ESP_OK && ValidRotation(m)) rotation_minutes = m;
+    nvs_close(h);
+#endif
+}
+int RotationMinutes() { return rotation_minutes.load(); }
+bool SetRotationMinutes(int m) {
+    if (!ValidRotation(m)) return false;
+    std::lock_guard lock(mutex);
+    if (rotation_minutes == m) return true;
+#ifdef ESP_PLATFORM
+    nvs_handle_t h;
+    if (nvs_open("display", NVS_READWRITE, &h) != ESP_OK) return false;
+    const bool ok = nvs_set_i32(h, "board_min", m) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    if (!ok) return false;
+#endif
+    rotation_minutes = m;
+    ++revision;
+    return true;
+}
 Message Current(int64_t now) {
     std::lock_guard lock(mutex);
     if (!stored.text[0] || now < stored.received || now >= stored.expires) return {};

@@ -8,11 +8,17 @@ namespace agenda {
 struct Credentials {
     std::string collection, username, password;
 };
+struct DavCalendar {
+    std::string url, name;
+    int role = 1; // 0 off, 1 local completion, 3 reference, 4 reminder mirror
+    bool destination = false;
+    bool can_create = true; // False when DAV explicitly denies binding new members.
+};
 struct Resource {
     planner::Task task;
     std::string key, version, document;
     bool safe_to_edit = true;
-    std::string creation_marker{};
+    std::string creation_marker{}, uid{};
 };
 struct Reply {
     int status = 0;
@@ -24,7 +30,9 @@ using Transport =
 struct DavEntry {
     std::string href, version, data;
     bool event = false, todo = false, components = false, calendar = false;
-    std::string principal{}, home{}, name{};
+    std::string principal{}, name{};
+    std::vector<std::string> homes{};
+    bool privileges = false, bind = false;
 };
 bool DavResponse(const std::string& xml, std::vector<DavEntry>& entries);
 bool HttpsCollection(const std::string& url);
@@ -37,7 +45,8 @@ std::string CalendarCompletion(const std::string& original, bool done, int compl
 std::string CalendarDocument(const planner::Task& task, bool event, const std::string& uid, int offset,
                              const std::string& original = {});
 bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::string& install, int today,
-             int offset, const Transport& http, std::string& message, bool mirror_new);
+             int offset, const Transport& http, std::string& message, bool mirror_new,
+             const std::vector<DavCalendar>& calendars = {});
 bool SyncDida(const std::string& project, uint32_t scope, const std::string& install, int today, int offset,
               const Transport& http, std::string& message, bool mirror_new);
 uint32_t KeyNumber(const std::string& key);

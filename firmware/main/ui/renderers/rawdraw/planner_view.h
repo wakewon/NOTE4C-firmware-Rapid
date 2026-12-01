@@ -48,11 +48,14 @@ PlannerDayInfo DescribePlannerDay(int date);
 std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
                                                     const std::vector<planner::Task>& tasks, int today = 0, int minute = -1);
 
+std::vector<const planner::Task*> NextAnniversaries(const std::vector<planner::Task>& tasks, int date);
+
 struct BoardFrame {
     int64_t now=0;
     bulletin::Message live;
     bool manual_focus=true;
     int offset_minutes=0;
+    int period=bulletin::kPeriod;
 };
 // Dates use YYYYMMDD. A zero date displays the clock setup screen. Tasks are
 // sorted by the store. A nonnegative selection indexes the items in the visible period.

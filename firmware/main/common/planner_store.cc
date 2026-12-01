@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <map>
+#include <set>
 #include <cerrno>
 #include <cstdio>
 #include <limits>
@@ -31,6 +32,7 @@ constexpr uint32_t kCloudMagic = 0x354e4c50;      // PLN5 stores routing and dur
 constexpr uint32_t kLinkedMagic = 0x364e4c50;  // PLN6 adds the independent Outlook binding.
 constexpr uint32_t kScopedMagic = 0x374e4c50;  // PLN7: provider identities and versioned resources.
 constexpr uint32_t kMigrationMagic = 0x384e4c50; // PLN8 adds explicit migration sides in the cleanup flags.
+constexpr uint32_t kUnionMagic = 0x394e4c50; // PLN9 keeps per-side reconciliation flags.
 constexpr size_t kMaxKey = 1024;
 constexpr size_t kMaxArchived = 512;
 constexpr size_t kMaxScopes = 64;
@@ -50,6 +52,7 @@ using Clock = std::chrono::steady_clock;
 std::map<uint32_t, Clock::time_point> confirmed_purges;
 std::mutex mutex;
 Snapshot current;
+std::map<uint32_t, uint32_t> row_changed; // Last user-visible change, bounded by the local task limit.
 std::atomic<uint32_t> published_revision{0};
 bool loaded = false;
 int active_slot = -1;
@@ -97,7 +100,8 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
     const uint8_t* tail = end;
     if (Checksum(pos, size - 4) != Take(tail, 4)) return SlotState::Damaged;
     const auto magic = Take(pos, 4);
-    const bool migration = magic == kMigrationMagic;
+    const bool merging = magic == kUnionMagic;
+    const bool migration = merging || magic == kMigrationMagic;
     const bool scoped = migration || magic == kScopedMagic;
     const bool linked = scoped || magic == kLinkedMagic;
     const bool cloud = linked || magic == kCloudMagic;
@@ -181,8 +185,9 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
             task.cal_scope = Take(pos, 4);
             task.origin_id = Take(pos, 4);
             const auto cleanup = Take(pos, 1);
-            if (cleanup > (migration ? 15u : 3u)) return SlotState::Damaged;
-            task.migration_sides = cleanup >> 2;
+            if (cleanup > (merging ? 63u : migration ? 15u : 3u)) return SlotState::Damaged;
+            task.migration_sides = (cleanup >> 2) & 3;
+            task.detached_sides = cleanup >> 4;
             task.auto_purge = cleanup & 1;
             task.purge_hold = cleanup & 2;
             for (auto* text : {&task.remote_key, &task.remote_version, &task.event_version}) {
@@ -226,6 +231,7 @@ bool Load() {
     } else if (states[0] != SlotState::Missing || states[1] != SlotState::Missing) {
         return false;
     }
+    for (const auto& row : current.tasks) row_changed[row.id] = current.revision;
     published_revision.store(current.revision);
     loaded = true;
     return true;
@@ -235,7 +241,8 @@ bool Save(const Snapshot& snapshot) {
     std::vector<uint8_t> data;
     const bool has_voice = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.source_memo != 0; });
-    const bool migration = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(), [](const Task& t) { return t.migration_sides != 0; });
+    const bool merging = std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(), [](const Task& t) { return t.detached_sides != 0; });
+    const bool migration = merging || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(), [](const Task& t) { return t.migration_sides != 0; });
     const bool scoped = migration || !snapshot.reminder_accounts.empty() || !snapshot.archived.empty() ||
                         std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(), [](const Task& t) {
                             return t.purge_hold || t.origin_id || t.task_scope || t.cal_scope ||
@@ -252,7 +259,7 @@ bool Save(const Snapshot& snapshot) {
     const bool extended = dated || std::any_of(snapshot.tasks.begin(), snapshot.tasks.end(),
         [](const Task& t) { return t.end_date || t.reminded; });
     Put(data,
-        migration ? kMigrationMagic : scoped ? kScopedMagic
+        merging ? kUnionMagic : migration ? kMigrationMagic : scoped ? kScopedMagic
         : linked   ? kLinkedMagic
         : cloud    ? kCloudMagic
         : dated    ? kCompletedMagic
@@ -300,7 +307,7 @@ bool Save(const Snapshot& snapshot) {
             Put(data, task.task_scope, 4);
             Put(data, task.cal_scope, 4);
             Put(data, task.origin_id, 4);
-            Put(data, unsigned(task.auto_purge) | (unsigned(task.purge_hold) << 1) | (unsigned(task.migration_sides) << 2), 1);
+            Put(data, unsigned(task.auto_purge) | (unsigned(task.purge_hold) << 1) | (unsigned(task.migration_sides) << 2) | (unsigned(task.detached_sides) << 4), 1);
             for (const auto* field : {&task.remote_key, &task.remote_version, &task.event_version}) {
                 if (field->size() > kMaxKey) return false;
                 Put(data, field->size(), 2);
@@ -338,7 +345,21 @@ Result Install(Snapshot& next) {
     std::sort(next.tasks.begin(), next.tasks.end(), [](const Task& a, const Task& b) {
         return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
     });
+    // Web clients already carry the snapshot revision. A write can proceed
+    // if its own rows have not changed since that snapshot.
+    auto stage = [](Delivery d) { return d == Delivery::Edit ? Delivery::Clean : d; };
+    std::map<uint32_t, uint32_t> changed;
+    for (const auto& row : next.tasks) {
+        auto old = std::find_if(current.tasks.begin(), current.tasks.end(), [&](const Task& t) { return t.id == row.id; });
+        bool same = old != current.tasks.end() && SameReminder(*old, row) && old->done == row.done &&
+            old->kind == row.kind && stage(old->delivery) == stage(row.delivery) && old->calendar == row.calendar &&
+            old->cloud_id == row.cloud_id && old->task_scope == row.task_scope && old->cal_scope == row.cal_scope &&
+            old->event_key == row.event_key && old->remote_key == row.remote_key &&
+            old->outside_calendar == row.outside_calendar && old->auto_purge == row.auto_purge;
+        changed.emplace(row.id, same ? row_changed.at(row.id) : next.revision);
+    }
     if (!Save(next)) return Result::StorageError;
+    row_changed.swap(changed);
     current = std::move(next);
     published_revision.store(current.revision);
     return Result::Saved;
@@ -348,9 +369,9 @@ Result Install(Snapshot& next) {
 bool MakeRoom(Snapshot& snapshot, size_t count = 1) {
     while (snapshot.tasks.size() + count > kMaxTasks) {
         auto it = std::find_if(snapshot.tasks.rbegin(), snapshot.tasks.rend(), [](const Task& t) {
-            return (t.kind == ItemKind::Calendar || t.kind == ItemKind::Holiday) &&
+            return !t.cal_scope && (t.kind == ItemKind::Calendar || t.kind == ItemKind::Holiday) &&
                    t.calendar == CalendarLink::Linked && t.delivery == Delivery::Local && !t.cloud_id &&
-                   !t.origin_id && !t.source_memo && !t.done && !t.reminded;
+                   !t.detached_sides && !t.origin_id && !t.source_memo && !t.done && !t.reminded;
         });
         if (it == snapshot.tasks.rend()) return false;
         snapshot.tasks.erase(std::next(it).base());
@@ -360,7 +381,7 @@ bool MakeRoom(Snapshot& snapshot, size_t count = 1) {
 
 void LinkReminder(Task& t) {
     if (t.calendar == CalendarLink::Linked && t.delivery == Delivery::Local &&
-        t.migration_sides != CopyCalendar) {
+        !(t.detached_sides & CopyReminders) && t.migration_sides != CopyCalendar && agenda::reminder_scope != agenda::kNoService) {
         t.task_scope = agenda::reminder_scope.load();
         t.delivery = Delivery::Create;
     }
@@ -369,6 +390,84 @@ void LinkReminder(Task& t) {
 bool SameMigrationDetails(const Task& a, const Task& b) {
     return a.title == b.title && a.undated == b.undated && (a.undated || a.date == b.date) &&
            a.minutes == b.minutes && a.end_date == b.end_date && a.end_minutes == b.end_minutes;
+}
+
+// Reattach only an unambiguous business record, without keeping credentials, IDs
+// or version history for former providers. Matching itself never queues a cloud write.
+bool MatchDetached(Snapshot& snapshot, const std::vector<Task>& incoming, uint32_t scope, uint8_t side) {
+    const bool calendar = side == CopyCalendar;
+    auto end_day = [](const Task& t) {
+        return t.minutes < 0 && !t.end_date ? AddDays(t.date, 1) : t.end_date;
+    };
+    auto same = [&](const Task& a, const Task& b) {
+        if (!calendar) return a.done == b.done && SameMigrationDetails(a, b);
+        return a.kind != ItemKind::Holiday && b.kind != ItemKind::Holiday &&
+               a.title == b.title && a.date == b.date && a.minutes == b.minutes &&
+               end_day(a) == end_day(b) && (a.minutes < 0 || a.end_minutes == b.end_minutes);
+    };
+    auto lost_receipt = [&](const Task& t) {
+        return !calendar && scope != agenda::kNoService && (scope & 0x80000000u) &&
+               t.task_scope == scope && t.delivery == Delivery::Sending && !t.cloud_id;
+    };
+    bool changed = false;
+    for (const auto& r : incoming) {
+        if (calendar ? r.event_key.empty() : (!r.cloud_id || (r.done && !agenda::push_completed))) continue;
+        const auto bound = std::find_if(snapshot.tasks.begin(), snapshot.tasks.end(), [&](const Task& t) {
+            return calendar ? t.cal_scope == scope && t.event_key == r.event_key
+                            : t.task_scope == scope && t.cloud_id == r.cloud_id;
+        });
+        auto candidate = snapshot.tasks.end();
+        for (auto it = snapshot.tasks.begin(); it != snapshot.tasks.end(); ++it) {
+            const bool pending = calendar ? it->calendar == CalendarLink::Create && it->cal_scope == scope
+                                          : it->delivery == Delivery::Create && it->task_scope == scope;
+            const bool detached = calendar ? it->calendar == CalendarLink::None : it->delivery == Delivery::Local;
+            if (!calendar && r.done && !pending) continue;
+            if (!(lost_receipt(*it) || ((it->detached_sides & side) && detached) || ((it->migration_sides & side) && pending)) ||
+                !same(*it, r)) continue;
+            if (candidate != snapshot.tasks.end()) { candidate = snapshot.tasks.end(); break; }
+            candidate = it;
+        }
+        if (candidate == snapshot.tasks.end() ||
+            std::count_if(incoming.begin(), incoming.end(), [&](const Task& t) { return same(t, r); }) != 1) continue;
+        if (bound != snapshot.tasks.end()) {
+            // The user may request migration after this destination has already been downloaded.
+            // Keep its stable local ID and cancel a redundant create without disturbing its other link.
+            if ((!(candidate->migration_sides & side) && !lost_receipt(*candidate)) || !same(*bound, r) ||
+                (calendar ? candidate->calendar != CalendarLink::Create || bound->calendar != CalendarLink::Linked
+                          : (!lost_receipt(*candidate) && candidate->delivery != Delivery::Create) || bound->delivery != Delivery::Clean)) continue;
+            candidate->origin_id = bound->origin_id ? bound->origin_id : bound->id;
+            candidate->migration_sides &= ~side;
+            candidate->detached_sides |= side;
+            if (calendar) {
+                candidate->calendar = CalendarLink::None;
+                candidate->cal_scope = agenda::kNoService;
+            } else {
+                candidate->delivery = Delivery::Local;
+                candidate->changes = 0;
+                candidate->remote_key.clear();
+                candidate->remote_version.clear();
+                candidate->task_scope = agenda::kNoService;
+            }
+            changed = true;
+            continue;
+        }
+        if (calendar) {
+            candidate->cal_scope = scope;
+            candidate->calendar = CalendarLink::Linked;
+            candidate->event_key = r.event_key;
+            candidate->event_version = r.event_version;
+        } else {
+            candidate->task_scope = scope;
+            candidate->delivery = Delivery::Clean;
+            candidate->cloud_id = r.cloud_id;
+            candidate->remote_key = r.remote_key;
+            candidate->remote_version = r.remote_version;
+            candidate->changes = 0;
+        }
+        candidate->detached_sides &= ~side;
+        changed = true;
+    }
+    return changed;
 }
 
 uint32_t OriginId(const Task& t) { return t.origin_id ? t.origin_id : t.id; }
@@ -391,19 +490,7 @@ bool DisplayedInAccount(const Task& row) {
     });
 }
 
-Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) {
-    std::lock_guard<std::mutex> guard(mutex);
-    if (!Load()) return Result::StorageError;
-    // A lost acknowledgement can repeat a confirmed memo with its old
-    // revision. An existing link is already saved, including any later edits.
-    if (op == Operation::Add && task.source_memo &&
-        std::any_of(current.tasks.begin(), current.tasks.end(), [&](const Task& existing) {
-            return existing.source_memo == task.source_memo;
-        })) return ValidTask(task) ? Result::Saved : Result::Invalid;
-    if (current.revision == std::numeric_limits<uint32_t>::max()) return Result::StorageError;
-    if (expected_revision && current.revision != *expected_revision) return Result::Conflict;
-    Snapshot next = current;
-    ++next.revision;
+Result UpdateTask(Snapshot& next, Operation op, const Task& task) {
     if (op == Operation::Add || op == Operation::Edit) {
         if (!ValidTask(task)) return Result::Invalid;
     }
@@ -423,15 +510,15 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
             it->cal_scope = agenda::calendar_scope.load();
             if (it->migration_sides) it->migration_sides |= CopyCalendar;
             it->calendar = CalendarLink::Create;
-            return Install(next);
+            return Result::Saved;
         }
         if (op == Operation::Retry) {
             if (it->delivery != Delivery::Sending || it->cloud_id)
                 return Result::Invalid;
             it->delivery = Delivery::Create;
-            return Install(next);
+            return Result::Saved;
         }
-        if (it->cal_scope && it->cal_scope == agenda::calendar_scope &&
+        if (it->cal_scope && it->cal_scope != agenda::kNoService && it->cal_scope == agenda::calendar_scope &&
             it->calendar == CalendarLink::Linked && (op == Operation::Edit || op == Operation::Remove)) {
             if (it->event_version.empty() || it->event_key.find('#') != std::string::npos)
                 return Result::Conflict;
@@ -448,7 +535,7 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
                 it->calendar = CalendarLink::Edit;
             } else
                 it->calendar = CalendarLink::Remove;
-            return Install(next);
+            return Result::Saved;
         }
         if (op != Operation::Check &&
             (it->delivery == Delivery::Sending ||
@@ -461,7 +548,6 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
                 next.tasks.erase(it);
         } else if (op == Operation::Check) {
             if (it->done == task.done) return Result::Saved;
-            LinkReminder(*it);
             if (it->cloud_id) {
                 it->changes |= kDoneChanged;
                 it->delivery = Delivery::Edit;
@@ -469,6 +555,12 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
             it->purge_hold = false;
             it->done = task.done;
             it->completed_date = task.done ? Today() : 0;
+            if (!task.done && it->kind == ItemKind::Todo && it->delivery == Delivery::Local &&
+                agenda::reminder_scope != agenda::kNoService) {
+                it->task_scope = agenda::reminder_scope;
+                it->delivery = Delivery::Create;
+                it->migration_sides |= CopyReminders;
+            }
         } else {
             if (it->kind != task.kind)
                 return Result::Invalid;
@@ -490,17 +582,23 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
                 if (it->done != task.done) changes |= kDoneChanged;
                 delivery = Delivery::Edit;
             }
-            const auto calendar = it->migration_sides == CopyReminders || it->delivery == Delivery::Local ? CalendarLink::None : task.calendar;
+            const bool keep_target = it->detached_sides || it->delivery == Delivery::Local ||
+                                     it->migration_sides == CopyReminders || it->calendar == CalendarLink::Create;
+            const bool rescheduled = it->kind == ItemKind::Calendar && it->calendar == CalendarLink::None &&
+                                     agenda::calendar_scope != agenda::kNoService &&
+                                     CalendarEnded(*it, Today(), LocalMinute()) && !CalendarEnded(task, Today(), LocalMinute());
+            const auto calendar = rescheduled ? CalendarLink::Create : keep_target ? it->calendar : task.calendar;
             const auto old_scope = it->task_scope, old_calendar_scope = it->cal_scope;
             const auto remote = it->remote_key, version = it->remote_version;
             const auto origin = it->origin_id;
-            const auto sides = it->migration_sides;
+            const auto sides = it->migration_sides, merge = it->detached_sides;
             *it = task;
             it->task_scope = old_scope;
             it->cal_scope =
-                calendar == CalendarLink::Create ? agenda::calendar_scope.load() : old_calendar_scope;
+                calendar == CalendarLink::Create && (rescheduled || !keep_target) ? agenda::calendar_scope.load() : old_calendar_scope;
             it->origin_id = origin;
             it->migration_sides = sides;
+            it->detached_sides = merge;
             it->remote_key = remote;
             it->remote_version = version;
             it->calendar = calendar;
@@ -512,19 +610,41 @@ Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) 
             it->reminded = reminded;
         }
     }
+    return Result::Saved;
+}
+
+bool RowUnchanged(uint32_t id, uint32_t observed) {
+    const auto it = row_changed.find(id);
+    return observed <= current.revision && it != row_changed.end() && it->second <= observed;
+}
+
+Result Apply(Operation op, const Task& task, const uint32_t* expected_revision) {
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX) return Result::StorageError;
+    if (op == Operation::Add && task.source_memo &&
+        std::any_of(current.tasks.begin(), current.tasks.end(), [&](const Task& t) { return t.source_memo == task.source_memo; }))
+        return ValidTask(task) ? Result::Saved : Result::Invalid;
+    if (expected_revision && current.revision != *expected_revision &&
+        (op == Operation::Add || !RowUnchanged(task.id, *expected_revision))) return Result::Conflict;
+    Snapshot next = current;
+    ++next.revision;
+    const auto result = UpdateTask(next, op, task);
+    if (result != Result::Saved || next.tasks == current.tasks) return result;
     return Install(next);
 }
+
 }  // namespace
 
-bool ReadTasks(std::vector<Task>& out, uint32_t* revision) {
+bool ReadTasks(std::vector<Task>& out, uint32_t* revision, bool include_missing_receipts) {
     std::lock_guard<std::mutex> guard(mutex);
     if (!Load()) return false;
     out.clear();
     const int today = Today();
     for (const auto &row : current.tasks) {
-        if (!DisplayedInAccount(row) || agenda::Expired(row, today) || row.auto_purge ||
-            row.outside_calendar || row.delivery == Delivery::Remove ||
-            row.delivery == Delivery::CalendarReceipt)
+        const bool needs_review = include_missing_receipts && row.delivery == Delivery::Sending &&
+            !row.cloud_id && row.task_scope == agenda::reminder_scope && row.task_scope != agenda::kNoService;
+        if ((!needs_review && (!DisplayedInAccount(row) || agenda::Expired(row, today))) || row.auto_purge ||
+            row.outside_calendar || row.delivery == Delivery::Remove || row.delivery == Delivery::CalendarReceipt)
             continue;
         auto &visible = out.emplace_back(row);
         if (row.undated && today) visible.date = row.done && row.completed_date ? row.completed_date : today;
@@ -587,7 +707,6 @@ Result CompleteTasks(const std::vector<Task>& expected) {
             return Result::Conflict;
         if (!it->done) {
             changed = true;
-            LinkReminder(*it);
             if (it->cloud_id) {
                 it->changes |= kDoneChanged;
                 it->delivery = Delivery::Edit;
@@ -610,7 +729,8 @@ Result MaintainCompleted(int today) {
     const auto undated = [](const Task& t) { return t.done && !t.completed_date; };
     std::erase_if(next.tasks, [&](Task& t) {
         if ((t.calendar != CalendarLink::None && t.calendar != CalendarLink::Linked) || t.auto_purge ||
-            (t.delivery != Delivery::Clean && t.delivery != Delivery::Local) || !agenda::Visible(t) ||
+            (t.delivery != Delivery::Clean && t.delivery != Delivery::Local && !agenda::DeferredMigration(t)) ||
+            !agenda::Visible(t) ||
             !agenda::Expired(t, today))
             return false;
         const bool cal = t.calendar == CalendarLink::Linked;
@@ -681,6 +801,10 @@ bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::str
                 t.delivery = Delivery::Edit;
                 t.changes |= kDetailsChanged;
             }
+            if (t.calendar == CalendarLink::Create && state == CalendarLink::None) {
+                t.detached_sides |= CopyCalendar;
+                t.cal_scope = agenda::kNoService;
+            }
             t.calendar = state;
             t.event_key = key;
             ++next.revision;
@@ -689,19 +813,116 @@ bool UpdateCalendarLink(const Task& expected, CalendarLink state, const std::str
     return false;
 }
 
+bool MatchCalendarCopies(const std::vector<Task>& events, uint32_t scope) {
+    std::lock_guard lock(mutex);
+    if (!Load()) return false;
+    Snapshot next = current;
+    if (!MatchDetached(next, events, scope, CopyCalendar)) return true;
+    if (next.revision == UINT32_MAX) return false;
+    ++next.revision;
+    return Install(next) == Result::Saved;
+}
+
+// A mirror previously uploaded to a reminder account is an independent, real task.
+// Disconnect it without sending a deletion. Keep its local ID for outstanding write receipts.
+static bool ApplyCalendarRoles(Snapshot& next, const std::vector<Task>& events, uint32_t scope) {
+    for (const auto& e : events) {
+        if (e.id) continue; // An explicit device draft already owns its two bindings.
+        auto row = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) {
+            return t.cal_scope == scope && t.calendar == CalendarLink::Linked && t.kind == ItemKind::Calendar &&
+                   !t.auto_purge && e.event_key == t.event_key;
+        });
+        if (row == next.tasks.end()) continue;
+        if (e.delivery == Delivery::Create) {
+            if (row->delivery != Delivery::Local || agenda::reminder_scope == agenda::kNoService) continue;
+            auto separate = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) {
+                return t.origin_id == row->id && t.kind == ItemKind::Todo && t.migration_sides == CopyReminders &&
+                       t.calendar == CalendarLink::None && t.task_scope == agenda::reminder_scope;
+            });
+            if (separate != next.tasks.end()) {
+                // A previous copy can still have a write in flight or an independent edit.
+                // Keep both until the association can be restored without duplicating a remote task.
+                if (separate->delivery != Delivery::Clean || separate->auto_purge || !SameMigrationDetails(*separate, e)) {
+                    row->detached_sides |= CopyReminders;
+                    continue;
+                }
+                row->detached_sides &= ~CopyReminders;
+                row->cloud_id = separate->cloud_id;
+                row->remote_key = separate->remote_key;
+                row->remote_version = separate->remote_version;
+                row->task_scope = separate->task_scope;
+                row->delivery = separate->delivery;
+                row->done = separate->done;
+                row->completed_date = separate->completed_date;
+                next.tasks.erase(separate);
+            } else {
+                row->task_scope = agenda::reminder_scope;
+                row->detached_sides &= ~CopyReminders;
+                if (row->migration_sides) row->migration_sides |= CopyReminders;
+                LinkReminder(*row);
+            }
+            continue;
+        }
+        if (row->delivery == Delivery::Local || row->delivery == Delivery::Remove ||
+            row->delivery == Delivery::CalendarReceipt) continue;
+        if (!row->cloud_id && row->delivery == Delivery::Create) {
+            row->delivery = Delivery::Local;
+            row->migration_sides &= ~CopyReminders;
+            row->detached_sides &= ~CopyReminders;
+            row->changes = 0;
+            continue;
+        }
+        if (next.tasks.size() >= kMaxTasks || next.revision >= UINT32_MAX - 1) return false;
+        Task local = e;
+        local.id = ++next.revision;
+        local.cal_scope = scope;
+        local.task_scope = agenda::reminder_scope.load();
+        local.kind = ItemKind::Calendar;
+        local.calendar = CalendarLink::Linked;
+        local.done = row->done;
+        local.completed_date = row->completed_date;
+        local.reminded = row->reminded;
+        row->kind = ItemKind::Todo;
+        row->origin_id = local.id;
+        row->calendar = CalendarLink::None;
+        row->cal_scope = agenda::kNoService;
+        row->outside_calendar = false;
+        row->event_key.clear();
+        row->event_version.clear();
+        row->migration_sides = CopyReminders;
+        next.tasks.push_back(std::move(local));
+    }
+    return true;
+}
+
 // Local IDs never depend on Graph page order. A missing event may simply have moved
 // beyond the subscription window. Only an explicitly deleted event queues a cloud delete.
 bool ReconcileCalendar(const std::vector<Task>& events, int window_start, uint32_t scope,
-                       bool complete_snapshot) {
+                       bool complete_snapshot, bool subscription_roles, const std::function<bool(const std::string&)>& subscribed) {
     std::lock_guard lock(mutex);
     if (!Load() || current.revision == UINT32_MAX) return false;
     Snapshot next = current;
+    if (complete_snapshot) MatchDetached(next, events, scope, CopyCalendar);
+    if (subscription_roles && !ApplyCalendarRoles(next, events, scope)) return false;
     for (auto& t : next.tasks) {
         if (!complete_snapshot || t.cal_scope != scope || t.calendar != CalendarLink::Linked) continue;
+        if (subscribed && !subscribed(t.event_key)) {
+            if (t.delivery != Delivery::Local || t.cloud_id) {
+                t.calendar = CalendarLink::None;
+                t.kind = ItemKind::Todo;
+                t.cal_scope = agenda::kNoService;
+                t.outside_calendar = false;
+                t.event_key.clear(); t.event_version.clear();
+                t.migration_sides = CopyReminders;
+            } else t.outside_calendar = true;
+            continue;
+        }
         // The Graph window advancing past a due date must not dismiss an overdue task.
         if (window_start && t.kind == ItemKind::Todo && !t.done &&
             (t.end_date ? t.end_date : t.date) < window_start)
             continue;
+        // A range-limited calendar query cannot prove that the underlying reminder was deleted.
+        if (t.cloud_id) continue;
         t.outside_calendar = true;
     }
     for (const auto& e : events) {
@@ -719,6 +940,7 @@ bool ReconcileCalendar(const std::vector<Task>& events, int window_start, uint32
             continue;
         }
         Task updated = *it;
+        updated.detached_sides &= ~CopyCalendar;
         if (scope && updated.kind != ItemKind::Todo) updated.kind = e.kind;
         updated.calendar = CalendarLink::Linked;
         updated.event_key = e.event_key;
@@ -740,23 +962,31 @@ bool ReconcileCalendar(const std::vector<Task>& events, int window_start, uint32
             }
             if (updated.date != it->date || updated.minutes != it->minutes) updated.reminded = false;
         }
-        if (e.delivery == Delivery::Create) LinkReminder(updated);
+        if (e.delivery == Delivery::Create && updated.task_scope == agenda::reminder_scope) LinkReminder(updated);
         *it = std::move(updated);
     }
+    std::vector<uint32_t> parents;
+    if (subscription_roles) {
+        for (const auto& t : next.tasks)
+            if (t.origin_id && t.migration_sides == CopyReminders) parents.push_back(t.origin_id);
+    }
     std::erase_if(next.tasks, [&](Task& t) {
+        if (subscription_roles && (t.done || std::find(parents.begin(), parents.end(), t.id) != parents.end()))
+            return false;
         if (t.cal_scope != scope || t.calendar != CalendarLink::Linked || !t.outside_calendar) return false;
         return !t.origin_id && !t.cloud_id && t.delivery == Delivery::Local && !t.source_memo;
     });
     for (auto e : events) {
         if (e.kind == ItemKind::Holiday && !scope) continue;
-        if (e.delivery == Delivery::Local && next.tasks.size() >= kMaxTasks - 8) continue;
+        if (!scope && e.delivery == Delivery::Local && next.tasks.size() >= kMaxTasks - 8) continue;
         if (std::any_of(next.tasks.begin(), next.tasks.end(),
                         [&](const Task& t) { return t.cal_scope == scope && t.event_key == e.event_key; }))
             continue;
-        if (next.revision >= UINT32_MAX - 1 || !MakeRoom(next)) break;
+        if (next.revision >= UINT32_MAX - 1 || !MakeRoom(next)) return false;
         e.id = ++next.revision;
         e.cal_scope = scope;
         e.task_scope = agenda::reminder_scope.load();
+        if (e.task_scope == agenda::kNoService) e.delivery = Delivery::Local;
         e.calendar = CalendarLink::Linked;
         next.tasks.push_back(std::move(e));
     }
@@ -772,8 +1002,33 @@ bool CalendarDeleted(const std::string& key, uint32_t scope) {
     auto it = std::find_if(next.tasks.begin(), next.tasks.end(),
                            [&](const Task& t) { return t.cal_scope == scope && t.event_key == key; });
     if (it == next.tasks.end()) return true;
+    // A calendar edit raced a cloud deletion. Keep the edited draft locally and let the
+    // reminder keep its own cloud data. Do not turn the rejected calendar edit into a reminder write.
+    if (!it->auto_purge && it->calendar == CalendarLink::Edit && it->cloud_id) {
+        if (next.revision >= UINT32_MAX - 1 || next.tasks.size() >= kMaxTasks) return false;
+        const auto index = it - next.tasks.begin();
+        Task draft;
+        draft.id = ++next.revision;
+        draft.kind = ItemKind::Calendar;
+        draft.title = it->title;
+        draft.date = it->date;
+        draft.minutes = it->minutes;
+        draft.end_date = it->end_date;
+        draft.end_minutes = it->end_minutes;
+        draft.done = it->done;
+        draft.completed_date = it->completed_date;
+        draft.reminded = it->reminded;
+        draft.task_scope = draft.cal_scope = agenda::kNoService;
+        next.tasks.push_back(std::move(draft));
+        it = next.tasks.begin() + index;
+    }
     confirmed_purges.erase(it->id);
-    if (it->kind == ItemKind::Todo && !it->auto_purge && (it->cloud_id || it->delivery != Delivery::Local)) {
+    if (!it->auto_purge && (it->cloud_id || it->delivery != Delivery::Local ||
+                            it->calendar == CalendarLink::Edit)) {
+        if (it->cloud_id || it->delivery != Delivery::Local) it->kind = ItemKind::Todo;
+        it->detached_sides &= ~CopyCalendar;
+        it->event_version.clear();
+        it->cal_scope = agenda::kNoService;
         it->calendar = CalendarLink::None;
         it->event_key.clear();
         it->outside_calendar = false;
@@ -809,7 +1064,7 @@ bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision
     if (it->done == done) return true;
     it->done = done;
     it->completed_date = done ? Today() : 0;
-    LinkReminder(*it);
+    if (event.delivery == Delivery::Create) LinkReminder(*it);
     if (it->cloud_id) {
         it->delivery = Delivery::Edit;
         it->changes |= kDoneChanged;
@@ -851,15 +1106,16 @@ bool HiddenCalendar(const std::string& key) {
 
 namespace {
 uint8_t ExistingSides(const Task& t) {
-    if (t.migration_sides) return t.migration_sides;
+    if (t.migration_sides) return t.migration_sides | t.detached_sides;
     // Before cloud routing, timed intervals had no stored kind.
     const bool local_interval =
-        t.delivery == Delivery::Local && t.calendar == CalendarLink::None && t.end_date;
-    const bool reminder = (t.kind == ItemKind::Todo && !local_interval) || t.delivery != Delivery::Local;
+        t.task_scope != agenda::kNoService && t.delivery == Delivery::Local && t.calendar == CalendarLink::None && t.end_date;
+    const bool reminder = t.kind == ItemKind::Todo || t.delivery != Delivery::Local;
     const bool calendar =
         !t.undated && (t.minutes < 0 || t.end_date) &&
-        (t.kind == ItemKind::Calendar || t.calendar != CalendarLink::None || local_interval);
-    return (reminder ? CopyReminders : 0) | (calendar ? CopyCalendar : 0);
+        (t.kind == ItemKind::Calendar || t.calendar != CalendarLink::None || local_interval ||
+         (t.task_scope == agenda::kNoService && !t.detached_sides && !t.done && NeedsCalendar(t)));
+    return t.detached_sides | (reminder ? CopyReminders : 0) | (calendar ? CopyCalendar : 0);
 }
 
 uint8_t DestinationSides(const Task& t) {
@@ -868,14 +1124,75 @@ uint8_t DestinationSides(const Task& t) {
 }
 } // namespace
 
+bool ResetProviderBindings(uint8_t sides) {
+    if (!sides) return true;
+    std::lock_guard lock(mutex);
+    if (!Load()) return false;
+    Snapshot next = current;
+    if (sides & CopyReminders) {
+        next.official_baseline = false;
+        next.reminder_accounts.clear();
+        next.archived.clear();
+    }
+    for (auto& t : next.tasks) {
+        const bool reminder = (sides & CopyReminders) && t.delivery != Delivery::Local;
+        const bool calendar = (sides & CopyCalendar) && t.calendar != CalendarLink::None;
+        if (!reminder && (sides & CopyReminders) && t.calendar != CalendarLink::None)
+            t.task_scope = agenda::kNoService;
+        if (!calendar && (sides & CopyCalendar) && t.delivery != Delivery::Local)
+            t.cal_scope = agenda::kNoService;
+        if (!reminder && !calendar) continue;
+        if (t.auto_purge) {
+            if (t.calendar == CalendarLink::Remove) t.calendar = CalendarLink::Linked;
+            if (t.delivery == Delivery::Remove) t.delivery = Delivery::Clean;
+            t.auto_purge = false;
+            t.purge_hold = true;
+        }
+        if (reminder) {
+            t.detached_sides |= CopyReminders;
+            t.task_scope = agenda::kNoService;
+            t.delivery = Delivery::Local;
+            t.cloud_id = t.changes = 0;
+            t.remote_key.clear();
+            t.remote_version.clear();
+        }
+        if (calendar) {
+            t.detached_sides |= CopyCalendar;
+            t.cal_scope = agenda::kNoService;
+            t.calendar = CalendarLink::None;
+            t.event_key.clear();
+            t.event_version.clear();
+            t.outside_calendar = false;
+        }
+        t.migration_sides &= ~sides;
+        if (!t.cloud_id && t.calendar == CalendarLink::None) t.purge_hold = false;
+    }
+    if (sides & CopyCalendar)
+        std::erase_if(next.tasks, [](const Task& t) {
+            return t.kind == ItemKind::Holiday && t.calendar == CalendarLink::None && !t.cloud_id;
+        });
+    confirmed_purges.clear();
+    if (next.tasks != current.tasks || next.archived != current.archived ||
+        next.reminder_accounts != current.reminder_accounts || next.official_baseline != current.official_baseline) {
+        if (next.revision == UINT32_MAX) return false;
+        ++next.revision;
+        if (Install(next) != Result::Saved) return false;
+    }
+    // Falling back to either on-disk slot must never resurrect an old account's queued operations.
+    return active_slot < 0 || Save(current);
+}
+
 Result CopyExisting(bool reminders, bool events, MigrationCounts& queued) {
     queued = {};
+    if ((reminders && agenda::reminder_scope == agenda::kNoService) ||
+        (events && agenda::calendar_scope == agenda::kNoService)) return Result::Invalid;
     if (!reminders && !events) return Result::Saved;
     const uint8_t selected = (reminders ? CopyReminders : 0) | (events ? CopyCalendar : 0);
     std::lock_guard lock(mutex);
     if (!Load() || current.revision == UINT32_MAX) return Result::StorageError;
     Snapshot next = current;
     const int today = Today();
+    const int minute = LocalMinute();
     MigrationCounts added;
     for (const auto& source : current.tasks) {
         if ((source.kind != ItemKind::Todo && source.kind != ItemKind::Calendar) || source.outside_calendar ||
@@ -885,6 +1202,8 @@ Result CopyExisting(bool reminders, bool events, MigrationCounts& queued) {
             source.calendar == CalendarLink::Remove || source.calendar == CalendarLink::Edit)
             continue;
         uint8_t needed = selected & ExistingSides(source);
+        if (source.done && !agenda::push_completed) needed &= ~CopyReminders;
+        if (!agenda::push_ended && CalendarEnded(source, today, minute)) needed &= ~CopyCalendar;
         if (source.undated || (source.minutes >= 0 && !source.end_date)) needed &= ~CopyCalendar;
         if (!needed) continue;
         const auto origin = OriginId(source);
@@ -898,6 +1217,7 @@ Result CopyExisting(bool reminders, bool events, MigrationCounts& queued) {
             if (OriginId(t) != origin || t.outside_calendar || t.auto_purge || t.purge_hold) return false;
             if ((needed & CopyCalendar) && t.calendar != CalendarLink::None) return false;
             if ((needed & CopyReminders) && t.delivery != Delivery::Local) return false;
+            if ((t.detached_sides & needed) && t.id == source.id) return true;
             if (t.calendar == CalendarLink::None && t.delivery == Delivery::Local) return t.id == source.id;
             if (!SameMigrationDetails(t, source) || ((needed & CopyReminders) && t.done != source.done))
                 return false;
@@ -923,6 +1243,10 @@ Result CopyExisting(bool reminders, bool events, MigrationCounts& queued) {
             copy.reminded = source.reminded;
             target = std::prev(next.tasks.end());
         }
+        // An offline interval may enter each service on a different boot.
+        // Retain the other eligible side when reusing the only local row.
+        if (target->id == source.id && source.delivery == Delivery::Local && source.calendar == CalendarLink::None)
+            target->detached_sides |= ExistingSides(source) & ~needed;
         target->origin_id = origin;
         target->migration_sides = DestinationSides(*target) | needed;
         if (needed & CopyReminders) {
@@ -954,6 +1278,85 @@ bool MemoRecorded(uint32_t memo) {
            });
 }
 
+bool DidaDueOnly(const Task& pending, const Task& copy) {
+    // Dida may create an open point task at the requested range's due time.
+    if (!pending.end_date || pending.undated || copy.undated || copy.end_date) return false;
+    const bool all_day = pending.minutes < 0;
+    return copy.date == (all_day ? AddDays(pending.end_date, -1) : pending.end_date) &&
+           copy.minutes == (all_day ? -1 : pending.end_minutes);
+}
+
+bool CanAttachDidaReceipt(const Task& pending, const Task& copy) {
+    if (pending.task_scope == agenda::kNoService || !(pending.task_scope & 0x80000000u) ||
+        pending.task_scope != agenda::reminder_scope || copy.task_scope != pending.task_scope ||
+        pending.delivery != Delivery::Sending || pending.cloud_id || copy.delivery != Delivery::Clean ||
+        !copy.cloud_id || copy.remote_key.empty() || copy.calendar != CalendarLink::None ||
+        copy.source_memo || copy.origin_id || copy.detached_sides || copy.auto_purge ||
+        pending.title != copy.title || (!pending.done && copy.done)) return false;
+    if (SameMigrationDetails(pending, copy)) return true;
+    return DidaDueOnly(pending, copy);
+}
+
+// Both IDs name local records. Keep the original row (including voice/calendar
+// links) and adopt only a verified reminder-only copy. No provider write.
+static Result AttachCopy(Snapshot& next, uint32_t pending_id, uint32_t local_copy_id) {
+    auto find = [&](uint32_t id) {
+        return std::find_if(next.tasks.begin(), next.tasks.end(), [=](const Task& t) { return t.id == id; });
+    };
+    auto pending = find(pending_id), copy = find(local_copy_id);
+    if (pending == next.tasks.end() || copy == next.tasks.end()) return Result::Missing;
+    if (!CanAttachDidaReceipt(*pending, *copy)) return Result::Conflict;
+    pending->changes = 0;
+    if (pending->done != copy->done) pending->changes |= kDoneChanged;
+    if (!SameMigrationDetails(*pending, *copy)) pending->changes |= kScheduleChanged;
+    pending->cloud_id = copy->cloud_id;
+    pending->remote_key = copy->remote_key;
+    pending->remote_version = copy->remote_version;
+    pending->delivery = pending->changes ? Delivery::Edit : Delivery::Clean;
+    pending->detached_sides &= ~CopyReminders;
+    next.tasks.erase(copy);
+    return Result::Saved;
+}
+
+Result ApplyTaskBatch(const std::vector<TaskAction>& actions, uint32_t observed_revision, uint32_t& conflict_id) {
+    std::lock_guard lock(mutex);
+    conflict_id = 0;
+    if (!Load() || current.revision == UINT32_MAX) return Result::StorageError;
+    if (actions.empty() || actions.size() > kMaxTasks) return Result::Invalid;
+    Snapshot next = current;
+    ++next.revision;
+    std::set<uint32_t> touched;
+    for (const auto& a : actions) {
+        conflict_id = a.id;
+        if (a.op != Operation::Check && a.op != Operation::Remove && a.op != Operation::Retry) return Result::Invalid;
+        if (!a.id || !touched.insert(a.id).second || (a.copy && (a.op != Operation::Retry || !touched.insert(a.copy).second)))
+            return Result::Conflict;
+        const auto seen = a.seen ? a.seen : observed_revision;
+        if (!RowUnchanged(a.id, seen) || (a.copy && !RowUnchanged(a.copy, seen)))
+            return Result::Conflict;
+        const auto row = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.id == a.id; });
+        if (row == next.tasks.end() || !agenda::Visible(*row) || row->outside_calendar || row->auto_purge)
+            return Result::Conflict;
+        if (a.op == Operation::Retry && row->task_scope != agenda::reminder_scope) return Result::Conflict;
+        if (a.op == Operation::Remove && row->calendar == CalendarLink::Linked) return Result::Conflict;
+        if (a.op == Operation::Retry && !a.copy && std::any_of(current.tasks.begin(), current.tasks.end(),
+                [&](const Task& t) { return CanAttachDidaReceipt(*row, t); })) return Result::Conflict;
+        Task input;
+        input.id = a.id;
+        input.done = a.done;
+        const auto result = a.copy ? AttachCopy(next, a.id, a.copy) : UpdateTask(next, a.op, input);
+        if (result != Result::Saved) return result;
+    }
+    conflict_id = 0;
+    return next.tasks == current.tasks ? Result::Saved : Install(next);
+}
+
+Result AttachReminderReceipt(uint32_t id, uint32_t copy, uint32_t revision) {
+    if (!copy) return Result::Invalid;
+    uint32_t conflict;
+    return ApplyTaskBatch({{Operation::Retry, id, copy}}, revision, conflict);
+}
+
 bool StoreSyncResult(const Task& expected, Delivery state, uint32_t cloud_id, const std::string& key,
                      const std::string& version) {
     std::lock_guard lock(mutex);
@@ -972,6 +1375,7 @@ bool StoreSyncResult(const Task& expected, Delivery state, uint32_t cloud_id, co
         if (!version.empty()) it->remote_version = version;
         it->cloud_id = cloud_id;
         it->delivery = state;
+        if (cloud_id && state == Delivery::Clean) it->detached_sides &= ~CopyReminders;
         it->changes = state == Delivery::Edit ? kDetailsChanged | kDoneChanged : 0;
     }
     ++next.revision;
@@ -1002,11 +1406,25 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
     if (!scope)
         next.official_baseline = true;
     else if (!initialized) {
-        if (next.reminder_accounts.size() == kMaxScopes)
-            next.reminder_accounts.erase(next.reminder_accounts.begin());
-        next.reminder_accounts.push_back(scope);
+        next.reminder_accounts.assign(1, scope);
     }
 
+    if (complete_snapshot) MatchDetached(next, rows, scope, CopyReminders);
+    // Preserve offline edits when the bound task was deleted in the cloud.
+    for (auto& t : next.tasks) {
+        if (!complete_snapshot || t.task_scope != scope || !t.cloud_id ||
+            t.delivery != Delivery::Edit)
+            continue;
+        if (std::any_of(rows.begin(), rows.end(), [&](const Task& r) { return r.cloud_id == t.cloud_id; }))
+            continue;
+        t.detached_sides &= ~CopyReminders;
+        t.delivery = Delivery::Local;
+        t.cloud_id = 0;
+        t.task_scope = agenda::kNoService;
+        t.changes = 0;
+        t.remote_key.clear();
+        t.remote_version.clear();
+    }
     std::erase_if(next.tasks, [&](const Task& t) {
         return complete_snapshot && t.task_scope == scope && t.calendar == CalendarLink::None &&
                t.delivery == Delivery::Clean && t.cloud_id &&
@@ -1018,6 +1436,7 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
             t.delivery == Delivery::Clean && t.cloud_id &&
             std::none_of(rows.begin(), rows.end(), [&](const Task& r) { return t.cloud_id == r.cloud_id; })) {
             t.cloud_id = 0;
+            t.task_scope = agenda::kNoService; // A later subscription refresh must not recreate a deleted reminder.
             t.delivery = Delivery::Local;
             t.remote_key.clear();
             t.remote_version.clear();
@@ -1066,6 +1485,8 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
         value.cal_scope = agenda::calendar_scope.load();
         value.delivery = Delivery::Clean;
         if (it != next.tasks.end()) {
+            it->detached_sides &= ~CopyReminders;
+            value.detached_sides = it->detached_sides;
             if (it->calendar != CalendarLink::None) {
                 if (it->delivery == Delivery::Clean) it->remote_version = remote.remote_version;
                 const bool locally_checked = (it->changes & kDoneChanged) != 0;
@@ -1084,9 +1505,10 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
                 }
                 continue;
             }
+            value.kind = it->kind; // A reminder service has no field for the original local item type.
             value.cal_scope = it->cal_scope;
             if (it->delivery == Delivery::Edit) value.remote_version = it->remote_version;
-            if (it->migration_sides != CopyReminders && !it->done && !value.done && !NeedsCalendar(*it) && NeedsCalendar(value) &&
+            if (!(it->detached_sides & CopyCalendar) && it->migration_sides != CopyReminders && !it->done && !value.done && !NeedsCalendar(*it) && NeedsCalendar(value) &&
                 it->delivery == Delivery::Clean) {
                 value.calendar = CalendarLink::Create;
                 value.cal_scope = agenda::calendar_scope;
@@ -1117,7 +1539,8 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
             if (it->done && value.done && it->completed_date) value.completed_date = it->completed_date;
             *it = std::move(value);
         } else {
-            if (agenda::Expired(value, today)) continue;
+            // Closed history is not a new binding. A subsequent reopen arrives as an active task.
+            if (value.done || agenda::Expired(value, today)) continue;
             if (next.revision == UINT32_MAX || !MakeRoom(next)) return false;
             if (!reopened && mirror_new && initialized && !value.done && NeedsCalendar(value))
                 value.calendar = CalendarLink::Create;

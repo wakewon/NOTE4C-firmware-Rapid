@@ -220,6 +220,7 @@ public:
      */
     RawDrawPageId GetCurrentPage() const { return current_page_; }
     bool IsDisplayRefreshPending() const;
+    bool WaitingInputPulse(int64_t now);
 
     /**
      * @brief Get the active page renderer (may be null)
@@ -549,6 +550,8 @@ public:
     void PumpClockRefresh();
 
 private:
+    bool DispatchInput(const rawdraw::ButtonEvent& event);
+    std::atomic<int64_t> wait_input_us_{0};
     static bool IsInteractivePage(RawDrawPageId page);
     void SetCurrentPageId(RawDrawPageId page);
     // Display state

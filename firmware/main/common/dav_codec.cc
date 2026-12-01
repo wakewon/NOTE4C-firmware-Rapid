@@ -35,6 +35,9 @@ void Start(void* p, const char* name, const char** attrs) {
         x.props = {};
         x.status.clear();
     }
+    if (S(name) == "DAV:|current-user-privilege-set") x.props.privileges = true;
+    if (x.in("DAV:|privilege") && x.path.size() > 2 && x.path[x.path.size()-3] == "DAV:|current-user-privilege-set")
+        x.props.bind |= S(name) == "DAV:|all" || S(name) == "DAV:|write" || S(name) == "DAV:|bind";
     if (S(name) == "urn:ietf:params:xml:ns:caldav|supported-calendar-component-set")
         x.props.components = true;
     if (S(name) == "urn:ietf:params:xml:ns:caldav|calendar" && x.in("DAV:|resourcetype"))
@@ -59,13 +62,15 @@ void End(void* p, const char* name) {
     if (S(name) == "DAV:|status" && x.in("DAV:|response")) x.response_status = x.value;
     if (S(name) == "DAV:|href" && x.in("DAV:|current-user-principal")) x.props.principal = x.value;
     if (S(name) == "DAV:|href" && x.in("urn:ietf:params:xml:ns:caldav|calendar-home-set"))
-        x.props.home = x.value;
+        x.props.homes.push_back(x.value);
     if (S(name) == "DAV:|displayname") x.props.name = x.value;
     if (S(name) == "DAV:|getetag") x.props.version = x.value;
     if (S(name) == "urn:ietf:params:xml:ns:caldav|calendar-data") x.props.data = x.value;
     if (S(name) == "DAV:|propstat" && x.status.find(" 200") != std::string::npos) {
         if (!x.props.principal.empty()) x.current.principal = x.props.principal;
-        if (!x.props.home.empty()) x.current.home = x.props.home;
+        if (!x.props.homes.empty()) x.current.homes = std::move(x.props.homes);
+        x.current.privileges |= x.props.privileges;
+        x.current.bind |= x.props.bind;
         if (!x.props.name.empty()) x.current.name = x.props.name;
         x.current.calendar |= x.props.calendar;
         x.current.components |= x.props.components;
@@ -333,6 +338,7 @@ bool CalendarResource(const DavEntry& entry, bool event, int today, int offset, 
             continue;
         }
         Resource r;
+        r.uid = uid;
         r.key = entry.href + (instance.empty() ? "" : "#" + instance);
         r.version = entry.version;
         r.document = entry.data;

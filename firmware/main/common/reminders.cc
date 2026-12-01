@@ -90,7 +90,7 @@ void RetryMarks(int64_t now) {
 }
 bool HasAudioProvider(voice::ProviderConfig& cfg) {
     std::string error;
-    return voice::LoadProviderConfig(cfg,error) && cfg.cache_reminders && (cfg.allow_lan_mock || !cfg.audio_key.empty());
+    return voice::LoadProviderConfig(cfg,error) && cfg.cache_reminders && (cfg.allow_lan_mock || !cfg.SpeechKey().empty());
 }
 void CheckConfig() {
     const auto revision = voice::ProviderConfigRevision();
@@ -455,27 +455,16 @@ void NoteConnectionAttempt() {
     permit_connected_retry = true;
 }
 
-int NextWakeSeconds(bool wifi_enabled) {
+int NextWakeSeconds() {
     const int64_t now = time(nullptr);
     if (now < kFirstValidEpoch) return 0;
     LoadPlan(now);
     if (!loaded) return 60; // a transient storage error should not silence the next alarm
     int64_t next = std::numeric_limits<int64_t>::max();
-    if (wifi_enabled && !tasks.empty()) CheckConfig();
     for (const auto& t : tasks) {
         const auto when = StartEpoch(t);
         if (Mode(t) == Sound::Off || t.done || t.reminded || !when || when < now-kGrace || FindUncommitted(t)) continue;
         next = std::min(next, std::max(now+1, when));
-        if (!wifi_enabled || !has_provider || mock_provider || Mode(t) != Sound::Voice || when <= now) continue;
-        const auto start_window = when - kHorizon;
-        if (start_window <= now) {
-            const auto name = CacheName(t);
-            if (std::find(candidates.begin(), candidates.end(), name) == candidates.end() ||
-                cache::Has(catalog, name)) continue;
-        }
-        auto cache_at = std::max(now+1, start_window);
-        if (!RetryDue(now)) cache_at = std::max(cache_at,retry_after);
-        next = std::min(next, cache_at);
     }
     if (next == std::numeric_limits<int64_t>::max()) return 0;
     return static_cast<int>(std::min<int64_t>(next-now,std::numeric_limits<int>::max()));

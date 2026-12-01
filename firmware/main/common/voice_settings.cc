@@ -10,14 +10,14 @@ namespace voice {
 namespace {
 constexpr char kNamespace[] = "voice_api";
 constexpr char kKey[] = "provider";
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 constexpr uint32_t kMockFlag = 1;
 constexpr uint32_t kCacheRemindersFlag = 2;
 std::atomic<uint32_t> revision{1};
 std::mutex store_mutex;
 
 // One NVS blob is replaced as a unit, so a reset cannot mix keys and hosts.
-struct StoredConfig {
+struct LegacyConfig {
     uint32_t version;
     uint32_t flags;  // Version 1 used this word for a 0/1 mock flag.
     char audio_base[241];
@@ -26,6 +26,13 @@ struct StoredConfig {
     char audio_key[513];
     char chat_key[513];
 };
+
+struct StoredConfig {
+    LegacyConfig core;
+    char tts_url[241];
+    char tts_key[513];
+};
+constexpr uint32_t kFullUrlsFlag = 4;
 
 template <size_t N>
 bool StoreText(char (&out)[N], const std::string& value) {
@@ -51,22 +58,26 @@ ConfigState ReadProviderConfig(ProviderConfig& config, std::string& error) {
     error.clear();
     nvs_handle_t handle;
     esp_err_t result = nvs_open(kNamespace, NVS_READONLY, &handle);
-    StoredConfig data{};
-    size_t size = sizeof(data);
+    StoredConfig stored{};
+    auto& data = stored.core;
+    size_t size = sizeof(stored);
     if (result == ESP_OK) {
-        result = nvs_get_blob(handle, kKey, &data, &size);
+        result = nvs_get_blob(handle, kKey, &stored, &size);
         nvs_close(handle);
     }
     if (result == ESP_ERR_NVS_NOT_FOUND) {
-        error = "请先在设备热点配置语音服务";
+        error = "请在网页管理配置语音服务";
         return ConfigState::Missing;
     }
     ProviderConfig saved;
     saved.allow_lan_mock = (data.flags & kMockFlag) != 0;
-    saved.cache_reminders = data.version == kVersion && (data.flags & kCacheRemindersFlag) != 0;
+    saved.cache_reminders = data.version >= 2 && (data.flags & kCacheRemindersFlag) != 0;
+    saved.full_urls = data.version == kVersion && (data.flags & kFullUrlsFlag);
     const bool known_format = (data.version == 1 && data.flags <= 1) ||
-                              (data.version == kVersion && data.flags <= (kMockFlag | kCacheRemindersFlag));
-    if (result != ESP_OK || size != sizeof(data) || !known_format ||
+                              (data.version == 2 && data.flags <= (kMockFlag | kCacheRemindersFlag)) ||
+                              (data.version == kVersion && data.flags <= (kMockFlag | kCacheRemindersFlag | kFullUrlsFlag));
+    if (result != ESP_OK || size != (data.version == kVersion ? sizeof(stored) : sizeof(data)) || !known_format ||
+        !ReadText(stored.tts_url, saved.tts_url) || !ReadText(stored.tts_key, saved.tts_key) ||
         !ReadText(data.audio_base, saved.audio_base) || !ReadText(data.chat_base, saved.chat_base) ||
         !ReadText(data.chat_model, saved.chat_model) || !ReadText(data.audio_key, saved.audio_key) ||
         !ReadText(data.chat_key, saved.chat_key) || !ValidateProviderConfig(saved, error)) {
@@ -83,11 +94,13 @@ bool LoadProviderConfig(ProviderConfig& config, std::string& error) {
 
 bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
     if (!ValidateProviderConfig(config, error)) return false;
-    StoredConfig data{};
+    StoredConfig stored{};
+    auto& data = stored.core;
     data.version = kVersion;
     data.flags = (config.allow_lan_mock ? kMockFlag : 0) |
-                 (config.cache_reminders ? kCacheRemindersFlag : 0);
-    if (!StoreText(data.audio_base, config.audio_base) || !StoreText(data.chat_base, config.chat_base) ||
+                 (config.cache_reminders ? kCacheRemindersFlag : 0) | (config.full_urls ? kFullUrlsFlag : 0);
+    if (!StoreText(stored.tts_url, config.tts_url) || !StoreText(stored.tts_key, config.tts_key) ||
+        !StoreText(data.audio_base, config.audio_base) || !StoreText(data.chat_base, config.chat_base) ||
         !StoreText(data.chat_model, config.chat_model) || !StoreText(data.audio_key, config.audio_key) ||
         !StoreText(data.chat_key, config.chat_key)) {
         error = "地址、模型或密钥超过长度限制";
@@ -97,7 +110,7 @@ bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
     nvs_handle_t handle;
     esp_err_t result = nvs_open(kNamespace, NVS_READWRITE, &handle);
     if (result == ESP_OK) {
-        result = nvs_set_blob(handle, kKey, &data, sizeof(data));
+        result = nvs_set_blob(handle, kKey, &stored, sizeof(stored));
         if (result == ESP_OK) result = nvs_commit(handle);
         nvs_close(handle);
     }

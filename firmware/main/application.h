@@ -23,6 +23,8 @@ enum class NetworkEvent;
 struct esp_pm_lock;  // esp_pm_lock_handle_t
 struct tskTaskControlBlock;  // TaskHandle_t
 
+enum class WifiPolicy { Off, OnDemand, Always };
+
 class Application {
 public:
     static Application& GetInstance() {
@@ -113,7 +115,10 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
-    std::atomic<bool> wifi_enabled_{false};
+    std::atomic<WifiPolicy> wifi_policy_{WifiPolicy::Off};
+    bool WifiEnabled() const { return wifi_policy_.load() != WifiPolicy::Off; }
+    bool KeepWifiOn() const { return wifi_policy_.load() == WifiPolicy::Always && !battery_critical_ && !quiet_recovery_; }
+    int64_t wifi_retry_after_us_ = 0;
     std::atomic<bool> input_ready_{false};
     // True while a scheduled (timer) wake is still able to turn interactive:
     // a press during it promotes the session instead of being dropped.
@@ -153,7 +158,6 @@ private:
     int slideshow_interval_minutes_ = 0;
     int network_sync_interval_minutes_ = 0;
     int64_t network_sync_deadline_us_ = 0;
-    bool cache_connection_extended_ = false;
     int64_t wifi_connect_deadline_us_ = 0;
     int64_t interactive_sleep_deadline_us_ = 0;
     int64_t external_power_probe_deadline_us_ = 0;
@@ -233,8 +237,9 @@ private:
     void ApplyPendingWifiDisableRequest();
     void DisableWifiAndPersist(const char* reason);
     void StartInteractiveWifiAttempt();
-    void RequestOutlookSync();
-    void StartScheduledNetworkSync(bool sync_clock, bool cache_reminders);
+    void RequestOutlookSync(bool audit = false);
+    void StartScheduledNetworkSync();
+    void CheckScheduledJobsOnConnection();
     void CompleteScheduledNetworkJob(uint32_t job);
     void FinishScheduledNetworkSession(const char* reason);
     void EnterLowPowerSleep(const char* reason);

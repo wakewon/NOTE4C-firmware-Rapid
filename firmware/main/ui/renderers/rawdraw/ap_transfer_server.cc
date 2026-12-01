@@ -123,31 +123,62 @@ fileEl.onchange=async()=>{
     const bytes=await convert(file,format,stage=>{if(version===previewVersion)statusEl.textContent='09k 转换中 · '+stage});
     if(version!==previewVersion)return;
     (format==='bwry2bpp'?draw2:draw1)(bytes,pv);
-    pending=bytes;pendingFmt=format;sendBtn.disabled=false;
+    pending=bytes;pendingFmt=format;sendBtn.disabled=uploadBusy;
     statusEl.textContent='预览已就绪，可发送到相册';
   }catch(error){if(version===previewVersion)statusEl.textContent='无法读取图片，请选择 JPG、PNG 或 WebP 后再试'}
 };
 document.querySelectorAll('input[name=fmt]').forEach(r=>r.onchange=()=>{if(fileEl.files[0])fileEl.onchange()});
-sendBtn.onclick=async()=>{if(!pending)return;sendBtn.disabled=true;statusEl.textContent='上传中...';try{const r=await manageFetch('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:pending});const j=await r.json();statusEl.textContent=j.success?'已发送并保存':'失败: '+(j.error||'unknown');await loadPhotos()}catch(e){statusEl.textContent='网络错误'}sendBtn.disabled=false};
+let uploadBusy=false, albumVersion=0;
+async function photoWrite(url,opts){
+ const response=await manageFetch(url,opts);
+ const data=await response.json().catch(()=>({}));
+ if(!response.ok||!data.success)throw Error(data.error==='not_found'?'图片已移除，请刷新相册':'设备未确认保存，请刷新相册核对');
+}
+sendBtn.onclick=async()=>{
+ if(!pending||uploadBusy)return;
+ const image=pending;uploadBusy=true;sendBtn.disabled=true;statusEl.textContent='正在上传到设备…';
+ try{
+  await photoWrite('/upload?format='+encodeURIComponent(pendingFmt),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:image});
+  if(image===pending){pending=null;manageSaved(statusEl,'图片已保存到设备')}
+  loadPhotos();
+ }catch(e){statusEl.textContent=e.message}finally{uploadBusy=false;sendBtn.disabled=!pending}
+};
 async function loadBin(p,c){const b=new Uint8Array(await (await manageFetch('/photo?id='+encodeURIComponent(p.id),{cache:'no-store'})).arrayBuffer());(p.format==='bwry2bpp'||p.size>15000?draw2:draw1)(b,c)}
 function updateBatch(){batchBtn.disabled=selected.size===0}
-async function loadPhotos(){selected.clear();updateBatch();try{const j=await (await manageFetch('/photos',{cache:'no-store'})).json();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title"></div><div class="body"></div><div class="muted"></div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;card.querySelector('.title').textContent=p.title||p.id;card.querySelector('.body').textContent=p.body||'';card.querySelector('.muted').textContent=[p.date,p.location].filter(Boolean).join(' ');const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){await loadBin(p,c).catch(()=>{})}}catch(e){photosEl.innerHTML='<div class="empty">读取失败</div>'}}
+async function loadPhotos(){const version=++albumVersion;try{const j=await (await manageFetch('/photos',{cache:'no-store'})).json();if(version!==albumVersion)return;selected.clear();updateBatch();items=j.photos||[];countEl.textContent=`${items.length} 张`;photosEl.innerHTML=items.length?'':'<div class="empty">暂无图片</div>';const thumbs=[];for(const p of items){const card=document.createElement('div');card.className='card';card.innerHTML=`<input class="check" type="checkbox"><span class="tag">${p.format==='bwry2bpp'?'2BP':'1BP'}</span><canvas class="thumb" width="400" height="300"></canvas><div class="meta"><div class="title"></div><div class="body"></div><div class="muted"></div><div class="row" style="margin-top:5px"><button class="btn yellow show">展示</button><button class="btn secondary up">上移</button><button class="btn secondary down">下移</button></div></div>`;card.querySelector('.title').textContent=p.title||p.id;card.querySelector('.body').textContent=p.body||'';card.querySelector('.muted').textContent=[p.date,p.location].filter(Boolean).join(' ');const c=card.querySelector('canvas'),ck=card.querySelector('input');ck.onclick=e=>{e.stopPropagation();ck.checked?selected.add(p.id):selected.delete(p.id);updateBatch()};card.querySelector('.show').onclick=e=>{e.stopPropagation();showPhoto(p.id)};card.querySelector('.up').onclick=e=>{e.stopPropagation();movePhoto(p.id,-1)};card.querySelector('.down').onclick=e=>{e.stopPropagation();movePhoto(p.id,1)};card.onclick=()=>openModal(p);photosEl.appendChild(card);thumbs.push([p,c])}for(const [p,c] of thumbs){if(version!==albumVersion)return;await loadBin(p,c).catch(()=>{})}}catch(e){if(version===albumVersion)photosEl.innerHTML='<div class="empty">读取失败</div>'}}
 function openModal(p){active=p;document.getElementById('modal').classList.add('open');document.getElementById('mTitle').value=p.title||'';document.getElementById('mDate').value=p.date||'';document.getElementById('mLocation').value=p.location||'';document.getElementById('mMeta').textContent=`${p.format==='bwry2bpp'?'2 BP 四色':'1 BP 黑白'} · ${p.width}x${p.height}`;document.getElementById('mBody').value=p.body||'';loadBin(p,document.getElementById('big')).catch(()=>{})}
 document.getElementById('close').onclick=()=>document.getElementById('modal').classList.remove('open');document.getElementById('modal').onclick=e=>{if(e.target.id==='modal')document.getElementById('modal').classList.remove('open')};
-async function delOne(id){return manageFetch('/photo?id='+encodeURIComponent(id),{method:'DELETE'}).then(r=>r.json())}
-document.getElementById('mDelete').onclick=async()=>{if(!active)return;if(!confirm('确认删除这张图片？'))return;await delOne(active.id);document.getElementById('modal').classList.remove('open');loadPhotos()};
-async function movePhoto(id,delta){await manageFetch('/photos/move',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,delta})});await loadPhotos()}
-async function showPhoto(id){const j=await (await manageFetch('/photo/show',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})})).json();statusEl.textContent=j.success?'已切到设备大图':'展示失败'}
+const postJson=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const delOne=id=>photoWrite('/photo?id='+encodeURIComponent(id),{method:'DELETE'});
+document.getElementById('mDelete').onclick=async e=>{
+ if(!active||!confirm('确认删除这张图片？'))return;
+ const button=e.currentTarget;button.disabled=true;
+ try{await delOne(active.id);document.getElementById('modal').classList.remove('open');manageSaved(statusEl,'图片已移除');loadPhotos()}
+ catch(err){statusEl.textContent=err.message}finally{button.disabled=false}
+};
+async function movePhoto(id,delta){
+ try{await photoWrite('/photos/move',postJson({id,delta}));manageSaved(statusEl,'相册顺序已保存');loadPhotos()}
+ catch(e){statusEl.textContent=e.message}
+}
+async function showPhoto(id){
+ try{await photoWrite('/photo/show',postJson({id}));manageSaved(statusEl,'设备已收到展示请求')}
+ catch(e){statusEl.textContent=e.message}
+}
 document.getElementById('mUp').onclick=()=>active&&movePhoto(active.id,-1);
 document.getElementById('mDown').onclick=()=>active&&movePhoto(active.id,1);
-document.getElementById('mSave').onclick=async()=>{if(!active)return;const body={id:active.id,title:document.getElementById('mTitle').value,date:document.getElementById('mDate').value,location:document.getElementById('mLocation').value,body:document.getElementById('mBody').value};const r=await manageFetch('/photo/meta',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if((await r.json()).success){document.getElementById('modal').classList.remove('open');await loadPhotos()}};
+document.getElementById('mSave').onclick=async()=>{if(!active)return;const body={id:active.id,title:document.getElementById('mTitle').value,date:document.getElementById('mDate').value,location:document.getElementById('mLocation').value,body:document.getElementById('mBody').value};const save=document.getElementById('mSave');save.disabled=true;
+ try{await photoWrite('/photo/meta',postJson(body));document.getElementById('modal').classList.remove('open');manageSaved(statusEl,'图片信息已保存');loadPhotos()}
+ catch(e){statusEl.textContent=e.message}finally{save.disabled=false}
+};
 document.getElementById('settingsBtn').onclick=()=>{settingsPanel.style.display=settingsPanel.style.display==='none'?'block':'none';loadSettings()};
 document.getElementById('helpBtn').onclick=()=>{const p=document.getElementById('helpPanel');p.style.display=p.style.display==='none'?'block':'none'};
 async function loadSettings(){try{const j=await (await manageFetch('/settings')).json();document.querySelectorAll('input[name=slide]').forEach(r=>r.checked=Number(r.value)===j.slideshow_interval);const slide=j.slideshow_interval?`轮播 ${j.slideshow_interval}min`:'轮播关闭';const svc=j.service_running?`服务开启 ${j.url||''}`:'服务将关闭';settingsState.textContent=`${slide} · ${svc}`}catch(e){settingsState.textContent='读取失败'}}
-document.getElementById('saveSettings').onclick=async()=>{const v=Number(document.querySelector('input[name=slide]:checked')?.value||0);const j=await (await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slideshow_interval:v})})).json();settingsState.textContent=j.success?(v?`已保存 ${v}min`:'已关闭'):'保存失败'};
+document.getElementById('saveSettings').onclick=async()=>{const v=Number(document.querySelector('input[name=slide]:checked')?.value||0);const j=await (await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({slideshow_interval:v})})).json();if(j.success)manageSaved(settingsState,v?`轮播间隔已设为 ${v} 分钟`:'轮播已关闭');else settingsState.textContent='保存失败'};
 document.getElementById('stopService').onclick=async()=>{if(!confirm('关闭网页管理服务？'))return;await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false})});settingsState.textContent='服务正在关闭'};
 document.getElementById('sleepNow').onclick=async()=>{if(!confirm('关闭服务、WiFi 并进入省电模式？'))return;await manageFetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_enabled:false,wifi_enabled:false,sleep:true})});settingsState.textContent='设备正在进入省电模式'};
-batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!confirm(`确认删除 ${ids.length} 张图片？`))return;for(const id of ids)await delOne(id);loadPhotos()};document.getElementById('reload').onclick=loadPhotos;loadStatus();loadPhotos();
+batchBtn.onclick=async()=>{const ids=[...selected];if(!ids.length)return;if(!confirm(`确认删除 ${ids.length} 张图片？`))return;batchBtn.disabled=true;let count=0;
+ try{for(const id of ids){await delOne(id);count++}manageSaved(statusEl,'已移除 '+count+' 张图片')}
+ catch(e){statusEl.textContent='已确认移除 '+count+' 张。'+e.message}finally{loadPhotos()}};document.getElementById('reload').onclick=loadPhotos;loadStatus();loadPhotos();
 </script></body></html>
 )HTML";
 
@@ -656,16 +687,11 @@ esp_err_t VoiceReply(httpd_req_t* req, const char* status, const char* body) {
     return SendJson(req, body);
 }
 
-const char* VoiceString(cJSON* object, const char* field) {
+const char* VoiceString(const cJSON* object, const char* field) {
     const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, field);
     return cJSON_IsString(value) ? value->valuestring : nullptr;
 }
 
-std::string ProviderOrigin(const std::string& base) {
-    const auto scheme = base.find("://");
-    if (scheme == std::string::npos) return {};
-    return base.substr(0, base.find('/', scheme + 3));
-}
 }  // namespace
 
 esp_err_t ApTransferServer::VoicePageHandler(httpd_req_t* req) {
@@ -731,6 +757,7 @@ esp_err_t ApTransferServer::SessionHandler(httpd_req_t* req) {
 
 esp_err_t ApTransferServer::ClientScriptHandler(httpd_req_t* req) {
     static constexpr char script[] = R"JS(
+function manageSaved(target,message){const note=document.createElement('span');note.className='saved-note';note.textContent=message;target.replaceChildren(note)}
 async function manageFetch(path,options={}) {
  const target=new URL(path,location.href);
  if(target.origin!==location.origin)throw Error('管理请求地址无效');
@@ -789,15 +816,21 @@ esp_err_t ApTransferServer::OutlookEventsHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::OutlookConfigHandler(httpd_req_t* req) {
+    if (agenda::calendar_scope != 0) return VoiceReply(req,"409 Conflict",R"({"error":"请先选择 Outlook 并保存同步设置"})");
     if (req->method == HTTP_GET) {
-        return VoiceReply(req,"200 OK",R"({"ok":true})");
+        auto state = outlook::LoginState();
+        return state.empty() ? VoiceReply(req,"503 Service Unavailable","{}") : VoiceReply(req,"200 OK",state.c_str());
     }
     if (!VoiceHeaderIs(req,"Content-Type","application/json"))
         return VoiceReply(req,"415 Unsupported Media Type",R"({"error":"需要 JSON 请求"})");
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req,256,true),cJSON_Delete);
     const char* op = VoiceString(body.get(),"op");
     const char* id = VoiceString(body.get(),"client_id");
-    if (op && !strcmp(op,"forget")) {
+    if (op && !strcmp(op,"login")) {
+        if (!static_cast<ApTransferServer*>(req->user_ctx)->IsLanMode() || !WifiManager::GetInstance().IsConnected())
+            return VoiceReply(req,"409 Conflict",R"({"error":"请让设备连接可上网的 Wi-Fi，再通过局域网打开网页管理"})");
+        if (!outlook::Request(true)) return VoiceReply(req,"409 Conflict",R"({"error":"请先保存应用 ID，或等当前同步结束后重试"})");
+    } else if (op && !strcmp(op,"forget")) {
         if (!outlook::Forget()) return VoiceReply(req,"409 Conflict",R"({"error":"请在同步结束后重试解除绑定"})");
     } else if (!op || strcmp(op,"client") || !id || !outlook::SetClient(id)) {
         return VoiceReply(req,"400 Bad Request",R"({"error":"请检查应用 ID，已绑定的设备须先解除绑定"})");
@@ -817,6 +850,9 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
             !cJSON_AddBoolToObject(result.get(), "unreadable", state == voice::ConfigState::Error) ||
             !cJSON_AddBoolToObject(result.get(), "mock", old.allow_lan_mock) ||
             !cJSON_AddBoolToObject(result.get(), "cache_reminders", old.cache_reminders) ||
+            !cJSON_AddBoolToObject(result.get(), "full_urls", old.full_urls) ||
+            !cJSON_AddStringToObject(result.get(), "tts_url", old.tts_url.c_str()) ||
+            !cJSON_AddBoolToObject(result.get(), "has_tts_key", !old.tts_key.empty()) ||
             !cJSON_AddStringToObject(result.get(), "audio_base", old.audio_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_base", old.chat_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_model", old.chat_model.c_str()) ||
@@ -856,6 +892,13 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
         return VoiceReply(req, "409 Conflict", R"({"error":"旧配置读取失败，请先清除"})");
     }
     voice::ProviderConfig next;
+    const auto* exact = cJSON_GetObjectItemCaseSensitive(body.get(), "full_urls");
+    if (exact && !cJSON_IsBool(exact)) return VoiceReply(req,"400 Bad Request",R"({"error":"地址格式无效"})");
+    next.full_urls = cJSON_IsTrue(exact);
+    if (next.full_urls) {
+        if (const auto* tts = VoiceString(body.get(), "tts_url")) next.tts_url = tts;
+        if (const auto* key = VoiceString(body.get(), "tts_key")) next.tts_key = key;
+    }
     next.audio_base = audio_base;
     next.chat_base = chat_base;
     next.chat_model = model;
@@ -864,20 +907,22 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     next.allow_lan_mock = cJSON_IsTrue(mock);
     next.cache_reminders = cache ? cJSON_IsTrue(cache) : (state == voice::ConfigState::Ready && old.cache_reminders);
     if (!voice::ValidateProviderConfig(next, error)) {
-        return VoiceReply(req, "400 Bad Request", R"({"error":"请检查服务地址、模型和密钥格式"})");
+        return VoiceReply(req, "400 Bad Request", ("{\"error\":" + voice::contract::JsonString(error) + "}").c_str());
     }
     if (!next.allow_lan_mock && !old.allow_lan_mock && state == voice::ConfigState::Ready) {
-        if (next.audio_key.empty() && next.audio_base == old.audio_base) next.audio_key = old.audio_key;
-        if (next.chat_key.empty() && next.chat_base == old.chat_base) next.chat_key = old.chat_key;
+        if (next.tts_key.empty() && next.full_urls && !next.tts_url.empty() &&
+            voice::ProviderOrigin(next.tts_url) != voice::ProviderOrigin(next.audio_base) && next.tts_url == old.tts_url) next.tts_key = old.tts_key;
+        if (next.audio_key.empty() && next.Endpoint(voice::VoiceApi::Transcribe) == old.Endpoint(voice::VoiceApi::Transcribe)) next.audio_key = old.audio_key;
+        if (next.chat_key.empty() && next.Endpoint(voice::VoiceApi::Chat) == old.Endpoint(voice::VoiceApi::Chat)) next.chat_key = old.chat_key;
     }
     if (cJSON_IsTrue(share)) {
-        if (next.allow_lan_mock || ProviderOrigin(next.audio_base) != ProviderOrigin(next.chat_base)) {
+        if (next.allow_lan_mock || voice::ProviderOrigin(next.audio_base) != voice::ProviderOrigin(next.chat_base)) {
             return VoiceReply(req, "400 Bad Request", R"({"error":"仅同一云端服务可共用密钥"})");
         }
         next.chat_key = next.audio_key;
     }
     if (!voice::ValidateProviderConfig(next, error)) {
-        return VoiceReply(req, "400 Bad Request", R"({"error":"不同云端服务须使用各自的密钥"})");
+        return VoiceReply(req, "400 Bad Request", ("{\"error\":" + voice::contract::JsonString(error) + "}").c_str());
     }
     if (!voice::SaveProviderConfig(next, error)) {
         return VoiceReply(req, "500 Internal Server Error", R"({"error":"保存失败，请检查长度及设备存储"})");
@@ -908,6 +953,12 @@ esp_err_t ApTransferServer::PlannerPageHandler(httpd_req_t* req) {
 esp_err_t ApTransferServer::AgendaConfigHandler(httpd_req_t* req) {
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (req->method == HTTP_GET) {
+        char query[64]{}, id[24]{};
+        if (httpd_req_get_url_query_str(req,query,sizeof(query))==ESP_OK &&
+            httpd_query_key_value(query,"discovery",id,sizeof(id))==ESP_OK) {
+            const auto data=agenda::DiscoveryStatus(atoi(id));
+            return VoiceReply(req,"200 OK",data.c_str());
+        }
         auto data = agenda::SettingsJson();
         if (data.empty()) return VoiceReply(req, "500 Internal Server Error", "{}");
         return VoiceReply(req, "200 OK", data.c_str());
@@ -921,14 +972,9 @@ esp_err_t ApTransferServer::AgendaConfigHandler(httpd_req_t* req) {
         const auto* kind = VoiceString(body.get(), "kind");
         if (!kind || (strcmp(kind, "calendar") && strcmp(kind, "todo")))
             return VoiceReply(req, "400 Bad Request", "{}");
-        auto data = agenda::Discover(!strcmp(kind, "calendar"), error);
-        return data.empty()
-                   ? VoiceReply(req, "409 Conflict",
-                                ("{\"error\":\"" +
-                                 (error.empty() ? "集合发现失败，请确认设备联网或填写完整集合地址" : error) +
-                                 "\"}")
-                                    .c_str())
-                   : VoiceReply(req, "200 OK", data.c_str());
+        int id = agenda::StartDiscovery(!strcmp(kind, "calendar"));
+        if (!id) return VoiceReply(req,"409 Conflict",R"({"error":"设备已有查找任务，请稍后再试"})");
+        return VoiceReply(req,"202 Accepted",("{\"discovery\":"+std::to_string(id)+"}").c_str());
     }
     planner::MigrationCounts queued;
     if (!body || !agenda::SaveSettings(body.get(), error, queued))
@@ -936,6 +982,7 @@ esp_err_t ApTransferServer::AgendaConfigHandler(httpd_req_t* req) {
                           error.empty() ? R"({"error":"设置未保存"})"
                                         : ("{\"error\":\"" + error + "\"}").c_str());
     official::RequestSync();
+    official::RequestSync(true);
     outlook::RefreshLinked();
     std::string response = "{\"saved\":true,\"queued_tasks\":" + std::to_string(queued.reminders) +
                            ",\"queued_events\":" + std::to_string(queued.events);
@@ -966,21 +1013,22 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     if (req->method == HTTP_GET) {
         std::vector<planner::Task> tasks;
         uint32_t revision = 0;
-        if (!planner::ReadTasks(tasks, &revision)) {
+        if (!planner::ReadTasks(tasks, &revision, true)) {
             return reply("503 Service Unavailable", R"({"error":"无法读取设备存储"})");
         }
         // The page shows the device clock and its zone. The epoch is 0 until
         // SNTP (or the RTC) has supplied a plausible time.
         const time_t now = time(nullptr);
         const long long epoch = now >= 1577836800 ? static_cast<long long>(now) : 0;
-        char prefix[112];
-        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"fold_cutoff\":%d,\"tasks\":[",
+        char prefix[160];
+        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"fold_cutoff\":%d,\"board_minutes\":%d,\"tasks\":[",
                  static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch,
-                 planner::AddDays(planner::Today(), -3));
+                 planner::AddDays(planner::Today(), -3), bulletin::RotationMinutes());
         std::string response(prefix);
         char fields[320];
         char escaped[2 * planner::kMaxTitleBytes + 8];
         bool first = true;
+        const int today=planner::Today(), minute=planner::LocalMinute();
         for (const auto& task : tasks) {
             if (task.kind == planner::ItemKind::Holiday) continue;
             cJSON* title = cJSON_CreateStringReference(task.title.c_str());
@@ -993,12 +1041,13 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                      task.end_date, task.end_minutes, task.done ? "true" : "false", task.completed_date);
             response += fields;
             response += escaped;
+            if (planner::Overdue(task,today,minute)) response += ",\"overdue\":true";
             const bool calendar = task.kind == planner::ItemKind::Calendar;
             const bool bound = task.calendar == planner::CalendarLink::Linked;
             const bool dual = task.calendar != planner::CalendarLink::None;
             const char* source = dual ? (task.delivery == planner::Delivery::Local ? "outlook" : "both") :
                 task.delivery == planner::Delivery::Local ? "local" : "official";
-            const char* state = task.delivery == planner::Delivery::Sending ? "sending" :
+            const char* state = agenda::DeferredMigration(task) ? "deferred" : task.delivery == planner::Delivery::Sending ? "sending" :
                 (dual && !bound) ? "queued" : task.delivery == planner::Delivery::Clean ? "synced" :
                 task.delivery == planner::Delivery::Local ? "local" : "queued";
             snprintf(fields,sizeof(fields),R"(,"source":"%s","state":"%s","kind":"%s","linked":%s,"can_mirror":%s,"undated":%s)",
@@ -1008,8 +1057,28 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
             response += std::string(",\"has_calendar\":") + (dual ? "true" : "false") +
                         ",\"calendar_active\":" + (task.cal_scope == agenda::calendar_scope ? "true" : "false") +
                         ",\"calendar_editable\":" + (!bound || !task.cal_scope || (!task.event_version.empty() && task.event_key.find('#') == std::string::npos) ? "true" : "false");
+            if (task.delivery == planner::Delivery::Sending && !task.cloud_id)
+                response += ",\"missing_receipt\":true";
+            if (task.delivery == planner::Delivery::Sending && !task.cloud_id && (task.task_scope & 0x80000000u)) {
+                response += ",\"receipt_candidates\":[";
+                bool comma = false;
+                for (const auto& copy : tasks) {
+                    if (!planner::CanAttachDidaReceipt(task, copy)) continue;
+                    if (comma) response += ',';
+                    const auto suffix = copy.remote_key.substr(copy.remote_key.size() > 6 ? copy.remote_key.size() - 6 : 0);
+                    response += "{\"id\":" + std::to_string(copy.id) + ",\"ref\":" + voice::contract::JsonString(suffix) + "}";
+                    comma = true;
+                }
+                response += ']';
+            }
+            if (dual && !bound) response += ",\"calendar_pending\":true";
+            if (task.delivery != planner::Delivery::Local && task.delivery != planner::Delivery::Clean)
+                response += ",\"reminder_pending\":true";
+            const bool paused = (dual && task.cal_scope != agenda::calendar_scope) ||
+                                (task.delivery != planner::Delivery::Local && task.task_scope != agenda::reminder_scope);
+            response += std::string(",\"paused\":") + (paused ? "true" : "false");
             if (bound && !task.cal_scope) response += ",\"calendar_key\":" + voice::contract::JsonString(task.event_key);
-            response += std::string(",\"caldav\":") + (task.cal_scope ? "true" : "false") +
+            response += std::string(",\"caldav\":") + (task.cal_scope && task.cal_scope != agenda::kNoService ? "true" : "false") +
                         ",\"reminder_service\":\"" +
                         (task.task_scope & 0x80000000u             ? "滴答清单"
                          : !agenda::OfficialScope(task.task_scope) ? "CalDAV 待办"
@@ -1018,7 +1087,8 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
             response += '}';
             first = false;
         }
-        response += R"(],"official_status":")" + official::Status() + R"("})";
+        response += R"(],"official_status":)" + voice::contract::JsonString(official::Status());
+        response += (official::Busy() || official::Due()) ? ",\"check_pending\":true}" : ",\"check_pending\":false}";
         return reply("200 OK", response.c_str());
     }
 
@@ -1027,7 +1097,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         (strcmp(type, "application/json") != 0 && strncmp(type, "application/json;", 17) != 0)) {
         return reply("415 Unsupported Media Type", R"({"error":"需要 JSON 请求"})");
     }
-    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req), cJSON_Delete);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 8192, true), cJSON_Delete);
     const cJSON* op = cJSON_GetObjectItemCaseSensitive(body.get(), "op");
     if (!cJSON_IsString(op)) return reply("400 Bad Request", R"({"error":"操作无效"})");
     auto integer = [&body](const char* name, int64_t min, int64_t max, int64_t& out) {
@@ -1040,6 +1110,12 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
 
     // The time itself comes only from SNTP once Wi-Fi is up; the page may
     // choose the fixed offset it is shown in.
+    if (strcmp(op->valuestring, "board_interval") == 0) {
+        int64_t m;
+        if (!integer("minutes", 5, 120, m) || !bulletin::SetRotationMinutes(m))
+            return reply("400 Bad Request", R"({"error":"资讯轮播间隔未保存"})");
+        return reply("200 OK", R"({"success":true})");
+    }
     if (strcmp(op->valuestring, "timezone") == 0) {
         int64_t offset;
         if (!integer("utc_offset", -12 * 60, 14 * 60, offset) ||
@@ -1051,6 +1127,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
 
     if (strcmp(op->valuestring, "sync") == 0) {
         outlook::RefreshLinked();
+        official::RequestSync(true);
         official::RequestSync();
         return reply("202 Accepted", R"({"success":true})");
     }
@@ -1061,18 +1138,60 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         if (!key || !cJSON_IsBool(done) || !integer("revision",0,UINT32_MAX,version) ||
             !outlook::CheckEvent(key,cJSON_IsTrue(done),version))
             return reply("409 Conflict",R"({"error":"日程已变化或仅供展示，请刷新"})");
-        official::RequestSync();
         return reply("200 OK",R"({"success":true})");
+    }
+    if (!strcmp(op->valuestring, "batch") || !strcmp(op->valuestring, "attach_receipt") || !strcmp(op->valuestring, "retry")) {
+        using planner::Operation;
+        int64_t revision;
+        if (!integer("revision", 0, UINT32_MAX, revision)) return reply("400 Bad Request", R"({"error":"清单版本无效"})");
+        std::vector<planner::TaskAction> actions;
+        bool receipts = false;
+        auto parse = [&](const cJSON* item) {
+            auto id = [&](const char* field) -> uint32_t {
+                const auto* v = cJSON_GetObjectItemCaseSensitive(item, field);
+                if (!cJSON_IsNumber(v) || !(v->valuedouble >= 1 && v->valuedouble <= UINT32_MAX) ||
+                    floor(v->valuedouble) != v->valuedouble) return 0;
+                return static_cast<uint32_t>(v->valuedouble);
+            };
+            const char* type = VoiceString(item, "op");
+            planner::TaskAction a;
+            if (!type || !(a.id = id("id"))) return false;
+            if (cJSON_HasObjectItem(item, "seen") && !(a.seen = id("seen"))) return false;
+            if (!strcmp(type, "check")) {
+                auto value = cJSON_GetObjectItemCaseSensitive(item, "done");
+                if (!cJSON_IsBool(value)) return false;
+                a.done = cJSON_IsTrue(value);
+            } else if (!strcmp(type, "remove")) a.op = Operation::Remove;
+            else if (!strcmp(type, "retry") || !strcmp(type, "attach_receipt")) {
+                a.op = Operation::Retry;
+                receipts = true;
+                if (!strcmp(type, "attach_receipt") && !(a.copy = id("copy"))) return false;
+            } else return false;
+            actions.push_back(a);
+            return true;
+        };
+        if (!strcmp(op->valuestring, "batch")) {
+            const auto* list = cJSON_GetObjectItemCaseSensitive(body.get(), "items");
+            if (!cJSON_IsArray(list) || !list->child || cJSON_GetArraySize(list) > int(planner::kMaxTasks))
+                return reply("400 Bad Request", R"({"error":"请选择要处理的事项"})");
+            for (auto item = list->child; item; item = item->next)
+                if (!parse(item)) return reply("400 Bad Request", R"({"error":"批量操作参数无效"})");
+        } else if (!parse(body.get())) return reply("400 Bad Request", R"({"error":"事项或副本无效"})");
+        std::unique_lock service(agenda::ServiceLock(), std::defer_lock);
+        if (receipts && !service.try_lock()) return reply("423 Locked", R"({"error":"正在与云端核对，稍后自动提交"})");
+        uint32_t id;
+        const auto result = planner::ApplyTaskBatch(actions, revision, id);
+        if (result == planner::Result::Saved) return reply("200 OK", R"({"success":true})");
+        if (result == planner::Result::StorageError) return reply("503 Service Unavailable", R"({"error":"设备未能保存，请重试"})");
+        const std::string error = "{\"error\":\"所选事项或云端副本已变化，本次操作未保存\",\"id\":" + std::to_string(id) + "}";
+        return reply("409 Conflict", error.c_str());
     }
     planner::Operation operation;
     if (strcmp(op->valuestring, "add") == 0) operation = planner::Operation::Add;
     else if (strcmp(op->valuestring, "edit") == 0) operation = planner::Operation::Edit;
     else if (strcmp(op->valuestring, "mirror") == 0) operation = planner::Operation::Mirror;
     else if (strcmp(op->valuestring, "check") == 0) operation = planner::Operation::Check;
-    else if (strcmp(op->valuestring, "retry") == 0) {
-        if (official::Busy()) return reply("409 Conflict", R"({"error":"正在同步，请稍后重试"})");
-        operation = planner::Operation::Retry;
-    } else if (strcmp(op->valuestring, "remove") == 0)
+    else if (strcmp(op->valuestring, "remove") == 0)
         operation = planner::Operation::Remove;
     else return reply("400 Bad Request", R"({"error":"操作无效"})");
 
@@ -1134,8 +1253,8 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                 if (entry.id == task.id) {
                     if (entry.calendar == planner::CalendarLink::Linked && !entry.cal_scope)
                         return reply("409 Conflict",R"({"error":"请在「日历编辑」修改已关联日程"})");
-                    legacy = entry.delivery == planner::Delivery::Local && !entry.cal_scope;
-                    const char *existing = legacy                                      ? "local"
+                    legacy = entry.delivery == planner::Delivery::Local && entry.calendar == planner::CalendarLink::None;
+                    const char *existing = legacy && entry.kind == planner::ItemKind::Todo ? "local"
                                            : entry.kind == planner::ItemKind::Calendar ? "calendar"
                                                                                        : "todo";
                     if (route != "auto" && route != existing)
@@ -1145,6 +1264,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
                         return reply("400 Bad Request",
                                      R"({"error":"官方接口不能清除已有提醒时间，可以修改时间或另建一项"})");
                     route = existing;
+                    if (legacy) task.kind = entry.kind;
                     break;
                 }
         }
@@ -1156,7 +1276,6 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     }
     switch (planner::ChangeTask(operation, task, static_cast<uint32_t>(revision))) {
     case planner::Result::Saved:
-        official::RequestSync();
         return reply("200 OK", R"({"success":true})");
     case planner::Result::Conflict:
         return reply("409 Conflict", R"({"error":"任务已更改"})");

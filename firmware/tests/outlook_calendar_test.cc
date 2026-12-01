@@ -11,8 +11,8 @@ int main() {
         if (url.starts_with(graph + "me/calendars?")) return calendars;
         if (url == graph + "cal2") return R"({"value":[{"id":"h","name":"Malaysia Holidays"}]})";
         if (url.starts_with(graph + "me/calendars/work%2F1/calendarView")) {
-            assert(url.find("2026-11-22T00:00:00Z") != url.npos);
-            assert(url.find("2027-01-01T00:00:00Z") != url.npos);
+            assert(url.find("2026-11-29T00:00:00Z") != url.npos);
+            assert(url.find("2026-12-31T00:00:00Z") != url.npos);
             return R"({"value":[{"id":"repeat1","subject":"定期会议","isOrganizer":true,"changeKey":"v1","isAllDay":false,"start":{"dateTime":"2026-11-30T15:00:00.0000000"},"end":{"dateTime":"2026-11-30T16:00:00.0000000"}}],"@odata.nextLink":")" +
                    graph + "work2\"}";
         }
@@ -77,9 +77,61 @@ int main() {
     assert(!PrepareMutation(command(R"("op":"delete","id":"h1","etag":"")"), cached, 480, edit, error));
     const std::string all =
         R"("op":"create","offset":480,"type":1,"start":20261201,"m":0,"end":20261204,"n":0,"title":"全天")";
+    // The device can reboot with an unsent create and a conditional edit.
+    QueuedEdit create, modify;
+    create.request = command(all);
+    modify.request = command(existing + timed);
+    assert(PrepareMutation(create.request, cached, 480, create.change, error, &create.preview));
+    const auto old = std::find_if(cached.begin(),cached.end(),[](const auto& e){return e.key=="repeat1";});
+    assert(old!=cached.end()); modify.original=*old;
+    assert(PrepareMutation(modify.request,cached,480,modify.change,error,&modify.preview));
+    modify.attempted=true;modify.issue="云端版本有变化";
+    create.preview.done=true; create.preview.completed_date=20261202;
+    Outbox pending;
+    assert(DecodeOutbox(EncodeOutbox({create,modify}),pending) && pending.size()==2);
+    assert(pending[1].attempted && !pending[1].issue.empty() && pending[1].change.etag==modify.change.etag);
+    assert(pending[0].change.payload==create.change.payload && pending[1].change.payload==modify.change.payload);
+    auto local=WithLocalChanges(cached,pending);
+    assert(local.size()==cached.size()+1 && local.back().all_day && local.back().title==create.preview.title);
+    assert(pending[0].preview.done && pending[0].preview.completed_date==20261202);
+    assert(std::find_if(local.begin(),local.end(),[](const auto& e){return e.key=="repeat1";})->start==old->start);
+    pending[1].issue.clear();local=WithLocalChanges(cached,pending);
+    assert(std::find_if(local.begin(),local.end(),[](const auto& e){return e.key=="repeat1";})->start==modify.preview.start);
+    auto published = create.preview;published.key="remote-created";local=cached;local.push_back(published);
+    assert(WithLocalChanges(local,pending).size()==local.size());
+    assert(!DecodeOutbox("[{}]",pending) && pending.size()==2);
     assert(PrepareMutation(command(all), cached, 480, edit, error));
     assert(edit.payload.find("2026-12-01T00:00:00") != std::string::npos &&
            edit.payload.find("2026-12-04T00:00:00") != std::string::npos);
+    // A known evening event stays actionable at its exclusive end and after the rolling
+    // calendarView has advanced. Unrelated historical appointments stay out of the cache.
+    const std::string evening = R"({"id":"evening","subject":"场地预约","isAllDay":false,"isOrganizer":true,"changeKey":"v1","start":{"dateTime":"2026-12-01T12:00:00"},"end":{"dateTime":"2026-12-01T15:00:00"}})";
+    bool outside=false, removed=false, fail_detail=false;
+    int details=0;
+    auto evening_api=[&](const std::string& u,const std::string&)->std::string{
+        if(u.find("me/calendars?")!=u.npos)return R"({"value":[{"id":"office","name":"Work","canEdit":true}]})";
+        if(u.find("calendarView?")!=u.npos)return outside?R"({"value":[]})":"{\"value\":["+evening+"]}";
+        assert(u.find("/office/events/evening?")!=u.npos);++details;
+        return fail_detail?"":removed?R"({"isCancelled":true})":evening;
+    };
+    Events known,late,untracked;
+    assert(Fetch(evening_api,20261201,known,error,nullptr,480,1379) && known.size()==1 && known[0].source=="office");
+    assert(Fetch(evening_api,20261201,untracked,error,nullptr,480,1380) && untracked.empty());
+    assert(Fetch(evening_api,20261201,late,error,nullptr,480,1380,nullptr,{},known) && late==known);
+    std::vector<planner::Task> projected;AppendToPlanner(late,480,projected);
+    assert(!planner::Overdue(projected.front(),20261201,1379) && planner::Overdue(projected.front(),20261201,1380));
+    assert(planner::Overdue(projected.front(),20261202,0));
+    auto checked=projected.front(); checked.done=true;assert(!planner::Overdue(checked,20261202,0));
+    outside=true;
+    assert(Fetch(evening_api,20261208,late,error,nullptr,480,0,nullptr,{},known) && late==known && details==1);
+    fail_detail=true;
+    assert(!Fetch(evening_api,20261208,late,error,nullptr,480,0,nullptr,{},known) && late==known);
+    fail_detail=false;removed=true;
+    assert(Fetch(evening_api,20261208,late,error,nullptr,480,0,nullptr,{},known) && late.empty());
+    auto receipt=known;receipt.front().awaiting_readback=true;
+    assert(!Fetch(evening_api,20261201,late,error,nullptr,480,1199,nullptr,{},receipt));
+    removed=false;
+    assert(Fetch(evening_api,20261201,late,error,nullptr,480,1199,nullptr,{},receipt) && late==known);
     Subscriptions prefs;
     assert(Fetch(get, 20261130, events, error, &prefs) && prefs.sources.size() == 2);
     const auto original = prefs;
@@ -89,8 +141,8 @@ int main() {
                                 prefs));
     auto checklist = [&](const std::string& url, const std::string& zone) {
         if (url.starts_with(graph + "me/calendars/work%2F1/calendarView")) {
-            assert(url.find("2026-10-29T00:00:00Z") != url.npos);
-            assert(url.find("2027-03-02T00:00:00Z") != url.npos);
+            assert(url.find("2026-11-29T00:00:00Z") != url.npos);
+            assert(url.find("2027-03-01T00:00:00Z") != url.npos);
             return std::string{
                 R"({"value":[{"id":"fixture","subject":"清单","lastModifiedDateTime":"2026-11-26T23:10:00Z","isOrganizer":true,"categories":["Blue","NOTE4C Done"],"changeKey":"v1","isAllDay":true,"start":{"dateTime":"2026-11-30T00:00:00"},"end":{"dateTime":"2026-12-01T00:00:00"}}]})"};
         }
@@ -98,39 +150,31 @@ int main() {
         return get(url, zone);
     };
     Events checks;
-    assert(Fetch(checklist, 20261130, checks, error, &prefs, 480) && checks.size() == 1 && checks[0].done);
-    assert(checks[0].completed_date == 20261127);
-    Events known = checks;
-    known[0].completed_date = 20261120;
-    assert(Fetch(checklist, 20261130, checks, error, &prefs, 480, known));
-    assert(checks == known);
-    Events reopened;
-    assert(Decode(Encode(checks), reopened) && reopened == checks);
-    assert(!CompletedExpired(checks[0], 20261130, 480));
-    assert(CompletedExpired(checks[0], 20261201, 480));
-    // Completion belongs to the selected reminder service, even with a cached legacy checklist.
-    assert(!PrepareMutation(command(R"("op":"check","id":"fixture","etag":"W/\"v1\"","done":true)"), checks,
-                            480, edit, error));
-    items.clear();
-    AppendToPlanner(checks, 480, items);
-    assert(items.front().kind == planner::ItemKind::Checklist && items.front().done);
-    // The calendar window follows scheduled dates. Keep checking an overdue
-    // item until its completion also expires, while honoring a cloud deletion.
-    Events overdue = known;
-    overdue[0].start = 20261001;
-    overdue[0].end = 20261002;
-    bool deleted = false;
-    auto reconcile = [&](const std::string& url, const std::string& zone) {
-        if (!url.starts_with(graph + "me/calendars/work%2F1/calendarView")) return get(url, zone);
-        assert(url.find("2026-09-30T00:00:00Z") != url.npos);
-        if (deleted) return std::string{R"({"value":[]})"};
-        return std::string{R"({"value":[{"id":"fixture","isAllDay":true,"isOrganizer":true,"changeKey":"v2","categories":["NOTE4C Done"],"start":{"dateTime":"2026-10-01T00:00:00"},"end":{"dateTime":"2026-10-02T00:00:00"}}]})"};
+    assert(Fetch(checklist, 20261130, checks, error, &prefs, 480) && checks.empty());
+    // The meeting ends at midnight in the device's zone. At UTC+0 it
+    // disappears exactly at 16:00; the following day's all-day event remains.
+    Events active;
+    assert(Fetch(get, 20261130, active, error, nullptr, 0, 959) && active.size() == 3);
+    assert(Fetch(get, 20261130, active, error, nullptr, 0, 960) && active.size() == 2);
+    assert(Fetch(get, 20261130, active, error, nullptr, 480, 1439) && active.size() == 3);
+    auto week = original;
+    week.days = 7;
+    week.chosen = true;
+    for (auto& source : week.sources) source.role = source.id == "h" ? 1 : 3;
+    auto weekly = [&](const std::string& url, const std::string& zone) {
+        auto adjusted = url;
+        const auto to = adjusted.find("2026-12-08T");
+        if (to != adjusted.npos) adjusted.replace(to,10,"2026-12-31");
+        return get(adjusted, zone);
     };
-    Events reconciled;
-    assert(Fetch(reconcile, 20261130, reconciled, error, &prefs, 480, overdue));
-    assert(reconciled.size() == 1 && reconciled.front().completed_date == 20261120);
-    deleted = true;
-    assert(Fetch(reconcile, 20261130, reconciled, error, &prefs, 480, overdue) && reconciled.empty());
+    FetchReport report;
+    assert(Fetch(weekly, 20261130, active, error, &week, 480, 0, &report));
+    assert(report.first==20261130 && report.until==20261207 && report.calendars==2 &&
+           report.subscribed==2 && report.returned==4 && report.kept==2);
+    for (auto& event : active) assert(event.reference == (event.key != "h1"));
+    for (auto& source : week.sources) source.role = 0;
+    assert(Fetch(weekly, 20261130, active, error, &week, 480, 0, &report));
+    assert(!report.subscribed && !report.returned && active.empty());
     Subscriptions restored;
     assert(DecodeSubscriptions(EncodeSubscriptions(prefs), restored) && restored == prefs);
     assert(SelectSubscriptions(

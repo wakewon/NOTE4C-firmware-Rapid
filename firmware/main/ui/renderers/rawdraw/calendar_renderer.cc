@@ -121,14 +121,15 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     const auto version = bulletin::Revision();
     if (version != bulletin_revision_) manual_board_until_ = 0;
     bulletin_revision_ = version;
-    BoardFrame board{now, {}, now < manual_board_until_, calendar_offset_};
+    BoardFrame board{now, {}, now < manual_board_until_, calendar_offset_, bulletin::RotationMinutes() * 60};
     board_deadline_ = 0;
     if (view_ == PlannerView::Day) {
         if (date == today) board.live = bulletin::Current(now);
         int count = std::count_if(items.begin(), items.end(), [](const auto* t) {
             return t->kind == planner::ItemKind::Holiday;
         });
-        board_deadline_ = bulletin::NextChange(now, count, board.live, calendar_offset_);
+        if (!count) count = NextAnniversaries(tasks_, date).size();
+        board_deadline_ = bulletin::NextChange(now, count, board.live, calendar_offset_, board.period);
     }
     DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor, notice, failure || result_is_error_,
                 indicators_, BrowsingDates(), board);
@@ -209,12 +210,12 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
             return true;
         }
         const auto& t = **item;
-        save_failed_ = !(t.kind == planner::ItemKind::Calendar && t.calendar == planner::CalendarLink::None
-                          ? planner::CheckCalendarEvent(t,!t.done) : planner::SetDone(t.id,!t.done));
+        save_failed_ = !(t.kind == planner::ItemKind::Calendar && t.calendar == planner::CalendarLink::None && !t.event_key.empty()
+                          ? outlook::CheckEvent(t.event_key,!t.done,0) : planner::SetDone(t.id,!t.done));
         if (!save_failed_ && !t.done && view_ == PlannerView::Day && date == today) selected_id_ = 0;
         return true;
     }
-    manual_board_until_ = board_deadline_ ? board_deadline_ : time(nullptr) + bulletin::kPeriod;
+    manual_board_until_ = board_deadline_ ? board_deadline_ : time(nullptr) + bulletin::RotationMinutes() * 60;
     const int count = static_cast<int>(items.size());
     const auto* next = items[(static_cast<int>(item - items.begin()) + step + count) % count];
     selected_id_ = next->id;
