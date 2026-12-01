@@ -244,3 +244,7 @@ c++ -std=c++20 -pthread -DPLANNER_DIRECTORY='"."' -I main tests/agenda_migration
 c++ -std=c++20 -pthread -I main -I tests/stubs tests/management_session_test.cc main/common/management_session.cc -o /tmp/note4c-session
 /tmp/note4c-session
 ```
+
+## Gallery web management
+
+Run `CHROME=/path/to/chrome node firmware/tests/gallery_web_test.mjs` from the repository root with Node 20 or newer. The test launches an isolated browser profile, serves the embedded page and shared management client on loopback, and uses disposable photos. To test another browser, run the script with `--serve` and open the printed URL. The suite checks preview conversion for both formats, saving and ordering, selection across refreshes, partial deletion and retry, and slideshow settings.

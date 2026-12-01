@@ -1001,7 +1001,7 @@ void RawDrawUiManager::StartApTransferMode(bool force_hotspot) {
     const bool repaint = current_page_ == RawDrawPageId::APTransfer;
     if (use_lan) {
         ap_transfer_renderer_->SetInstructionContent("网页管理", wifi.GetSsid(), "",
-            "http://" + station_ip + "/", "相册传图  /  日程待办", true);
+            "http://" + station_ip + "/", "相册管理  /  日程待办", true);
         SwitchPage(RawDrawPageId::APTransfer);
         if (repaint) RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
         if (!ap_transfer_server_->StartLan(station_ip)) {
