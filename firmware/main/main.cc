@@ -82,12 +82,15 @@ extern "C" void app_main(void)
 
     // Initialize NVS flash for WiFi configuration
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "Erasing NVS flash to fix corruption");
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+    if (ret != ESP_OK) {
+        // This partition also holds provider credentials and device identity.
+        // A failed mount, including a downgrade, must not erase it or cause
+        // continuous software-reset / timer-wake cycles on battery.
+        ESP_LOGE(TAG, "NVS unavailable (%s); configuration retained, retrying in one hour",
+                 esp_err_to_name(ret));
+        esp_sleep_enable_timer_wakeup(3600ULL * 1000000);
+        esp_deep_sleep_start();
     }
-    ESP_ERROR_CHECK(ret);
     LogNvsStats();
 
     auto& app = Application::GetInstance();

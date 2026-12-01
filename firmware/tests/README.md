@@ -248,3 +248,31 @@ c++ -std=c++20 -pthread -I main -I tests/stubs tests/management_session_test.cc 
 ## Gallery web management
 
 Run `CHROME=/path/to/chrome node firmware/tests/gallery_web_test.mjs` from the repository root with Node 20 or newer. The test launches an isolated browser profile, serves the embedded page and shared management client on loopback, and uses disposable photos. To test another browser, run the script with `--serve` and open the printed URL. The suite checks preview conversion for both formats, saving and ordering, selection across refreshes, partial deletion and retry, and slideshow settings.
+
+## Interrupted writes, HTTP reads and Wi-Fi profile recovery
+
+Run from `firmware/` on macOS. The storage fixtures use temporary photos and a
+simulated NVS. Photo tests stop a child process between journal and file renames,
+then reopen the same directory. The HTTP fixture controls the response body,
+elapsed time and storage failure independently. These suites run offline.
+
+```bash
+cc -fsanitize=address,undefined -c managed_components/espressif__cjson/cJSON/cJSON.c -o /tmp/note4-audit-json.o
+
+c++ -std=c++20 -fsanitize=address,undefined -DPHOTO_DIRECTORY='"."' \
+  -I tests/host_storage -I main -I managed_components/espressif__cjson/cJSON \
+  tests/photo_storage_test.cc main/settings.cc /tmp/note4-audit-json.o -o /tmp/note4-photos
+/tmp/note4-photos
+
+c++ -std=c++20 -fsanitize=address,undefined -pthread \
+  -I tests/host_storage -I main/components/78__esp-wifi-connect/include \
+  tests/wifi_saved_list_test.cc main/components/78__esp-wifi-connect/ssid_manager.cc \
+  -o /tmp/note4-networks
+/tmp/note4-networks
+
+c++ -std=c++20 -fsanitize=address,undefined -ffunction-sections -fdata-sections -Wl,-dead_strip \
+  -I tests/host_http -I tests/host_storage -I main -I managed_components/espressif__cjson/cJSON \
+  tests/http_cache_test.cc main/common/holiday_fetcher.cc main/common/planner.cc \
+  /tmp/note4-audit-json.o -o /tmp/note4-http-cache
+/tmp/note4-http-cache
+```

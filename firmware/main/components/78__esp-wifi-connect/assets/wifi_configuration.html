@@ -1163,19 +1163,19 @@
             
             data.forEach((ssid, index) => {
                 const li = document.createElement('li');
-                let html = `<span>${ssid}</span>`;
-                
-                // Only add priority and delete buttons after the first item
-                if (index > 0) {
-                    html += ` <span>
-                        <button type="button" onclick="setDefaultItem(this, ${index})">⬆️</button>
-                        <button type="button" onclick="deleteItem(this, ${index})">❌</button>
-                    </span>`;
-                } else {
-                    html += ` <span><button type="button" onclick="deleteItem(this, ${index})">❌</button></span>`;
-                }
-                
-                li.innerHTML = html;
+                const name = document.createElement('span');
+                name.textContent = ssid;
+                const actions = document.createElement('span');
+                const add = (label, route) => {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.textContent = label;
+                    button.onclick = () => updateSaved(button, route, ssid);
+                    actions.appendChild(button);
+                };
+                if (index > 0) add('⬆️', 'set_default');
+                add('❌', 'delete');
+                li.append(name, actions);
                 savedList.appendChild(li);
             });
             
@@ -1186,30 +1186,20 @@
         /**
          * Delete saved Wi-Fi network
          */
-        function deleteItem(item, index) {
-            item.disabled = true;
-            fetch('/saved/delete?index=' + index)
-                .then(response => response.json())
-                .then(data => {
-                    loadSavedList();
+        async function updateSaved(button, route, ssid) {
+            button.disabled = true;
+            try {
+                const response = await fetch('/saved/' + route, {
+                    method: 'POST', headers: {'X-Note4C-UI':'1'}, body: ssid
                 });
+                if (!response.ok) throw Error();
+                loadSavedList();
+            } catch (e) {
+                button.disabled = false;
+                document.getElementById('error').textContent = translations[document.documentElement.lang]?.connectionFailed || 'Wi-Fi update failed';
+            }
         }
 
-        /**
-         * Set default Wi-Fi network (move to top)
-         */
-        function setDefaultItem(item, index) {
-            item.disabled = true;
-            fetch('/saved/set_default?index=' + index)
-                .then(response => response.json())
-                .then(data => {
-                    loadSavedList();
-                });
-        }
-
-        /**
-         * Load saved Wi-Fi list from server
-         */
         function loadSavedList() {
             fetch('/saved/list')
                 .then(response => response.json())
@@ -1300,6 +1290,7 @@
                 const response = await fetch('/submit', {
                     method: 'POST',
                     headers: {
+                        'X-Note4C-UI': '1',
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify(payload)
@@ -1342,6 +1333,7 @@
                 const response = await fetch('/advanced/submit', {
                     method: 'POST',
                     headers: {
+                        'X-Note4C-UI': '1',
                         'Content-Type': 'application/json'
                     },
                     body: JSON.stringify(config)
@@ -1406,8 +1398,13 @@
                 if (data.ota_url) {
                     document.getElementById('ota_url').value = data.ota_url;
                 }
-                if (data.max_tx_power) {
-                    document.getElementById('max_tx_power').value = data.max_tx_power;
+                if (Number.isInteger(data.max_tx_power) && data.max_tx_power >= 8 && data.max_tx_power <= 84) {
+                    const power = document.getElementById('max_tx_power');
+                    const current = String(data.max_tx_power);
+                    if (!Array.from(power.options).some(option => option.value === current)) {
+                        power.add(new Option((data.max_tx_power / 4) + ' dBm', current));
+                    }
+                    power.value = current;
                 }
                 if (data.remember_bssid !== undefined) {
                     document.getElementById('remember_bssid').checked = data.remember_bssid;

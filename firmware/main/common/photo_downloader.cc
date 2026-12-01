@@ -11,6 +11,11 @@
 #include "photo_downloader.h"
 #include "photo_storage.h"
 
+#include "bounded_http_get.h"
+#include <atomic>
+#include <mutex>
+#include <new>
+
 #include <esp_log.h>
 #include <esp_http_client.h>
 #include <cJSON.h>
@@ -26,12 +31,17 @@ static const char* kTag = "PhotoDL";
 // ============================================================
 
 static char s_server_url[PHOTO_DOWNLOADER_URL_MAX] = {0};
-static bool s_initialized = false;
-static bool s_syncing = false;
+static std::atomic<bool> s_initialized{false};
+static std::mutex s_request_mutex;
+static std::atomic<bool> s_syncing{false};
+struct SyncActivity {
+    SyncActivity() { s_syncing = true; }
+    ~SyncActivity() { s_syncing = false; }
+};
 
 // HTTP response buffer (reused across requests)
-static char s_http_buf[4096];
-static int s_http_len = 0;
+constexpr size_t kListBytes = 32 * 1024;
+
 
 // Static buffer for photo download (400x300 1bpp = 15000 bytes)
 #define PHOTO_BUF_SIZE (400 * 300 / 8)  // 15000 bytes
@@ -41,62 +51,12 @@ static uint8_t s_photo_buf[PHOTO_BUF_SIZE];
 // HTTP event handler (collects response data)
 // ============================================================
 
-static esp_err_t http_event_handler(esp_http_client_event_t* evt) {
-    switch (evt->event_id) {
-        case HTTP_EVENT_ON_DATA:
-            if (s_http_len + evt->data_len < sizeof(s_http_buf)) {
-                memcpy(s_http_buf + s_http_len, evt->data, evt->data_len);
-                s_http_len += evt->data_len;
-            }
-            break;
-        default:
-            break;
-    }
-    return ESP_OK;
+static int http_get(const char* url, char* text, int timeout_ms) {
+    const int n = bounded_http::Get(url, text, kListBytes, timeout_ms, true);
+    if (n >= 0) text[n] = '\0';
+    return n;
 }
 
-// ============================================================
-// Helper: HTTP GET returning response length or -1
-// ============================================================
-
-static int http_get(const char* url, int timeout_ms) {
-    s_http_len = 0;
-    memset(s_http_buf, 0, sizeof(s_http_buf));
-
-    esp_http_client_config_t config = {};
-    config.url = url;
-    config.method = HTTP_METHOD_GET;
-    config.event_handler = http_event_handler;
-    config.timeout_ms = timeout_ms;
-    config.disable_auto_redirect = false;
-
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) {
-        ESP_LOGE(kTag, "Failed to init HTTP client for %s", url);
-        return -1;
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "HTTP GET %s failed: %s", url, esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        return -1;
-    }
-
-    int status = esp_http_client_get_status_code(client);
-    if (status != 200) {
-        ESP_LOGE(kTag, "HTTP status %d for %s", status, url);
-        esp_http_client_cleanup(client);
-        return -1;
-    }
-
-    int len = s_http_len;
-    s_http_buf[s_http_len] = '\0';
-    esp_http_client_cleanup(client);
-    return len;
-}
-
-// ============================================================
 // Helper: HTTP POST (no body, just confirm download)
 // ============================================================
 
@@ -104,6 +64,8 @@ static int http_post(const char* url) {
     esp_http_client_config_t config = {};
     config.url = url;
     config.method = HTTP_METHOD_POST;
+    config.disable_auto_redirect = true;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
     config.timeout_ms = 5000;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -113,7 +75,7 @@ static int http_post(const char* url) {
 
     esp_err_t err = esp_http_client_perform(client);
     if (err != ESP_OK) {
-        ESP_LOGW(kTag, "POST %s failed: %s", url, esp_err_to_name(err));
+        ESP_LOGW(kTag, "Photo confirmation failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(client);
         return -1;
     }
@@ -138,10 +100,15 @@ typedef struct {
     uint32_t timestamp;
 } ServerPhotoEntry;
 
+static bool valid_photo_id(const char* id) {
+    if (!id || !id[0] || strnlen(id, sizeof(PhotoInfo::id)) >= sizeof(PhotoInfo::id)) return false;
+    return strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == strlen(id);
+}
+
 static int parse_photo_list(const char* json, ServerPhotoEntry* entries, int max_entries) {
     if (!json || !entries) return -1;
 
-    cJSON* root = cJSON_Parse(json);
+    cJSON* root = cJSON_ParseWithOpts(json, nullptr, true);
     if (!root) {
         ESP_LOGE(kTag, "Failed to parse photo list JSON");
         return -1;
@@ -158,7 +125,7 @@ static int parse_photo_list(const char* json, ServerPhotoEntry* entries, int max
 
     for (int i = 0; i < count; i++) {
         cJSON* item = cJSON_GetArrayItem(root, i);
-        if (!item) continue;
+        if (!cJSON_IsObject(item)) { cJSON_Delete(root); return -1; }
 
         cJSON* j_id = cJSON_GetObjectItem(item, "id");
         cJSON* j_title = cJSON_GetObjectItem(item, "title");
@@ -167,16 +134,23 @@ static int parse_photo_list(const char* json, ServerPhotoEntry* entries, int max
         cJSON* j_size = cJSON_GetObjectItem(item, "size");
         cJSON* j_ts = cJSON_GetObjectItem(item, "ts");
 
-        if (j_id && j_id->valuestring) {
-            strncpy(entries[i].id, j_id->valuestring, sizeof(entries[i].id) - 1);
+        if (!cJSON_IsString(j_id) || !valid_photo_id(j_id->valuestring) ||
+            !cJSON_IsNumber(j_width) || !cJSON_IsNumber(j_height) || !cJSON_IsNumber(j_size) ||
+            j_width->valueint < 1 || j_width->valueint > 400 ||
+            j_height->valueint < 1 || j_height->valueint > 300 ||
+            j_size->valuedouble != ((j_width->valueint + 7) / 8) * j_height->valueint) {
+            cJSON_Delete(root);
+            return -1;
         }
-        if (j_title && j_title->valuestring) {
-            strncpy(entries[i].title, j_title->valuestring, sizeof(entries[i].title) - 1);
-        }
-        if (j_width) entries[i].width = (uint16_t)j_width->valueint;
-        if (j_height) entries[i].height = (uint16_t)j_height->valueint;
-        if (j_size) entries[i].file_size = (uint32_t)j_size->valueint;
-        if (j_ts) entries[i].timestamp = (uint32_t)j_ts->valueint;
+        auto& entry = entries[i];
+        entry = {};
+        strlcpy(entry.id, j_id->valuestring, sizeof(entry.id));
+        if (cJSON_IsString(j_title)) strlcpy(entry.title, j_title->valuestring, sizeof(entry.title));
+        entry.width = j_width->valueint;
+        entry.height = j_height->valueint;
+        entry.file_size = j_size->valueint;
+        if (cJSON_IsNumber(j_ts) && j_ts->valuedouble >= 0 && j_ts->valuedouble <= UINT32_MAX)
+            entry.timestamp = static_cast<uint32_t>(j_ts->valuedouble);
     }
 
     cJSON_Delete(root);
@@ -191,53 +165,7 @@ static int download_photo_binary(const char* photo_id, uint8_t* out_buf, uint32_
     char url[512];
     snprintf(url, sizeof(url), "%s/api/photos/%s.bin", s_server_url, photo_id);
 
-    s_http_len = 0;
-    memset(s_http_buf, 0, sizeof(s_http_buf));
-
-    esp_http_client_config_t config = {};
-    config.url = url;
-    config.method = HTTP_METHOD_GET;
-    config.timeout_ms = 30000;  // 30s for large downloads
-
-    // Custom handler that writes directly to our buffer
-    int written = 0;
-
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) {
-        return -1;
-    }
-
-    // We need a custom event handler for binary data
-    // Reuse s_http_buf as intermediate, then copy
-    esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "Download %s failed: %s", url, esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        return -1;
-    }
-
-    int status = esp_http_client_get_status_code(client);
-    if (status != 200) {
-        ESP_LOGE(kTag, "Download HTTP status %d", status);
-        esp_http_client_cleanup(client);
-        return -1;
-    }
-
-    int content_len = esp_http_client_get_content_length(client);
-    if (content_len < 0 || (uint32_t)content_len > max_size) {
-        ESP_LOGE(kTag, "Photo size invalid: %d", content_len);
-        esp_http_client_cleanup(client);
-        return -1;
-    }
-
-    // Read response into buffer using the accumulated s_http_buf
-    if (s_http_len > 0 && s_http_len <= (int)max_size) {
-        memcpy(out_buf, s_http_buf, s_http_len);
-        written = s_http_len;
-    }
-
-    esp_http_client_cleanup(client);
-    return written;
+    return bounded_http::Get(url, out_buf, max_size, 30000, true);
 }
 
 // ============================================================
@@ -250,11 +178,13 @@ int photo_downloader_init(const PhotoDownloaderConfig* cfg) {
         return -1;
     }
 
-    strncpy(s_server_url, cfg->server_url, sizeof(s_server_url) - 1);
+    std::lock_guard lock(s_request_mutex);
+    if (strnlen(cfg->server_url, sizeof(cfg->server_url)) == sizeof(cfg->server_url)) return -1;
+    strlcpy(s_server_url, cfg->server_url, sizeof(s_server_url));
     s_initialized = true;
     s_syncing = false;
 
-    ESP_LOGI(kTag, "Photo downloader initialized: %s", s_server_url);
+    ESP_LOGI(kTag, "Photo downloader initialized");
     return 0;
 }
 
@@ -264,23 +194,25 @@ int photo_sync(void) {
         return -1;
     }
 
-    if (s_syncing) {
+    std::unique_lock lock(s_request_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
         ESP_LOGW(kTag, "Sync already in progress");
         return -1;
     }
 
-    s_syncing = true;
+    SyncActivity activity;
     int downloaded = 0;
 
     // Fetch photo list from server
     char url[512];
     snprintf(url, sizeof(url), "%s/api/photos", s_server_url);
-    ESP_LOGI(kTag, "Fetching photo list from %s", url);
+    ESP_LOGI(kTag, "Fetching photo list");
 
-    int resp_len = http_get(url, 10000);
+    std::unique_ptr<char[]> list(new(std::nothrow) char[kListBytes + 1]);
+    if (!list) return -1;
+    int resp_len = http_get(url, list.get(), 10000);
     if (resp_len < 0) {
         ESP_LOGE(kTag, "Failed to fetch photo list");
-        s_syncing = false;
         return -1;
     }
 
@@ -288,17 +220,18 @@ int photo_sync(void) {
 
     // Parse server list
     #define MAX_SERVER_PHOTOS PHOTO_MAX_PHOTOS
-    ServerPhotoEntry server_entries[MAX_SERVER_PHOTOS];
-    int server_count = parse_photo_list(s_http_buf, server_entries, MAX_SERVER_PHOTOS);
+    std::unique_ptr<ServerPhotoEntry[]> server_entries(new(std::nothrow) ServerPhotoEntry[MAX_SERVER_PHOTOS]{});
+    if (!server_entries) return -1;
+    int server_count = parse_photo_list(list.get(), server_entries.get(), MAX_SERVER_PHOTOS);
     if (server_count < 0) {
         ESP_LOGE(kTag, "Failed to parse server photo list");
-        s_syncing = false;
         return -1;
     }
 
     ESP_LOGI(kTag, "Server has %d photos", server_count);
 
     // Compare with local and download new ones
+    list.reset();
     for (int i = 0; i < server_count; i++) {
         if (photo_exists(server_entries[i].id)) {
             ESP_LOGD(kTag, "Already have photo %s, skipping", server_entries[i].id);
@@ -312,7 +245,7 @@ int photo_sync(void) {
 
         // Download binary data
         int bytes = download_photo_binary(server_entries[i].id, s_photo_buf, sizeof(s_photo_buf));
-        if (bytes <= 0) {
+        if (bytes != static_cast<int>(server_entries[i].file_size)) {
             ESP_LOGE(kTag, "Failed to download %s", server_entries[i].id);
             continue;
         }
@@ -331,7 +264,7 @@ int photo_sync(void) {
             downloaded++;
 
             // Confirm download to server
-            char confirm_url[8192];
+            char confirm_url[256];
             snprintf(confirm_url, sizeof(confirm_url),
                      "%s/api/photos/%s/downloaded", s_server_url, server_entries[i].id);
             http_post(confirm_url);
@@ -340,17 +273,18 @@ int photo_sync(void) {
         }
     }
 
-    s_syncing = false;
     ESP_LOGI(kTag, "Sync complete: %d new photos downloaded (total: %d)",
              downloaded, photo_get_count());
     return downloaded;
 }
 
 int photo_download_single(const char* photo_id) {
-    if (!s_initialized || !photo_id) {
+    std::unique_lock lock(s_request_mutex, std::try_to_lock);
+    if (!s_initialized || !lock.owns_lock() || !valid_photo_id(photo_id)) {
         return -1;
     }
 
+    SyncActivity activity;
     if (photo_exists(photo_id)) {
         ESP_LOGI(kTag, "Photo %s already exists locally", photo_id);
         return 0;
@@ -359,22 +293,7 @@ int photo_download_single(const char* photo_id) {
     ESP_LOGI(kTag, "Downloading single photo: %s", photo_id);
 
     int bytes = download_photo_binary(photo_id, s_photo_buf, sizeof(s_photo_buf));
-    if (bytes <= 0) {
-        return -1;
-    }
-
-    // We need metadata - fetch from server list to get it
-    char url[256];
-    snprintf(url, sizeof(url), "%s/api/photos", s_server_url);
-    int resp_len = http_get(url, 10000);
-    if (resp_len < 0) {
-        return -1;
-    }
-
-    #define MAX_SERVER_PHOTOS_SINGLE 1
-    ServerPhotoEntry entry;
-    int count = parse_photo_list(s_http_buf, &entry, MAX_SERVER_PHOTOS_SINGLE);
-    (void)count;
+    if (bytes != sizeof(s_photo_buf)) return -1;
 
     PhotoInfo info;
     memset(&info, 0, sizeof(info));

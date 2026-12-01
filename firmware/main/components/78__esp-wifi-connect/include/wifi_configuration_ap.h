@@ -1,6 +1,7 @@
 #ifndef _WIFI_CONFIGURATION_AP_H_
 #define _WIFI_CONFIGURATION_AP_H_
 
+#include <atomic>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -37,13 +38,13 @@ public:
     void SetPassword(const std::string &password);
     void SetLanguage(const std::string &&language);
     void SetLanguage(const std::string &language);
-    void Start();
+    esp_err_t Start();
     void Stop();
 #if !CONFIG_IDF_TARGET_ESP32P4
     void StartSmartConfig();
 #endif
     bool ConnectToWifi(const std::string &ssid, const std::string &password);
-    void Save(const std::string &ssid, const std::string &password);
+    bool Save(const std::string &ssid, const std::string &password);
     std::vector<wifi_ap_record_t> GetAccessPoints();
     std::string GetSsid();
     std::string GetPassword() const;
@@ -66,7 +67,8 @@ private:
     esp_event_handler_instance_t instance_any_id_;
     esp_event_handler_instance_t instance_got_ip_;
     esp_timer_handle_t scan_timer_ = nullptr;
-    bool is_connecting_ = false;
+    std::atomic<bool> is_connecting_{false};
+    std::atomic<bool> stopping_{false};
     esp_netif_t* ap_netif_ = nullptr;
     // Created only for the portal's credential test; see StartAccessPoint().
     esp_netif_t* sta_netif_ = nullptr;
@@ -81,8 +83,8 @@ private:
     // Callbacks
     std::function<void()> on_exit_requested_;
 
-    void StartAccessPoint();
-    void StartWebServer();
+    esp_err_t StartAccessPoint();
+    esp_err_t StartWebServer();
 
     // Event handlers
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);

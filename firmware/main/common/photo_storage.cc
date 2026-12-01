@@ -25,19 +25,24 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <algorithm>
+#include <cerrno>
+#include <unistd.h>
 #include <mutex>
 
 static const char* kTag = "PhotoStorage";
 
 // SPIFFS mount point and partition label (must match partition table)
-static const char* kBasePath = "/spiffs";
+#ifndef PHOTO_DIRECTORY
+#define PHOTO_DIRECTORY "/spiffs"
+#endif
+static const char* kBasePath = PHOTO_DIRECTORY;
 static const char* kPartitionLabel = "assets";
 // SPIFFS is flat (no real directories). Keep photo files directly under mount path.
-static const char* kPhotoDir = "/spiffs";
-static const char* kIndexFile = "/spiffs/photos.idx";
+static const char* kPhotoDir = PHOTO_DIRECTORY;
+static const char* kIndexFile = PHOTO_DIRECTORY "/photos.idx";
 // save_index() writes here first and renames over kIndexFile, so a reset in
 // the middle of a write can never leave a truncated live index behind.
-static const char* kIndexTmpFile = "/spiffs/photos.idx.tmp";
+static const char* kIndexTmpFile = PHOTO_DIRECTORY "/photos.idx.tmp";
 
 // Index file format:
 // Bytes 0-3: magic "PHOT"
@@ -51,6 +56,7 @@ static const char* kIndexTmpFile = "/spiffs/photos.idx.tmp";
 static PhotoInfo s_photos[PHOTO_MAX_PHOTOS];
 static int s_photo_count = 0;
 static bool s_initialized = false;
+static bool s_check_stages = true;
 // HTTP upload/delete handlers and the UI task access the index concurrently.
 // Serialize the in-memory index and its files as one transaction so a render
 // never observes a half-shifted list after deletion. Recursive is intentional:
@@ -58,7 +64,26 @@ static bool s_initialized = false;
 static std::recursive_mutex s_storage_mutex;
 
 static int save_index(void);
-static int write_meta_file(const PhotoInfo* info);
+// Staged files are private to the storage mutex. The journal is published
+// last. Until then the live image, sidecar and index are untouched.
+constexpr char kPixels[] = PHOTO_DIRECTORY "/photo-new.px";
+constexpr char kMeta[] = PHOTO_DIRECTORY "/photo-new.js";
+constexpr char kIndex[] = PHOTO_DIRECTORY "/photo-new.idx";
+constexpr char kMarker[] = PHOTO_DIRECTORY "/photo.tx";
+constexpr char kMarkerTmp[] = PHOTO_DIRECTORY "/photo.tx.tmp";
+struct Change { char operation; char id[sizeof(PhotoInfo::id)]; };
+
+static bool remove_if_present(const char* path) {
+    return unlink(path) == 0 || errno == ENOENT;
+}
+
+static bool write_file(const char* path, const void* data, size_t bytes) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = spiffs_io::WriteBlocks(f, data, bytes) && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    return fclose(f) == 0 && ok;
+}
+
 
 // ID sequence. Kept in NVS rather than derived from the clock: photo IDs must
 // stay unique for the life of the device, and every timebase available at
@@ -197,9 +222,11 @@ static bool load_meta_file(const char* meta_path, PhotoInfo* out_info) {
     item = cJSON_GetObjectItemCaseSensitive(root, "height");
     if (cJSON_IsNumber(item)) out_info->height = static_cast<uint16_t>(item->valueint);
     item = cJSON_GetObjectItemCaseSensitive(root, "file_size");
-    if (cJSON_IsNumber(item)) out_info->file_size = static_cast<uint32_t>(item->valuedouble);
+    if (cJSON_IsNumber(item) && item->valuedouble > 0 && item->valuedouble <= UINT32_MAX)
+        out_info->file_size = static_cast<uint32_t>(item->valuedouble);
     item = cJSON_GetObjectItemCaseSensitive(root, "timestamp");
-    if (cJSON_IsNumber(item)) out_info->timestamp = static_cast<uint32_t>(item->valuedouble);
+    if (cJSON_IsNumber(item) && item->valuedouble >= 0 && item->valuedouble <= UINT32_MAX)
+        out_info->timestamp = static_cast<uint32_t>(item->valuedouble);
     cJSON_Delete(root);
     apply_default_metadata(out_info);
     return make_photo_path(out_info->id, out_info->path);
@@ -255,8 +282,8 @@ static int rebuild_index_from_meta_files(void) {
 // again. Write a complete copy first and swap it in; SPIFFS rename() refuses
 // an existing target, hence the remove() in between, which load_index()
 // recovers from.
-static int save_index(void) {
-    FILE *f = fopen(kIndexTmpFile, "wb");
+static int write_index(const char* path) {
+    FILE *f = fopen(path, "wb");
     if (!f) {
         ESP_LOGE(kTag, "Failed to open index for writing");
         return -1;
@@ -271,16 +298,21 @@ static int save_index(void) {
     if (ok && s_photo_count > 0) {
         ok = spiffs_io::WriteBlocks(f, s_photos, sizeof(PhotoInfo) * s_photo_count);
     }
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = false;
     if (fclose(f) != 0) {
         ok = false;
     }
     if (!ok) {
         ESP_LOGE(kTag, "Failed to write photo index; previous index kept");
-        remove(kIndexTmpFile);
+        remove(path);
         return -1;
     }
 
-    remove(kIndexFile);
+    return 0;
+}
+
+static int save_index(void) {
+    if (write_index(kIndexTmpFile) != 0 || !remove_if_present(kIndexFile)) return -1;
     if (rename(kIndexTmpFile, kIndexFile) != 0) {
         ESP_LOGE(kTag, "Failed to install new photo index");
         return -1;
@@ -291,39 +323,23 @@ static int save_index(void) {
 static int write_meta_file(const PhotoInfo* info) {
     if (!info || info->id[0] == '\0') return -1;
 
-    char meta_path[PHOTO_MAX_PATH];
-    snprintf(meta_path, sizeof(meta_path), "%s/%s.meta", kPhotoDir, info->id);
-
-    FILE* f = fopen(meta_path, "w");
-    if (!f) {
-        ESP_LOGE(kTag, "Failed to open %s for writing", meta_path);
-        return -1;
-    }
-
     cJSON* root = cJSON_CreateObject();
-    if (!root) {
-        fclose(f);
-        return -1;
-    }
-    cJSON_AddStringToObject(root, "id", info->id);
-    cJSON_AddStringToObject(root, "title", info->title);
-    cJSON_AddStringToObject(root, "date", info->date);
-    cJSON_AddStringToObject(root, "location", info->location);
-    cJSON_AddStringToObject(root, "body", info->body);
-    cJSON_AddNumberToObject(root, "width", info->width);
-    cJSON_AddNumberToObject(root, "height", info->height);
-    cJSON_AddNumberToObject(root, "file_size", info->file_size);
-    cJSON_AddNumberToObject(root, "timestamp", (double)info->timestamp);
-    cJSON_AddStringToObject(root, "path", info->path);
-
-    char* json_str = cJSON_PrintUnformatted(root);
-    if (json_str) {
-        fputs(json_str, f);
-        free(json_str);
-    }
+    if (!root) return -1;
+    const bool complete = cJSON_AddStringToObject(root, "id", info->id) &&
+        cJSON_AddStringToObject(root, "title", info->title) &&
+        cJSON_AddStringToObject(root, "date", info->date) &&
+        cJSON_AddStringToObject(root, "location", info->location) &&
+        cJSON_AddStringToObject(root, "body", info->body) &&
+        cJSON_AddNumberToObject(root, "width", info->width) &&
+        cJSON_AddNumberToObject(root, "height", info->height) &&
+        cJSON_AddNumberToObject(root, "file_size", info->file_size) &&
+        cJSON_AddNumberToObject(root, "timestamp", info->timestamp) &&
+        cJSON_AddStringToObject(root, "path", info->path);
+    char* json_str = complete ? cJSON_PrintUnformatted(root) : nullptr;
+    const bool ok = json_str && write_file(kMeta, json_str, strlen(json_str));
+    cJSON_free(json_str);
     cJSON_Delete(root);
-    fclose(f);
-    return json_str ? 0 : -1;
+    return ok ? 0 : -1;
 }
 
 // Read index file.
@@ -334,6 +350,7 @@ static int write_meta_file(const PhotoInfo* info) {
 static int load_index(void) {
     FILE *f = fopen(kIndexFile, "rb");
     if (!f) {
+        if (errno != ENOENT) return -1;
         // Either a fresh partition, or save_index() was interrupted between
         // removing the old index and renaming the complete new one.
         if (rename(kIndexTmpFile, kIndexFile) == 0) {
@@ -341,6 +358,7 @@ static int load_index(void) {
             f = fopen(kIndexFile, "rb");
         }
         if (!f) {
+            if (errno != ENOENT) return -1;
             s_photo_count = 0;
             return rebuild_index_from_meta_files();
         }
@@ -432,6 +450,106 @@ static bool partition_is_blank(void) {
     return true;
 }
 
+// A missing stage means its rename already succeeded during an earlier pass.
+static bool install_stage(const char* stage, const char* target) {
+    struct stat st{};
+    if (stat(stage, &st) != 0) return errno == ENOENT && stat(target, &st) == 0;
+    return remove_if_present(target) && rename(stage, target) == 0;
+}
+
+static bool finish_change(const Change& change, bool index_loaded) {
+    char image[PHOTO_MAX_PATH]{}, meta[PHOTO_MAX_PATH]{};
+    if (!make_photo_path(change.id, image)) return false;
+    snprintf(meta, sizeof(meta), "%s/%s.meta", kPhotoDir, change.id);
+    switch (change.operation) {
+    case 'D': {
+        // Free the image before allocating a replacement index on a full volume.
+        if (!remove_if_present(image) || !remove_if_present(meta)) return false;
+        if (!index_loaded && load_index() < 0) return false;
+        for (int i = 0; i < s_photo_count; ++i) {
+            if (strcmp(s_photos[i].id, change.id) != 0) continue;
+            std::move(s_photos + i + 1, s_photos + s_photo_count, s_photos + i);
+            --s_photo_count;
+            break;
+        }
+        if (save_index() != 0) return false;
+        break;
+    }
+    case 'S':
+        if (!install_stage(kPixels, image)) return false;
+        [[fallthrough]];
+    case 'M':
+        if (!install_stage(kMeta, meta)) return false;
+        [[fallthrough]];
+    case 'R':
+        if (!install_stage(kIndex, kIndexFile)) return false;
+        break;
+    default:
+        return false;
+    }
+    return remove_if_present(kMarker);
+}
+
+static bool recover_change() {
+    FILE* f = fopen(kMarker, "rb");
+    if (!f) return errno == ENOENT;
+    // A full disk may only have room to rename the existing sidecar. Its
+    // validated ID then serves as the deletion journal without new data.
+    if (fgetc(f) == '{') {
+        fclose(f);
+        PhotoInfo saved{};
+        if (!load_meta_file(kMarker, &saved)) return false;
+        Change deletion{'D', {}};
+        strlcpy(deletion.id, saved.id, sizeof(deletion.id));
+        return finish_change(deletion, false);
+    }
+    rewind(f);
+    Change pending{};
+    const bool valid = fread(&pending, 1, sizeof(pending), f) == sizeof(pending) &&
+                       fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    return valid && finish_change(pending, false);
+}
+
+static void discard_stages() {
+    for (const char* path : {kPixels, kMeta, kIndex, kMarkerTmp}) remove_if_present(path);
+}
+
+// A reset before journal publication can leave scratch files. Reclaim them
+// before the first mutation, without scanning for them on every display wake.
+static void prepare_write() {
+    if (s_check_stages) {
+        discard_stages();
+        s_check_stages = false;
+    }
+}
+
+static int cancel_preparation() {
+    discard_stages();
+    s_initialized = false; // Reload the previous durable index on the next access.
+    return -1;
+}
+
+static int publish_change(char operation, const char* id) {
+    if (operation != 'D' && write_index(kIndex) != 0) return cancel_preparation();
+    Change change{operation, {}};
+    strlcpy(change.id, id, sizeof(change.id));
+    if (!write_file(kMarkerTmp, &change, sizeof(change))) {
+        remove_if_present(kMarkerTmp);
+        if (operation != 'D') return cancel_preparation();
+        char meta[PHOTO_MAX_PATH];
+        snprintf(meta, sizeof(meta), "%s/%s.meta", kPhotoDir, id);
+        PhotoInfo saved{};
+        if (!load_meta_file(meta, &saved) || strcmp(saved.id, id) || rename(meta, kMarker) != 0)
+            return cancel_preparation();
+    } else if (rename(kMarkerTmp, kMarker) != 0) {
+        return cancel_preparation();
+    }
+    if (finish_change(change, true)) return 0;
+    s_initialized = false; // Keep the committed stages for recovery, including across reboot.
+    return -1;
+}
+
 int photo_storage_init(void) {
     std::lock_guard<std::recursive_mutex> lock(s_storage_mutex);
     if (s_initialized) {
@@ -451,7 +569,7 @@ int photo_storage_init(void) {
         .format_if_mount_failed = false,
     };
 
-    esp_err_t ret = esp_vfs_spiffs_register(&conf);
+    esp_err_t ret = esp_spiffs_mounted(kPartitionLabel) ? ESP_OK : esp_vfs_spiffs_register(&conf);
     if (ret == ESP_FAIL && partition_is_blank()) {
         ESP_LOGW(kTag, "Photo partition is blank; formatting it for first use");
         conf.format_if_mount_failed = true;
@@ -473,37 +591,34 @@ int photo_storage_init(void) {
     // mount root with stat() failed every time and cost a full-partition name
     // scan (~270 ms) on every boot.
 
-    // Load index
-    load_index();
+    if (!recover_change() || load_index() < 0) return -1;
 
     s_initialized = true;
     ESP_LOGI(kTag, "Photo storage initialized (%d photos)", s_photo_count);
     return 0;
 }
 
-static uint32_t load_next_id_seq(void) {
+static bool load_next_id_seq(uint32_t& seq) {
+    seq = 1;
     nvs_handle_t handle = 0;
-    if (nvs_open(kIdNamespace, NVS_READONLY, &handle) != ESP_OK) {
-        return 1;
-    }
-    uint32_t seq = 1;
-    if (nvs_get_u32(handle, kIdSeqKey, &seq) != ESP_OK) {
-        seq = 1;
-    }
+    const auto opened = nvs_open(kIdNamespace, NVS_READONLY, &handle);
+    if (opened != ESP_OK) return opened == ESP_ERR_NVS_NOT_FOUND;
+    uint32_t value = 0;
+    const auto result = nvs_get_u32(handle, kIdSeqKey, &value);
     nvs_close(handle);
-    return seq;
+    if (result == ESP_OK) seq = value ? value : 1;
+    return result == ESP_OK || result == ESP_ERR_NVS_NOT_FOUND;
 }
 
-static void store_next_id_seq(uint32_t seq) {
+static bool store_next_id_seq(uint32_t seq) {
     nvs_handle_t handle = 0;
     if (nvs_open(kIdNamespace, NVS_READWRITE, &handle) != ESP_OK) {
         ESP_LOGW(kTag, "Cannot open %s for the photo ID sequence", kIdNamespace);
-        return;
+        return false;
     }
-    if (nvs_set_u32(handle, kIdSeqKey, seq) == ESP_OK) {
-        nvs_commit(handle);
-    }
+    const bool saved = nvs_set_u32(handle, kIdSeqKey, seq) == ESP_OK && nvs_commit(handle) == ESP_OK;
     nvs_close(handle);
+    return saved;
 }
 
 int photo_alloc_id(const char *prefix, char *out, size_t out_size) {
@@ -524,7 +639,8 @@ int photo_alloc_id(const char *prefix, char *out, size_t out_size) {
     // write and the save burns an ID rather than reusing one. The index scan
     // is the backstop for the remaining case: NVS erased while the SPIFFS
     // photos survived.
-    uint32_t seq = load_next_id_seq();
+    uint32_t seq;
+    if (!load_next_id_seq(seq)) return -1;
     for (int attempt = 0; attempt < PHOTO_MAX_PHOTOS + 1; ++attempt) {
         snprintf(out, out_size, "%s%09lu", tag, (unsigned long)seq);
         seq = (seq == UINT32_MAX) ? 1 : seq + 1;
@@ -536,8 +652,9 @@ int photo_alloc_id(const char *prefix, char *out, size_t out_size) {
             }
         }
         if (!taken) {
-            store_next_id_seq(seq);
-            return 0;
+            if (store_next_id_seq(seq)) return 0;
+            out[0] = '\0';
+            return -1;
         }
         ESP_LOGW(kTag, "Photo ID %s already present; advancing sequence", out);
     }
@@ -574,19 +691,8 @@ int photo_save(const PhotoInfo *info, const uint8_t *data_1bpp) {
         return -1;
     }
 
-    // Write .bin file
-    FILE *f = fopen(bin_path, "wb");
-    if (!f) {
-        ESP_LOGE(kTag, "Failed to open %s for writing", bin_path);
-        return -1;
-    }
-
-    const bool written = spiffs_io::WriteBlocks(f, data_1bpp, info->file_size);
-    if (fclose(f) != 0 || !written) {
-        if (existing_index < 0) remove(bin_path);
-        ESP_LOGE(kTag, "Failed to write photo data");
-        return -1;
-    }
+    prepare_write();
+    if (!info->file_size || !write_file(kPixels, data_1bpp, info->file_size)) return cancel_preparation();
 
     // Add to or update the in-memory index.
     PhotoInfo *entry = nullptr;
@@ -604,20 +710,13 @@ int photo_save(const PhotoInfo *info, const uint8_t *data_1bpp) {
         s_photo_count++;
     }
 
-    write_meta_file(entry);
-
-    // Persist index
-    save_index();
-
-    ESP_LOGI(kTag, "%s photo %s (%dx%d, %d bytes), total=%d",
-             existing_index >= 0 ? "Updated" : "Saved",
-             info->id, info->width, info->height, info->file_size, s_photo_count);
-    return 0;
+    if (write_meta_file(entry) != 0) return cancel_preparation();
+    return publish_change('S', entry->id);
 }
 
 int photo_load(const char *id, uint8_t *out_buffer, uint32_t max_size) {
     std::lock_guard<std::recursive_mutex> lock(s_storage_mutex);
-    if (!s_initialized || !id || !out_buffer) {
+    if ((!s_initialized && photo_storage_init() != 0) || !id || !out_buffer) {
         return -1;
     }
 
@@ -652,8 +751,9 @@ int photo_load(const char *id, uint8_t *out_buffer, uint32_t max_size) {
 
 int photo_list(PhotoInfo *out_list, int max_count) {
     std::lock_guard<std::recursive_mutex> lock(s_storage_mutex);
-    if (!s_initialized || !out_list || max_count <= 0) {
-        return 0;
+    if (!out_list || max_count <= 0) return 0;
+    if (!s_initialized && photo_storage_init() != 0) {
+        return -1;
     }
 
     int n = (max_count < s_photo_count) ? max_count : s_photo_count;
@@ -682,27 +782,8 @@ int photo_delete(const char *id) {
         return -1;  // Not found
     }
 
-    // Remove .bin file
-    if (s_photos[idx].path[0] != '\0') {
-        remove(s_photos[idx].path);
-    }
-
-    // Remove .meta file
-    char meta_path[PHOTO_MAX_PATH];
-    snprintf(meta_path, sizeof(meta_path), "%s/%s.meta", kPhotoDir, id);
-    remove(meta_path);
-
-    // Shift remaining entries down
-    for (int i = idx; i < s_photo_count - 1; i++) {
-        s_photos[i] = s_photos[i + 1];
-    }
-    s_photo_count--;
-
-    // Persist index
-    save_index();
-
-    ESP_LOGI(kTag, "Deleted photo %s", id);
-    return 0;
+    prepare_write();
+    return publish_change('D', id);
 }
 
 int photo_get_count(void) {
@@ -746,7 +827,7 @@ int photo_get_by_id(const char *id, PhotoInfo *out) {
 
 bool photo_exists(const char *id) {
     std::lock_guard<std::recursive_mutex> lock(s_storage_mutex);
-    if (!s_initialized || !id) {
+    if ((!s_initialized && photo_storage_init() != 0) || !id) {
         return false;
     }
     for (int i = 0; i < s_photo_count; i++) {
@@ -767,15 +848,14 @@ int photo_update_info(const char *id, const PhotoInfo *updates) {
     for (int i = 0; i < s_photo_count; ++i) {
         if (strcmp(s_photos[i].id, id) != 0) continue;
 
+        prepare_write();
         strlcpy(s_photos[i].title, updates->title, sizeof(s_photos[i].title));
         strlcpy(s_photos[i].date, updates->date, sizeof(s_photos[i].date));
         strlcpy(s_photos[i].location, updates->location, sizeof(s_photos[i].location));
         strlcpy(s_photos[i].body, updates->body, sizeof(s_photos[i].body));
         apply_default_metadata(&s_photos[i]);
-        if (write_meta_file(&s_photos[i]) != 0) return -1;
-        save_index();
-        ESP_LOGI(kTag, "Updated photo metadata %s", id);
-        return 0;
+        if (write_meta_file(&s_photos[i]) != 0) return cancel_preparation();
+        return publish_change('M', id);
     }
     return -1;
 }
@@ -799,10 +879,9 @@ int photo_move(const char *id, int delta) {
     const int target = idx + (delta < 0 ? -1 : 1);
     if (target < 0 || target >= s_photo_count) return -1;
 
+    prepare_write();
     PhotoInfo tmp = s_photos[idx];
     s_photos[idx] = s_photos[target];
     s_photos[target] = tmp;
-    save_index();
-    ESP_LOGI(kTag, "Moved photo %s from %d to %d", id, idx, target);
-    return 0;
+    return publish_change('R', id);
 }

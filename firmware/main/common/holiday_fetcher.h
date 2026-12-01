@@ -4,14 +4,8 @@
  *
  * Fetches from timor.tech free API, caches in NVS.
  *
- * API response format:
- *   {"code":0, "holiday":{"2026-01-01":{"name":"元旦","rest":1},...}}
- *
- * Usage:
- *   HolidayFetcher::Init();                    // at boot
- *   HolidayFetcher::Fetch(2026);               // fetch + cache
- *   HolidayFetcher::IsHoliday(2026, 5, 1);     // → true (劳动节)
- *   HolidayFetcher::IsMakeupWorkday(2026, 5, 4); // → true (补班)
+ * Annual entries use the date, name and boolean holiday fields.
+ * A false holiday flag identifies a compensatory workday.
  */
 
 #ifndef HOLIDAY_FETCHER_H

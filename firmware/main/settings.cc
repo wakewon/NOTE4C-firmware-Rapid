@@ -26,18 +26,20 @@ std::string Settings::GetString(const std::string& key, const std::string& defau
         return default_value;
     }
 
-    size_t length = 0;
-    if (nvs_get_str(nvs_handle_, key.c_str(), nullptr, &length) != ESP_OK) {
-        return default_value;
+    // A concurrent writer can resize or erase the string between the size
+    // query and the read. Retry a resize once, and tolerate storage errors.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t length = 0;
+        if (nvs_get_str(nvs_handle_, key.c_str(), nullptr, &length) != ESP_OK || !length)
+            break;
+        std::string value(length, '\0');
+        const auto result = nvs_get_str(nvs_handle_, key.c_str(), value.data(), &length);
+        if (result == ESP_ERR_NVS_INVALID_LENGTH) continue;
+        if (result != ESP_OK || !length || length > value.size()) break;
+        value.resize(length - 1);
+        return value;
     }
-
-    std::string value;
-    value.resize(length);
-    ESP_ERROR_CHECK(nvs_get_str(nvs_handle_, key.c_str(), value.data(), &length));
-    while (!value.empty() && value.back() == '\0') {
-        value.pop_back();
-    }
-    return value;
+    return default_value;
 }
 
 void Settings::SetString(const std::string& key, const std::string& value) {

@@ -1,3 +1,4 @@
+#include "http_budget.h"
 #include "official_todos.h"
 #include "agenda_settings.h"
 #include "sync_policy.h"
@@ -64,6 +65,7 @@ void ScheduleEdits(int64_t now) {
 }
 Response Send(const char *method, const std::string &path, const std::string &body) {
     const auto url = "https://cloud.zectrix.com/open/v1" + path;
+    bounded_http::Budget budget(25000, 10000);
     esp_http_client_config_t cfg{};
     cfg.url = url.c_str();
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -79,20 +81,21 @@ Response Send(const char *method, const std::string &path, const std::string &bo
     std::unique_ptr<esp_http_client, decltype(&esp_http_client_cleanup)> guard(c, esp_http_client_cleanup);
     if (esp_http_client_set_header(c, "X-API-Key", key.c_str()) ||
         esp_http_client_set_header(c, "Content-Type", "application/json") ||
-        esp_http_client_open(c, body.size()))
+        !budget.Next(c) || esp_http_client_open(c, body.size()))
         return {};
     for (size_t pos = 0; pos < body.size();) {
+        if (!budget.Next(c)) return {};
         int written = esp_http_client_write(c, body.data() + pos, body.size() - pos);
         if (written <= 0) return {};
         pos += written;
     }
     constexpr int limit = 128 * 1024;
+    if (!budget.Next(c)) return {};
     const auto length = esp_http_client_fetch_headers(c);
     if (length < 0 || length > limit) return {};
     Response r{esp_http_client_get_status_code(c), {}};
     char buf[1024];
-    const auto deadline = esp_timer_get_time() + 15000000;
-    while (esp_timer_get_time() < deadline) {
+    while (budget.Next(c)) {
         int n = esp_http_client_read(c, buf, sizeof(buf));
         if (n < 0 || r.body.size() + n > limit) return {};
         if (!n) return esp_http_client_is_complete_data_received(c) ? r : Response{};

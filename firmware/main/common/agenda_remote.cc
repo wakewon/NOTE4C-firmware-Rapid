@@ -480,6 +480,10 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
 }
 bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::string& install, int today, int offset,
              const Transport& http, std::string& msg, bool mirror_new, const std::vector<DavCalendar>& calendars) {
+    if (official::JobId(install, 1).empty()) {
+        msg = "设备标识暂不可用";
+        return false;
+    }
     std::vector<DavCalendar> sources = event ? calendars : std::vector<DavCalendar>{};
     if (sources.empty()) sources.push_back({cfg.collection, {}, 1, true});
     const auto destination =

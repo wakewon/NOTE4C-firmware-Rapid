@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include <mutex>
 
 struct SsidItem {
     std::string ssid;
@@ -10,26 +11,33 @@ struct SsidItem {
 };
 
 class SsidManager {
-public:
+   public:
     static SsidManager& GetInstance() {
         static SsidManager instance;
         return instance;
     }
 
-    void AddSsid(const std::string& ssid, const std::string& password);
-    void RemoveSsid(int index);
-    void SetDefaultSsid(int index);
-    void Clear();
-    const std::vector<SsidItem>& GetSsidList() const { return ssid_list_; }
+    bool AddSsid(const std::string& ssid, const std::string& password);
+    bool RemoveSsid(const std::string& ssid);
+    bool SetDefaultSsid(const std::string& ssid);
+    bool RemoveSsid(int index);
+    bool SetDefaultSsid(int index);
+    bool Clear();
+    std::vector<SsidItem> GetSsidList() const {
+        std::lock_guard lock(mutex_);
+        return ssid_list_;
+    }
 
-private:
+   private:
     SsidManager();
     ~SsidManager();
 
-    void LoadFromNvs();
-    void SaveToNvs();
+    bool LoadFromNvs();
+    bool loaded_ = false;
+    bool Store(const std::vector<SsidItem>& next);
+    mutable std::mutex mutex_;
 
     std::vector<SsidItem> ssid_list_;
 };
 
-#endif // SSID_MANAGER_H
+#endif  // SSID_MANAGER_H

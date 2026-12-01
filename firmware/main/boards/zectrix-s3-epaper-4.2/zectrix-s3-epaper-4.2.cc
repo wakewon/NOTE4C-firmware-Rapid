@@ -146,7 +146,7 @@ public:
 
         WifiManagerConfig config;
         config.ssid_prefix = "ZecTrix";
-        config.ap_password = "";  // Open AP — no password needed for easy config
+        config.rotate_ap_password = true;
         config.language = "zh-CN";
         if (!WifiManager::GetInstance().Initialize(config)) {
             ESP_LOGE(kTag, "WiFi manager init failed");
@@ -175,11 +175,7 @@ public:
                     network_event_callback_(NetworkEvent::Disconnected, "");
                     break;
                 case WifiEvent::ConfigModeEnter:
-                    network_event_callback_(
-                        NetworkEvent::WifiConfigModeEnter,
-                        "AP " + WifiManager::GetInstance().GetApSsid() +
-                            " PWD " + WifiManager::GetInstance().GetApPassword() +
-                            " " + WifiManager::GetInstance().GetApWebUrl());
+                    network_event_callback_(NetworkEvent::WifiConfigModeEnter, "");
                     break;
                 case WifiEvent::ConfigModeExit:
                     network_event_callback_(NetworkEvent::WifiConfigModeExit, "");

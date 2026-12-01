@@ -52,6 +52,7 @@ struct WifiManagerConfig {
     // Station mode scan interval with exponential backoff
     int station_scan_min_interval_seconds = 10;   // Initial scan interval (fast retry)
     int station_scan_max_interval_seconds = 300;  // Maximum scan interval (5 minutes)
+    bool rotate_ap_password = false;      // Display a fresh password on each setup session
 };
 
 /**

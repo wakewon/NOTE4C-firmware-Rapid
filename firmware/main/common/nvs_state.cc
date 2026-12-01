@@ -18,7 +18,7 @@ constexpr char kNamespace[] = "app_state";
 // Key prefixes
 constexpr char kWeatherCity[] = "weather_city";
 constexpr char kWeatherAuto[] = "weather_auto";
-constexpr char kWeatherInterval[] = "weather_interval";
+constexpr char kWeatherInterval[] = "weather_hours";
 
 constexpr char kCalLunar[] = "cal_lunar";
 constexpr char kCalYear[] = "cal_year";

@@ -98,7 +98,7 @@ int photo_load(const char *id, uint8_t *out_buffer, uint32_t max_size);
  *
  * @param out_list Output array (caller-allocated)
  * @param max_count Maximum entries to return
- * @return Number of photos listed
+ * @return Number of photos listed, or -1 if the store is unavailable
  */
 int photo_list(PhotoInfo *out_list, int max_count);
 

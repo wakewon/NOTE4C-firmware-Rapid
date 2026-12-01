@@ -13,6 +13,7 @@
 #include <esp_mac.h>
 #include <nvs_flash.h>
 #include <esp_timer.h>
+#include <esp_random.h>
 
 #define TAG "WifiManager"
 #define FAST_RC_TAG "FAST_RC"
@@ -81,11 +82,6 @@ bool WifiManager::Initialize(const WifiManagerConfig& config) {
 
     // Initialize NVS
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(TAG, "Erasing NVS...");
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
     if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(ret));
         return false;
@@ -348,6 +344,15 @@ void WifiManager::StartConfigAp() {
         station = station_.get();
         config_ap = config_ap_.get();
         config = config_;
+        if (config.rotate_ap_password) {
+            constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            static_assert(sizeof(alphabet) - 1 == 32);
+            uint8_t bytes[10];
+            esp_fill_random(bytes, sizeof(bytes));
+            config.ap_password.clear();
+            for (const auto byte : bytes) config.ap_password += alphabet[byte & 31];
+        }
+        config_ap->SetPassword(config.ap_password);
         stop_station = station_active_;
         station_active_ = false;
         // Publish the target state before the driver can emit events.
@@ -362,7 +367,6 @@ void WifiManager::StartConfigAp() {
     ESP_LOGI(TAG, "Starting config AP");
 
     config_ap->SetSsidPrefix(config.ssid_prefix);
-    config_ap->SetPassword(config.ap_password);
     config_ap->SetLanguage(config.language);
     
     // Web handler calls this when user submits config
@@ -372,7 +376,16 @@ void WifiManager::StartConfigAp() {
         StartStation();
     });
     
-    config_ap->Start();
+    if (config_ap->Start() != ESP_OK) {
+        config_ap->Stop();
+        {
+            std::lock_guard lock(mutex_);
+            config_mode_active_ = false;
+        }
+        lifecycle_lock.unlock();
+        if (stop_station) StartStation();
+        return;
+    }
     lifecycle_lock.unlock();
     if (stop_station) {
         NotifyEvent(WifiEvent::Disconnected);

@@ -1935,7 +1935,7 @@ void Application::HandleNetworkEvent(NetworkEvent event, const std::string& data
             break;
         case NetworkEvent::WifiConfigModeEnter:
             if (!WifiManager::GetInstance().IsConfigMode()) break;
-            ESP_LOGI(kTag, "WiFi config mode entered: %s", data.c_str());
+            ESP_LOGI(kTag, "WiFi config mode entered");
             wifi_connected_.store(false, std::memory_order_release);
             if (!update_interactive_ui) break;
             if (rawdraw_ui_manager_) {

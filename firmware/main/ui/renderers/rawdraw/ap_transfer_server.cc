@@ -1414,36 +1414,36 @@ esp_err_t ApTransferServer::SettingsHandler(httpd_req_t* req) {
 esp_err_t ApTransferServer::PhotosHandler(httpd_req_t* req) {
     cJSON* root = cJSON_CreateObject();
     cJSON* photos = cJSON_CreateArray();
-    if (!root || !photos) {
+    if (!root || !photos || !cJSON_AddItemToObject(root, "photos", photos)) {
         if (root) cJSON_Delete(root);
         if (photos) cJSON_Delete(photos);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No memory");
         return ESP_FAIL;
     }
-    cJSON_AddItemToObject(root, "photos", photos);
 
     std::vector<PhotoInfo> snapshot(PHOTO_MAX_PHOTOS);
     const int count = photo_list(snapshot.data(), static_cast<int>(snapshot.size()));
-    for (int i = 0; i < count; ++i) {
-        const PhotoInfo& info = snapshot[i];
+    bool ok = count >= 0;
+    for (int i = 0; ok && i < count; ++i) {
+        const auto& info = snapshot[i];
         cJSON* item = cJSON_CreateObject();
-        if (!item) continue;
-        cJSON_AddStringToObject(item, "id", info.id);
-        cJSON_AddStringToObject(item, "title", info.title);
-        cJSON_AddStringToObject(item, "date", info.date);
-        cJSON_AddStringToObject(item, "location", info.location);
-        cJSON_AddStringToObject(item, "body", info.body);
-        cJSON_AddNumberToObject(item, "width", info.width);
-        cJSON_AddNumberToObject(item, "height", info.height);
-        cJSON_AddNumberToObject(item, "size", info.file_size);
-        cJSON_AddStringToObject(item, "format", info.file_size > kImage1bppSize ? "bwry2bpp" : "1bpp");
-        cJSON_AddItemToArray(photos, item);
+        ok = item && cJSON_AddItemToArray(photos, item);
+        if (!ok) { cJSON_Delete(item); break; }
+        ok = cJSON_AddStringToObject(item, "id", info.id) &&
+             cJSON_AddStringToObject(item, "title", info.title) &&
+             cJSON_AddStringToObject(item, "date", info.date) &&
+             cJSON_AddStringToObject(item, "location", info.location) &&
+             cJSON_AddStringToObject(item, "body", info.body) &&
+             cJSON_AddNumberToObject(item, "width", info.width) &&
+             cJSON_AddNumberToObject(item, "height", info.height) &&
+             cJSON_AddNumberToObject(item, "size", info.file_size) &&
+             cJSON_AddStringToObject(item, "format", info.file_size > kImage1bppSize ? "bwry2bpp" : "1bpp");
     }
 
-    char* json = cJSON_PrintUnformatted(root);
+    char* json = ok ? cJSON_PrintUnformatted(root) : nullptr;
     cJSON_Delete(root);
     if (!json) {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No memory");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Photo list unavailable");
         return ESP_FAIL;
     }
     httpd_resp_set_type(req, "application/json");

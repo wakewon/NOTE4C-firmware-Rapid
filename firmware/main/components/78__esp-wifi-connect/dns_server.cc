@@ -30,7 +30,7 @@ void DnsServer::Start(esp_ip4_addr_t gateway) {
     struct sockaddr_in server_addr;
     memset(&server_addr, 0, sizeof(server_addr));
     server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    server_addr.sin_addr.s_addr = gateway.addr;
     server_addr.sin_port = htons(port_);
 
     if (bind(fd_, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
@@ -40,35 +40,38 @@ void DnsServer::Start(esp_ip4_addr_t gateway) {
         return;
     }
 
+    // Keep the socket owned by the worker until recvfrom has returned.
+    // The timeout also bounds shutdown on lwIP ports without UDP shutdown.
+    timeval timeout{1, 0};
+    if (setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        !(stopped_ = xSemaphoreCreateBinary())) {
+        close(fd_);
+        fd_ = -1;
+        return;
+    }
     running_ = true;
-    xTaskCreate([](void* arg) {
-        DnsServer* dns_server = static_cast<DnsServer*>(arg);
-        dns_server->Run();
-        vTaskDelete(NULL);
-    }, "DnsServerTask", 4096, this, 5, &task_handle_);
+    if (xTaskCreate([](void* arg) {
+        auto* server = static_cast<DnsServer*>(arg);
+        server->Run();
+        xSemaphoreGive(server->stopped_);
+        vTaskDelete(nullptr);
+    }, "DnsServerTask", 4096, this, 5, nullptr) != pdPASS) {
+        running_ = false;
+        close(fd_);
+        fd_ = -1;
+        vSemaphoreDelete(stopped_);
+        stopped_ = nullptr;
+    }
 }
 
 void DnsServer::Stop() {
-    if (!running_) {
-        return;
-    }
-
-    ESP_LOGI(TAG, "Stopping DNS server");
-    running_ = false;
-
-    // Close socket to unblock recvfrom
-    if (fd_ >= 0) {
-        shutdown(fd_, SHUT_RDWR);
-        close(fd_);
-        fd_ = -1;
-    }
-
-    // Wait for task to finish
-    if (task_handle_ != nullptr) {
-        // Give the task some time to exit gracefully
-        vTaskDelay(pdMS_TO_TICKS(100));
-        task_handle_ = nullptr;
-    }
+    if (!running_.exchange(false)) return;
+    shutdown(fd_, SHUT_RD);
+    xSemaphoreTake(stopped_, portMAX_DELAY);
+    close(fd_);
+    fd_ = -1;
+    vSemaphoreDelete(stopped_);
+    stopped_ = nullptr;
 }
 
 void DnsServer::Run() {
@@ -82,7 +85,8 @@ void DnsServer::Run() {
                 // Socket was closed during Stop(), exit gracefully
                 break;
             }
-            ESP_LOGE(TAG, "recvfrom failed, errno=%d", errno);
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                ESP_LOGE(TAG, "recvfrom failed, errno=%d", errno);
             continue;
         }
 
@@ -90,7 +94,7 @@ void DnsServer::Run() {
             break;
         }
         // The answer below appends 16 bytes to the query in place. Any client
-        // of the open setup hotspot could otherwise send a full-size datagram
+        // of the setup hotspot could otherwise send a full-size datagram
         // and have those bytes written past the end of this stack buffer.
         if (len < 12 || len > static_cast<int>(sizeof(buffer)) - 16) {
             continue;
@@ -113,6 +117,5 @@ void DnsServer::Run() {
         sendto(fd_, buffer, len, 0, (struct sockaddr *)&client_addr, client_addr_len);
     }
 
-    task_handle_ = nullptr;
     ESP_LOGI(TAG, "DNS server task exiting");
 }

@@ -5,11 +5,13 @@
 #include <freertos/event_groups.h>
 #include <esp_err.h>
 #include <esp_event.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
 #include <lwip/ip_addr.h>
+#include <lwip/sockets.h>
 #include <nvs.h>
 #include <nvs_flash.h>
 #include <cJSON.h>
@@ -20,6 +22,7 @@
 #include "wifi_credentials.h"
 #include "wifi_request_body.h"
 #include "sdkconfig.h"
+#include <esp_check.h>
 
 #define TAG "WifiConfigurationAp"
 
@@ -28,6 +31,26 @@
 
 extern const char index_html_start[] asm("_binary_wifi_configuration_html_start");
 extern const char done_html_start[] asm("_binary_wifi_configuration_done_html_start");
+
+static int PortalBody(httpd_req_t* req, char* dst, size_t size) {
+    const auto until = esp_timer_get_time() + 15000000;
+    return ReadWifiRequestBody(dst, size, [req,until](char* out, size_t n) {
+        return esp_timer_get_time() >= until ? HTTPD_SOCK_ERR_TIMEOUT : httpd_req_recv(req,out,n);
+    });
+}
+
+static bool PortalHost(httpd_req_t* req) {
+    char host[24]{};
+    return httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host))==ESP_OK &&
+           (!strcmp(host,"192.168.4.1") || !strcmp(host,"192.168.4.1:80"));
+}
+
+static bool ProvisioningWrite(httpd_req_t* req) {
+    char value[3]{};
+    if (PortalHost(req) && httpd_req_get_hdr_value_str(req,"X-Note4C-UI",value,sizeof(value)) == ESP_OK && !strcmp(value,"1")) return true;
+    httpd_resp_send_err(req,HTTPD_403_FORBIDDEN,"Open the Wi-Fi setup page on the device hotspot");
+    return false;
+}
 
 WifiConfigurationAp::WifiConfigurationAp()
 {
@@ -85,30 +108,31 @@ void WifiConfigurationAp::SetPassword(const std::string &password)
     password_ = password;
 }
 
-void WifiConfigurationAp::Start()
+esp_err_t WifiConfigurationAp::Start()
 {
+    if (!event_group_) return ESP_ERR_NO_MEM;
+    stopping_ = false;
     // Register event handlers
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT,
                                                         ESP_EVENT_ANY_ID,
                                                         &WifiConfigurationAp::WifiEventHandler,
                                                         this,
-                                                        &instance_any_id_));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+                                                        &instance_any_id_), TAG, "Wi-Fi event registration failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(IP_EVENT,
                                                         IP_EVENT_STA_GOT_IP,
                                                         &WifiConfigurationAp::IpEventHandler,
                                                         this,
-                                                        &instance_got_ip_));
+                                                        &instance_got_ip_), TAG, "Wi-Fi event registration failed");
 
-    StartAccessPoint();
-    StartWebServer();
+    ESP_RETURN_ON_ERROR(StartAccessPoint(), TAG, "Hotspot start failed");
+    ESP_RETURN_ON_ERROR(StartWebServer(), TAG, "Portal start failed");
     
-    // Start scan immediately
-    esp_wifi_scan_start(nullptr, false);
+
     // Setup periodic WiFi scan timer
     esp_timer_create_args_t timer_args = {
         .callback = [](void* arg) {
             auto* self = static_cast<WifiConfigurationAp*>(arg);
-            if (!self->is_connecting_) {
+            if (!self->stopping_ && !self->is_connecting_) {
                 esp_wifi_scan_start(nullptr, false);
             }
         },
@@ -117,7 +141,9 @@ void WifiConfigurationAp::Start()
         .name = "wifi_scan_timer",
         .skip_unhandled_events = true
     };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &scan_timer_));
+    ESP_RETURN_ON_ERROR(esp_timer_create(&timer_args, &scan_timer_), TAG, "Scan timer creation failed");
+    esp_wifi_scan_start(nullptr, false);
+    return esp_timer_start_periodic(scan_timer_, 10 * 1000000);
 }
 
 std::string WifiConfigurationAp::GetSsid()
@@ -145,7 +171,7 @@ std::string WifiConfigurationAp::GetPassword() const
     return password_;
 }
 
-void WifiConfigurationAp::StartAccessPoint()
+esp_err_t WifiConfigurationAp::StartAccessPoint()
 {
     // Note: esp_netif_init() and esp_wifi_init() should be called once before calling this method
     // WiFi driver is initialized by WifiManager::Initialize() and kept alive
@@ -185,21 +211,21 @@ void WifiConfigurationAp::StartAccessPoint()
     wifi_config.ap.max_connection = 4;
     if (password_.length() >= 8) {
         strlcpy((char *)wifi_config.ap.password, password_.c_str(), sizeof(wifi_config.ap.password));
-        wifi_config.ap.authmode = WIFI_AUTH_WPA_WPA2_PSK;
+        wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
     } else {
         wifi_config.ap.authmode = WIFI_AUTH_OPEN;
     }
 
     // Start the WiFi Access Point
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "Wi-Fi setup failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi_config), TAG, "Wi-Fi setup failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "Wi-Fi setup failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi setup failed");
 
 #ifdef CONFIG_SOC_WIFI_SUPPORT_5G
-    ESP_ERROR_CHECK(esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO));
+    ESP_RETURN_ON_ERROR(esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO), TAG, "Wi-Fi setup failed");
 #else
-    ESP_ERROR_CHECK(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY));
+    ESP_RETURN_ON_ERROR(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY), TAG, "Wi-Fi setup failed");
 #endif
 
     ESP_LOGI(TAG, "Access Point started with SSID %s auth=%s", ssid.c_str(),
@@ -221,7 +247,9 @@ void WifiConfigurationAp::StartAccessPoint()
         err = nvs_get_i8(nvs, "max_tx_power", &max_tx_power_);
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "WiFi max tx power from NVS: %d", max_tx_power_);
-            ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(max_tx_power_));
+            if (esp_wifi_set_max_tx_power(max_tx_power_) != ESP_OK) {
+                esp_wifi_get_max_tx_power(&max_tx_power_);
+            }
         } else {
             esp_wifi_get_max_tx_power(&max_tx_power_);
         }
@@ -246,18 +274,39 @@ void WifiConfigurationAp::StartAccessPoint()
 
         nvs_close(nvs);
     }
+    return ESP_OK;
 }
 
-void WifiConfigurationAp::StartWebServer()
+esp_err_t WifiConfigurationAp::StartWebServer()
 {
     // Start the web server
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 24;
+    config.stack_size = 8192; // Provisioning writes and Wi-Fi connection callbacks share this task.
     config.uri_match_fn = httpd_uri_match_wildcard;
     // 5G Network takes longer to connect
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
-    ESP_ERROR_CHECK(httpd_start(&server_, &config));
+    // During a station connection test the server is also listening on the
+    // station socket. Provisioning belongs exclusively to the device hotspot.
+    config.open_fn = [](httpd_handle_t, int fd) -> esp_err_t {
+        sockaddr_storage local{};
+        socklen_t size = sizeof(local);
+        if (getsockname(fd,reinterpret_cast<sockaddr*>(&local),&size)!=0) return ESP_FAIL;
+        const auto ap = inet_addr("192.168.4.1");
+        if (local.ss_family==AF_INET)
+            return reinterpret_cast<const sockaddr_in*>(&local)->sin_addr.s_addr==ap ? ESP_OK : ESP_FAIL;
+#if CONFIG_LWIP_IPV6
+        if (local.ss_family==AF_INET6) {
+            const auto& addr = reinterpret_cast<const sockaddr_in6*>(&local)->sin6_addr;
+            constexpr uint8_t mapped[12]{0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+            if (!memcmp(&addr,mapped,sizeof(mapped)) &&
+                !memcmp(reinterpret_cast<const uint8_t*>(&addr)+12,&ap,sizeof(ap))) return ESP_OK;
+        }
+#endif
+        return ESP_FAIL;
+    };
+    ESP_RETURN_ON_ERROR(httpd_start(&server_, &config), TAG, "Portal listener unavailable");
 
     // Register the index.html file
     httpd_uri_t index_html = {
@@ -265,12 +314,19 @@ void WifiConfigurationAp::StartWebServer()
         .method = HTTP_GET,
         .handler = [](httpd_req_t *req) -> esp_err_t {
             httpd_resp_set_hdr(req, "Connection", "close");
+            if (!PortalHost(req)) {
+                httpd_resp_set_status(req,"302 Found");
+                httpd_resp_set_hdr(req,"Location","http://192.168.4.1/");
+                return httpd_resp_sendstr(req,"");
+            }
+            httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
+            httpd_resp_set_hdr(req,"Cache-Control","no-store");
             httpd_resp_send(req, index_html_start, strlen(index_html_start));
             return ESP_OK;
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &index_html));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &index_html), TAG, "Portal route registration failed");
 
     // Register the /saved/list URI
     httpd_uri_t saved_list = {
@@ -296,53 +352,26 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_list));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_list), TAG, "Portal route registration failed");
 
-    // Register the /saved/set_default URI
-    httpd_uri_t saved_set_default = {
-        .uri = "/saved/set_default",
-        .method = HTTP_GET,
-        .handler = [](httpd_req_t *req) -> esp_err_t {
-            std::string uri = req->uri;
-            auto pos = uri.find("?index=");
-            if (pos != std::string::npos) {
-                int index = -1;
-                sscanf(&req->uri[pos+7], "%d", &index);
-                ESP_LOGI(TAG, "Set default item %d", index);
-                SsidManager::GetInstance().SetDefaultSsid(index);
-            }
-            // send {}
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Connection", "close");
-            httpd_resp_send(req, "{}", HTTPD_RESP_USE_STRLEN);
-            return ESP_OK;
-        },
-        .user_ctx = NULL
+    auto update_saved = [](httpd_req_t* req) -> esp_err_t {
+        if (!ProvisioningWrite(req)) return ESP_FAIL;
+        char ssid[33];
+        const auto length = req->content_len;
+        if (!length || length >= sizeof(ssid) || PortalBody(req,ssid,length) != 0 ||
+            memchr(ssid, 0, length)) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid network name");
+        }
+        auto& manager = SsidManager::GetInstance();
+        const bool ok = strcmp(req->uri, "/saved/delete")==0 ? manager.RemoveSsid(ssid) : manager.SetDefaultSsid(ssid);
+        if (!ok) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Network list not saved");
+        httpd_resp_set_type(req,"application/json");
+        return httpd_resp_sendstr(req,"{}");
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_set_default));
-
-    // Register the /saved/delete URI
-    httpd_uri_t saved_delete = {
-        .uri = "/saved/delete",
-        .method = HTTP_GET,
-        .handler = [](httpd_req_t *req) -> esp_err_t {
-            std::string uri = req->uri;
-            auto pos = uri.find("?index=");
-            if (pos != std::string::npos) {
-                int index = -1;
-                sscanf(&req->uri[pos+7], "%d", &index);
-                ESP_LOGI(TAG, "Delete saved list item %d", index);
-                SsidManager::GetInstance().RemoveSsid(index);
-            }
-            // send {}
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Connection", "close");
-            httpd_resp_send(req, "{}", HTTPD_RESP_USE_STRLEN);
-            return ESP_OK;
-        },
-        .user_ctx = NULL
-    };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_delete));
+    httpd_uri_t saved_set_default = {.uri="/saved/set_default",.method=HTTP_POST,.handler=update_saved,.user_ctx=nullptr};
+    httpd_uri_t saved_delete = {.uri="/saved/delete",.method=HTTP_POST,.handler=update_saved,.user_ctx=nullptr};
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_set_default), TAG, "Portal route registration failed");
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_delete), TAG, "Portal route registration failed");
 
     // Register the /scan URI
     httpd_uri_t scan = {
@@ -386,13 +415,14 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &scan));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &scan), TAG, "Portal route registration failed");
 
     // Register the form submission
     httpd_uri_t form_submit = {
         .uri = "/submit",
         .method = HTTP_POST,
         .handler = [](httpd_req_t *req) -> esp_err_t {
+            if (!ProvisioningWrite(req)) return ESP_FAIL;
             char *buf;
             size_t buf_len = req->content_len;
             if (buf_len == 0 || buf_len > 1024) { // 限制最大请求体大小
@@ -406,10 +436,7 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_FAIL;
             }
 
-            int receive_result = ReadWifiRequestBody(buf, buf_len,
-                [req](char* destination, size_t remaining) {
-                    return httpd_req_recv(req, destination, remaining);
-                });
+            int receive_result = PortalBody(req,buf,buf_len);
             if (receive_result != 0) {
                 free(buf);
                 if (receive_result == HTTPD_SOCK_ERR_TIMEOUT) {
@@ -421,7 +448,7 @@ void WifiConfigurationAp::StartWebServer()
             }
 
             // 解析 JSON 数据
-            cJSON *json = cJSON_Parse(buf);
+            cJSON *json = memchr(buf,0,buf_len) ? nullptr : cJSON_ParseWithLengthOpts(buf,buf_len+1,nullptr,true);
             free(buf);
             if (!json) {
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
@@ -462,7 +489,10 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_OK;
             }
 
-            this_->Save(ssid_str, password_str);
+            if (!this_->Save(ssid_str,password_str)) {
+                cJSON_Delete(json);
+                return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"Wi-Fi credentials not saved");
+            }
             cJSON_Delete(json);
             // 设置成功响应
             httpd_resp_set_type(req, "application/json");
@@ -472,7 +502,7 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &form_submit));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &form_submit), TAG, "Portal route registration failed");
 
     // Register the done.html page
     httpd_uri_t done_html = {
@@ -485,13 +515,14 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &done_html));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &done_html), TAG, "Portal route registration failed");
 
     // Register the exit endpoint - exits config mode without rebooting
     httpd_uri_t exit_config = {
         .uri = "/exit",
         .method = HTTP_POST,
         .handler = [](httpd_req_t *req) -> esp_err_t {
+            if (!ProvisioningWrite(req)) return ESP_FAIL;
             auto* this_ = static_cast<WifiConfigurationAp*>(req->user_ctx);
             
             // 设置响应头，防止浏览器缓存
@@ -519,7 +550,7 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &exit_config));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &exit_config), TAG, "Portal route registration failed");
 
     auto captive_portal_handler = [](httpd_req_t *req) -> esp_err_t {
         auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
@@ -554,7 +585,7 @@ void WifiConfigurationAp::StartWebServer()
             .handler = captive_portal_handler,
             .user_ctx = this
         };
-        ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &redirect_uri));
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &redirect_uri), TAG, "Portal route registration failed");
     }
 
     // Register the /advanced/config URI
@@ -596,13 +627,14 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &advanced_config));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &advanced_config), TAG, "Portal route registration failed");
 
     // Register the /advanced/submit URI
     httpd_uri_t advanced_submit = {
         .uri = "/advanced/submit",
         .method = HTTP_POST,
         .handler = [](httpd_req_t *req) -> esp_err_t {
+            if (!ProvisioningWrite(req)) return ESP_FAIL;
             char *buf;
             size_t buf_len = req->content_len;
             if (buf_len > 1024) {
@@ -616,8 +648,8 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_FAIL;
             }
 
-            int ret = httpd_req_recv(req, buf, buf_len);
-            if (ret <= 0) {
+            int ret = PortalBody(req,buf,buf_len);
+            if (ret != 0) {
                 free(buf);
                 if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
                     httpd_resp_send_408(req);
@@ -626,10 +658,9 @@ void WifiConfigurationAp::StartWebServer()
                 }
                 return ESP_FAIL;
             }
-            buf[ret] = '\0';
 
             // 解析JSON数据
-            cJSON *json = cJSON_Parse(buf);
+            cJSON *json = memchr(buf,0,buf_len) ? nullptr : cJSON_ParseWithLengthOpts(buf,buf_len+1,nullptr,true);
             free(buf);
             if (!json) {
                 httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
@@ -648,76 +679,49 @@ void WifiConfigurationAp::StartWebServer()
                 return ESP_FAIL;
             }
 
-            // 保存OTA URL
-            cJSON *ota_url = cJSON_GetObjectItem(json, "ota_url");
-            if (cJSON_IsString(ota_url) && ota_url->valuestring) {
-                this_->ota_url_ = ota_url->valuestring;
-                err = nvs_set_str(nvs, "ota_url", this_->ota_url_.c_str());
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save OTA URL: %d", err);
-                }
+            const auto* ota = cJSON_GetObjectItemCaseSensitive(json, "ota_url");
+            const auto* power = cJSON_GetObjectItemCaseSensitive(json, "max_tx_power");
+            const auto* remember = cJSON_GetObjectItemCaseSensitive(json, "remember_bssid");
+            const auto* sleep = cJSON_GetObjectItemCaseSensitive(json, "sleep_mode");
+            const bool valid = cJSON_IsObject(json) &&
+                (!ota || (cJSON_IsString(ota) && strlen(ota->valuestring) < 256)) &&
+                (!power || (cJSON_IsNumber(power) && power->valuedouble == power->valueint &&
+                            power->valueint >= 8 && power->valueint <= 84)) &&
+                (!remember || cJSON_IsBool(remember)) && (!sleep || cJSON_IsBool(sleep));
+            if (!valid) {
+                nvs_close(nvs);
+                cJSON_Delete(json);
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi settings");
             }
-
-            // 保存WiFi功率
-            cJSON *max_tx_power = cJSON_GetObjectItem(json, "max_tx_power");
-            if (cJSON_IsNumber(max_tx_power)) {
-                this_->max_tx_power_ = max_tx_power->valueint;
-                err = esp_wifi_set_max_tx_power(this_->max_tx_power_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to set WiFi power: %d", err);
-                    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to set WiFi power");
-                    return ESP_FAIL;
-                }
-                err = nvs_set_i8(nvs, "max_tx_power", this_->max_tx_power_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save WiFi power: %d", err);
-                }
-            }
-
-            // 保存BSSID记忆设置
-            cJSON *remember_bssid = cJSON_GetObjectItem(json, "remember_bssid");
-            if (cJSON_IsBool(remember_bssid)) {
-                this_->remember_bssid_ = cJSON_IsTrue(remember_bssid);
-                err = nvs_set_u8(nvs, "remember_bssid", this_->remember_bssid_ ? 1 : 0);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save remember_bssid: %d", err);
-                }
-            }
-
-            // 保存睡眠模式设置
-            cJSON *sleep_mode = cJSON_GetObjectItem(json, "sleep_mode");
-            if (cJSON_IsBool(sleep_mode)) {
-                this_->sleep_mode_ = cJSON_IsTrue(sleep_mode);
-                err = nvs_set_u8(nvs, "sleep_mode", this_->sleep_mode_ ? 1 : 0);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save sleep_mode: %d", err);
-                }
-            }
-
-            // 提交更改
-            err = nvs_commit(nvs);
+            if (power) err = esp_wifi_set_max_tx_power(power->valueint);
+            if (err == ESP_OK && ota) err = nvs_set_str(nvs, "ota_url", ota->valuestring);
+            if (err == ESP_OK && power) err = nvs_set_i8(nvs, "max_tx_power", power->valueint);
+            if (err == ESP_OK && remember) err = nvs_set_u8(nvs, "remember_bssid", cJSON_IsTrue(remember));
+            if (err == ESP_OK && sleep) err = nvs_set_u8(nvs, "sleep_mode", cJSON_IsTrue(sleep));
+            if (err == ESP_OK) err = nvs_commit(nvs);
             nvs_close(nvs);
-            cJSON_Delete(json);
-
-            if (err != ESP_OK) {
-                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save configuration");
-                return ESP_FAIL;
+            if (err == ESP_OK) {
+                if (ota) this_->ota_url_ = ota->valuestring;
+                if (power) this_->max_tx_power_ = power->valueint;
+                if (remember) this_->remember_bssid_ = cJSON_IsTrue(remember);
+                if (sleep) this_->sleep_mode_ = cJSON_IsTrue(sleep);
+            } else if (power) {
+                esp_wifi_set_max_tx_power(this_->max_tx_power_);
             }
-
-            // 发送成功响应
+            cJSON_Delete(json);
+            if (err != ESP_OK) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to save configuration");
             httpd_resp_set_type(req, "application/json");
             httpd_resp_set_hdr(req, "Connection", "close");
             httpd_resp_send(req, "{\"success\":true}", HTTPD_RESP_USE_STRLEN);
 
-            ESP_LOGI(TAG, "Saved settings: ota_url=%s, max_tx_power=%d, remember_bssid=%d, sleep_mode=%d",
-                this_->ota_url_.c_str(), this_->max_tx_power_, this_->remember_bssid_, this_->sleep_mode_);
             return ESP_OK;
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &advanced_submit));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &advanced_submit), TAG, "Portal route registration failed");
 
     ESP_LOGI(TAG, "Web server started");
+    return ESP_OK;
 }
 
 bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::string &password)
@@ -730,6 +734,10 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
     is_connecting_ = true;
     esp_wifi_scan_stop();
     xEventGroupClearBits(event_group_, WIFI_GOT_IP_BIT | WIFI_FAIL_BIT);
+    if (stopping_) {
+        is_connecting_ = false;
+        return false;
+    }
 
     wifi_config_t wifi_config;
     bzero(&wifi_config, sizeof(wifi_config));
@@ -759,7 +767,7 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
     esp_wifi_disconnect();
     is_connecting_ = false;
 
-    if (bits & WIFI_GOT_IP_BIT) {
+    if (!stopping_ && (bits & WIFI_GOT_IP_BIT)) {
         ESP_LOGI(TAG, "Connected to WiFi %s", ssid.c_str());
         return true;
     } else {
@@ -768,10 +776,10 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
     }
 }
 
-void WifiConfigurationAp::Save(const std::string &ssid, const std::string &password)
+bool WifiConfigurationAp::Save(const std::string &ssid, const std::string &password)
 {
     ESP_LOGI(TAG, "Save SSID %s %d", ssid.c_str(), ssid.length());
-    SsidManager::GetInstance().AddSsid(ssid, password);
+    return !stopping_ && SsidManager::GetInstance().AddSsid(ssid, password);
 }
 
 void WifiConfigurationAp::OnExitRequested(std::function<void()> callback)
@@ -802,8 +810,7 @@ void WifiConfigurationAp::WifiEventHandler(void* arg, esp_event_base_t event_bas
         self->ap_records_.resize(ap_num);
         esp_wifi_scan_get_ap_records(&ap_num, self->ap_records_.data());
 
-        // 扫描完成，等待10秒后再次扫描
-        esp_timer_start_once(self->scan_timer_, 10 * 1000000);
+
     }
 }
 
@@ -854,9 +861,8 @@ void WifiConfigurationAp::SmartConfigEventHandler(void *arg, esp_event_base_t ev
             char ssid[32], password[64];
             memcpy(ssid, evt->ssid, sizeof(evt->ssid));
             memcpy(password, evt->password, sizeof(evt->password));
-            ESP_LOGI(TAG, "SmartConfig SSID: %s, Password: %s", ssid, password);
             // 尝试连接WiFi会失败，故不连接
-            self->Save(ssid, password);
+            if (!self->Save(ssid, password)) break;
             // 延迟退出配网模式
             xTaskCreate([](void *ctx){
                 ESP_LOGI(TAG, "Exiting config mode in 1 second");
@@ -879,6 +885,8 @@ void WifiConfigurationAp::SmartConfigEventHandler(void *arg, esp_event_base_t ev
 #endif // !CONFIG_IDF_TARGET_ESP32P4
 
 void WifiConfigurationAp::Stop() {
+    stopping_ = true;
+    if (event_group_) xEventGroupSetBits(event_group_, WIFI_FAIL_BIT);
 #if !CONFIG_IDF_TARGET_ESP32P4
     // 停止SmartConfig服务
     if (sc_event_instance_) {
@@ -888,9 +896,7 @@ void WifiConfigurationAp::Stop() {
     esp_smartconfig_stop();
 #endif
 
-    // 注销事件处理器 first: unregistering waits for a handler that is
-    // already running, and that handler may restart scan_timer_. Deleting the
-    // timer before this left a window for it to touch a freed timer.
+    // Let in-flight radio callbacks finish before releasing their resources.
     if (instance_any_id_) {
         esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_);
         instance_any_id_ = nullptr;

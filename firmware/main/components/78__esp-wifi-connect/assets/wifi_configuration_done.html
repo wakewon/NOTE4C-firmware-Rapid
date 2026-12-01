@@ -55,7 +55,7 @@
             // Send exit request after a short delay
             setTimeout(function() {
                 fetch('/exit', {
-                    method: 'POST'
+                    method: 'POST', headers: {'X-Note4C-UI':'1'}
                 })
                 .then(response => {
                     if (response.ok) {

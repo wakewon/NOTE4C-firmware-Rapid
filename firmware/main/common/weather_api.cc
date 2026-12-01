@@ -17,6 +17,11 @@
  */
 
 #include "weather_api.h"
+#include "bounded_http_get.h"
+#include <mutex>
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <esp_log.h>
 #include <esp_http_client.h>
@@ -34,8 +39,9 @@ static const char* kTag = "WeatherApi";
 static char s_api_key[64] = {0};
 static char s_city_code[16] = {0};
 static WeatherCallback s_callback;
-static bool s_initialized = false;
-static bool s_in_progress = false;
+static std::atomic<bool> s_initialized{false};
+static std::mutex s_config_mutex;
+static std::atomic<bool> s_in_progress{false};
 static WeatherData s_last_data;
 static esp_timer_handle_t s_timer = nullptr;
 
@@ -46,12 +52,9 @@ static esp_timer_handle_t s_timer = nullptr;
 WeatherIcon ParseWeatherIcon(const char* text) {
     if (!text || !text[0]) return WeatherIcon::Unknown;
 
-    // Sunny variants
-    if (strstr(text, "晴") != nullptr) return WeatherIcon::Sunny;
-
-    // Cloudy
+    // Match compound descriptions before the single-character sunny label.
     if (strstr(text, "多云") != nullptr) return WeatherIcon::Cloudy;
-    if (strstr(text, "晴间多云") != nullptr) return WeatherIcon::Cloudy;
+    if (strstr(text, "晴") != nullptr) return WeatherIcon::Sunny;
 
     // Overcast
     if (strstr(text, "阴") != nullptr) return WeatherIcon::Overcast;
@@ -144,7 +147,7 @@ static bool ParseNowJson(const char* json, WeatherData* out) {
         // Extract HH:MM from "2024-01-15T14:30+08:00"
         out->update_time = update;
         const char* t_pos = strchr(update, 'T');
-        if (t_pos && t_pos[1] && t_pos[2] && t_pos[3] == ':') {
+        if (t_pos && strlen(t_pos + 1) >= 5 && t_pos[3] == ':') {
             out->update_time = std::string(t_pos + 1, 5);
         }
     }
@@ -258,98 +261,54 @@ static bool ParseAirJson(const char* json, WeatherData* out) {
 // ============================================================
 
 static char s_response_buf[4096] = {0};
-static int s_response_len = 0;
-
-static esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
-    switch (evt->event_id) {
-        case HTTP_EVENT_ON_DATA:
-            if (s_response_len + evt->data_len < sizeof(s_response_buf)) {
-                memcpy(s_response_buf + s_response_len, evt->data, evt->data_len);
-                s_response_len += evt->data_len;
-            }
-            break;
-        default:
-            break;
-    }
-    return ESP_OK;
-}
-
 static bool HttpGet(const char* url) {
-    s_response_len = 0;
-    memset(s_response_buf, 0, sizeof(s_response_buf));
-
-    esp_http_client_config_t config = {};
-    config.url = url;
-    config.method = HTTP_METHOD_GET;
-    config.event_handler = HttpEventHandler;
-    config.timeout_ms = 10000;
-    config.disable_auto_redirect = false;
-
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (!client) {
-        ESP_LOGE(kTag, "Failed to init HTTP client");
-        return false;
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "HTTP request failed: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    int status = esp_http_client_get_status_code(client);
-    if (status != 200) {
-        ESP_LOGE(kTag, "HTTP status: %d for %s", status, url);
-        esp_http_client_cleanup(client);
-        return false;
-    }
-
-    s_response_buf[s_response_len] = '\0';
-    esp_http_client_cleanup(client);
+    const int n = bounded_http::Get(url, s_response_buf, sizeof(s_response_buf) - 1, 10000, false);
+    if (n < 0) return false;
+    s_response_buf[n] = '\0';
     return true;
 }
 
-static void DoFetch(void* arg) {
-    (void)arg;
-    if (!s_initialized || s_in_progress) return;
-
-    if (!s_api_key[0] || !s_city_code[0]) {
-        ESP_LOGE(kTag, "API key or city code not set");
-        return;
+static void DoFetch() {
+    char api_key[sizeof(s_api_key)], city[sizeof(s_city_code)];
+    {
+        std::lock_guard lock(s_config_mutex);
+        strlcpy(api_key, s_api_key, sizeof(api_key));
+        strlcpy(city, s_city_code, sizeof(city));
     }
-
-    s_in_progress = true;
-    WeatherData data;
+    if (!api_key[0] || !city[0]) return;
+    WeatherData data{};
 
     char url[256];
     snprintf(url, sizeof(url),
              "https://devapi.qweather.com/v7/weather/now?key=%s&location=%s",
-             s_api_key, s_city_code);
-    ESP_LOGI(kTag, "Fetching current weather: %s", url);
+             api_key, city);
+    ESP_LOGI(kTag, "Fetching current weather");
     if (!HttpGet(url) || !ParseNowJson(s_response_buf, &data)) {
         ESP_LOGE(kTag, "Failed to fetch or parse current weather");
-        s_in_progress = false;
         return;
     }
 
     snprintf(url, sizeof(url),
              "https://devapi.qweather.com/v7/weather/3d?key=%s&location=%s",
-             s_api_key, s_city_code);
-    ESP_LOGI(kTag, "Fetching forecast: %s", url);
+             api_key, city);
+    ESP_LOGI(kTag, "Fetching forecast");
     if (!HttpGet(url) || !ParseForecastJson(s_response_buf, &data)) {
         ESP_LOGW(kTag, "Failed to fetch or parse 3-day forecast");
     }
 
     snprintf(url, sizeof(url),
              "https://devapi.qweather.com/v7/air/now?key=%s&location=%s",
-             s_api_key, s_city_code);
-    ESP_LOGI(kTag, "Fetching air quality: %s", url);
+             api_key, city);
+    ESP_LOGI(kTag, "Fetching air quality");
     if (!HttpGet(url) || !ParseAirJson(s_response_buf, &data)) {
         ESP_LOGW(kTag, "Failed to fetch or parse air quality");
     }
 
-    s_last_data = data;
+    {
+        std::lock_guard lock(s_config_mutex);
+        if (strcmp(city, s_city_code) || strcmp(api_key, s_api_key)) return;
+        s_last_data = data;
+    }
     ESP_LOGI(kTag, "Weather: %s %s°C AQI=%d forecast=%d",
              data.weather_text.c_str(),
              data.temp.c_str(),
@@ -360,7 +319,6 @@ static void DoFetch(void* arg) {
         s_callback(data);
     }
 
-    s_in_progress = false;
 }
 
 // ============================================================
@@ -369,7 +327,8 @@ static void DoFetch(void* arg) {
 
 static void TimerCallback(void* arg) {
     ESP_LOGD(kTag, "Hourly weather refresh triggered");
-    DoFetch(arg);
+    (void)arg;
+    weather_api_fetch_now();
 }
 
 // ============================================================
@@ -377,6 +336,8 @@ static void TimerCallback(void* arg) {
 // ============================================================
 
 void weather_api_init(const char* api_key, const char* city_code, WeatherCallback callback) {
+    std::lock_guard lock(s_config_mutex);
+    if (!api_key || !city_code) return;
     if (s_initialized) {
         ESP_LOGW(kTag, "Already initialized");
         return;
@@ -406,33 +367,45 @@ void weather_api_init(const char* api_key, const char* city_code, WeatherCallbac
     s_initialized = true;
 
     // Fetch immediately on init
-    DoFetch(nullptr);
+    weather_api_fetch_now();
 
     ESP_LOGI(kTag, "Weather API initialized: city=%s", s_city_code);
 }
 
 bool weather_api_fetch_now() {
-    if (!s_initialized) return false;
-    if (s_in_progress) return false;
-
-    DoFetch(nullptr);
-    return true;
+    if (!s_initialized || s_in_progress.exchange(true)) return false;
+    // Neither the UI nor the ESP timer dispatcher can wait for HTTPS.
+    if (xTaskCreate([](void*) {
+        DoFetch();
+        s_in_progress = false;
+        vTaskDelete(nullptr);
+    }, "weather", 8192, nullptr, 2, nullptr) == pdPASS) return true;
+    s_in_progress = false;
+    return false;
 }
 
 void weather_api_set_city(const char* city_code) {
-    strncpy(s_city_code, city_code, sizeof(s_city_code) - 1);
-    ESP_LOGI(kTag, "City changed to: %s", s_city_code);
+    if (!city_code) return;
+    {
+        std::lock_guard lock(s_config_mutex);
+        strlcpy(s_city_code, city_code, sizeof(s_city_code));
+    }
 
     // Fetch new data for new city
     weather_api_fetch_now();
 }
 
 void weather_api_set_key(const char* api_key) {
+    if (!api_key) return;
+    std::lock_guard lock(s_config_mutex);
     strncpy(s_api_key, api_key, sizeof(s_api_key) - 1);
 }
 
 const char* weather_api_get_city() {
-    return s_city_code;
+    thread_local char city[sizeof(s_city_code)];
+    std::lock_guard lock(s_config_mutex);
+    strlcpy(city, s_city_code, sizeof(city));
+    return city;
 }
 
 bool weather_api_is_ready() {
@@ -440,5 +413,8 @@ bool weather_api_is_ready() {
 }
 
 const WeatherData* weather_api_get_last_data() {
-    return &s_last_data;
+    thread_local WeatherData snapshot;
+    std::lock_guard lock(s_config_mutex);
+    snapshot = s_last_data;
+    return &snapshot;
 }

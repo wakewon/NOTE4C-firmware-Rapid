@@ -190,9 +190,11 @@ void PhotoDetailRenderer::RefreshPhotoList() {
     if (selected_index_ >= 0 && selected_index_ < static_cast<int>(photos_.size())) {
         strlcpy(wanted_id, photos_[selected_index_].id, sizeof(wanted_id));
     }
+    const size_t previous_size = photos_.size();
     photos_.resize(PHOTO_MAX_PHOTOS);
     const int count = photo_list(photos_.data(), static_cast<int>(photos_.size()));
-    photos_.resize(std::max(0, count));
+    if (count < 0) { photos_.resize(previous_size); return; }
+    photos_.resize(count);
     selected_index_ = old_index;
     if (wanted_id[0] != '\0') {
         for (int i = 0; i < static_cast<int>(photos_.size()); ++i) {

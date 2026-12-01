@@ -1,3 +1,4 @@
+#include "http_budget.h"
 #include "agenda_settings.h"
 #include "sync_policy.h"
 #include "official_todos.h"
@@ -209,6 +210,7 @@ bool Decode(const cJSON* j, Settings& s) {
 Reply Call(const std::string& auth, const std::string& method, const std::string& url,
            const std::string& body, const std::string& header, const std::string& value) {
     Reply reply;
+    bounded_http::Budget budget(42000, 12000);
     esp_http_client_config_t cfg{};
     cfg.url = url.c_str();
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
@@ -240,19 +242,20 @@ Reply Call(const std::string& auth, const std::string& method, const std::string
     if (esp_http_client_set_header(c, "Authorization", auth.c_str()) ||
         esp_http_client_set_header(c, "Content-Type", type) ||
         (!header.empty() && esp_http_client_set_header(c, header.c_str(), value.c_str())) ||
-        esp_http_client_open(c, body.size()))
+        !budget.Next(c) || esp_http_client_open(c, body.size()))
         return {};
     for (size_t i = 0; i < body.size();) {
+        if (!budget.Next(c)) return {};
         int n = esp_http_client_write(c, body.data() + i, body.size() - i);
         if (n <= 0) return {};
         i += n;
     }
+    if (!budget.Next(c)) return {};
     auto length = esp_http_client_fetch_headers(c);
-    if (length > 256 * 1024 || length < -1) return {};
+    if (length > 256 * 1024 || length < 0) return {};
     reply.status = esp_http_client_get_status_code(c);
     char buf[1536];
-    auto until = esp_timer_get_time() + 30000000;
-    while (esp_timer_get_time() < until) {
+    while (budget.Next(c)) {
         int n = esp_http_client_read(c, buf, sizeof(buf));
         if (n < 0 || reply.body.size() + n > 256 * 1024) return {};
         if (!n) return esp_http_client_is_complete_data_received(c) ? reply : Reply{};

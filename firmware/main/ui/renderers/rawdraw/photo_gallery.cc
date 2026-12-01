@@ -275,10 +275,10 @@ void PhotoGalleryRenderer::RefreshPhotoList(const char* preferred_id) {
                selected_index_ < static_cast<int>(photo_ids_.size())) {
         strlcpy(wanted_id, photo_ids_[selected_index_].id, sizeof(wanted_id));
     }
-    photo_ids_.clear();
-
     std::vector<PhotoInfo> snapshot(PHOTO_MAX_PHOTOS);
     const int count = photo_list(snapshot.data(), static_cast<int>(snapshot.size()));
+    if (count < 0) return;
+    photo_ids_.clear();
     for (int i = 0; i < count; i++) {
         const PhotoInfo& info = snapshot[i];
         PhotoEntry entry = {};

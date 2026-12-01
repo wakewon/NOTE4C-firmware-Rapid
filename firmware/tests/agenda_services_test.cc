@@ -67,6 +67,11 @@ void DavSubscriptions() {
     };
     std::string msg;
     Credentials cfg{root, "example", "example"};
+    for (bool event : {false, true}) {
+        assert(!SyncDav(cfg, event, scope, "", today, 0, {}, msg, true, sources));
+        assert(msg == "设备标识暂不可用");
+    }
+    msg.clear();
     assert(SyncDav(cfg, true, scope, "0123456789abcdef0123456789abcdef", today, 0, http, msg, true, sources));
     std::vector<Task> rows;
     assert(ReadSyncRows(rows));

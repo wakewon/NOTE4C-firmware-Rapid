@@ -17,20 +17,6 @@ namespace {
 
 constexpr char kDefaultLanguageCode[] = "zh-CN";
 
-std::string FormatHexBytes(const uint8_t* data, size_t len) {
-    std::string result;
-    result.reserve(len * 3 - 1);
-    char buf[4];
-    for (size_t i = 0; i < len; ++i) {
-        if (i > 0) {
-            result.push_back(' ');
-        }
-        snprintf(buf, sizeof(buf), "%02x", data[i]);
-        result += buf;
-    }
-    return result;
-}
-
 std::string ToLowerHexString(const uint8_t* data, size_t len) {
     std::string result;
     result.resize(len * 2);
@@ -40,38 +26,25 @@ std::string ToLowerHexString(const uint8_t* data, size_t len) {
     return result;
 }
 
-void LogEfuseUuid() {
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32H2 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32H21 || CONFIG_IDF_TARGET_ESP32C61
-    uint8_t efuse_uuid[16] = {0};
-    esp_err_t ret = esp_efuse_read_field_blob(ESP_EFUSE_OPTIONAL_UNIQUE_ID, efuse_uuid, sizeof(efuse_uuid) * 8);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "EFUSE_UUID read failed: %s", esp_err_to_name(ret));
-        return;
-    }
-
-    bool all_zero = true;
-    for (uint8_t byte : efuse_uuid) {
-        all_zero = all_zero && (byte == 0);
-    }
-    if (all_zero) {
-        ESP_LOGI(TAG, "EFUSE_UUID is empty");
-        return;
-    }
-    ESP_LOGI(TAG, "EFUSE_UUID=%s", FormatHexBytes(efuse_uuid, sizeof(efuse_uuid)).c_str());
-#else
-    ESP_LOGI(TAG, "EFUSE optional unique id is not supported on this target");
-#endif
-}
-
 }  // namespace
 
 Board::Board() {
-    Settings settings("board", true);
-    uuid_ = settings.GetString("uuid");
-    if (uuid_.empty()) {
-        uuid_ = GenerateUuid();
-        settings.SetString("uuid", uuid_);
+    // Cloud operation IDs are derived from this identity. Only mint a new
+    // one for a missing key; an unreadable existing value must survive.
+    nvs_handle_t h;
+    if (nvs_open("board", NVS_READWRITE, &h) == ESP_OK) {
+        char id[64]{};
+        size_t size = sizeof(id);
+        const auto result = nvs_get_str(h, "uuid", id, &size);
+        if (result == ESP_OK) uuid_ = id;
+        if (result == ESP_ERR_NVS_NOT_FOUND || (result == ESP_OK && uuid_.empty())) {
+            const auto generated = GenerateUuid();
+            if (nvs_set_str(h, "uuid", generated.c_str()) == ESP_OK && nvs_commit(h) == ESP_OK)
+                uuid_ = generated;
+        }
+        nvs_close(h);
     }
+    if (uuid_.empty()) ESP_LOGE(TAG, "Installation identity unavailable");
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C6 || CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32H2 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32H21 || CONFIG_IDF_TARGET_ESP32C61
     uint8_t efuse_uuid[16] = {0};
@@ -86,9 +59,8 @@ Board::Board() {
     }
 #endif
 
-    LogEfuseUuid();
-    ESP_LOGI(TAG, "UUID=%s SKU=%s device_key=%s", uuid_.c_str(), BOARD_NAME,
-             device_key_.empty() ? "<empty>" : device_key_.c_str());
+    ESP_LOGI(TAG, "SKU=%s hardware identity %s", BOARD_NAME,
+             device_key_.empty() ? "unavailable" : "available");
 }
 
 std::string Board::GenerateUuid() {

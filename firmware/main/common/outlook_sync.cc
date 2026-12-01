@@ -716,6 +716,7 @@ void Worker(void* arg) {
                 break;
             }  // Fetch the calendar directory before routing a draft.
             const auto job = official::JobId(Board::GetInstance().GetUuid(), task.id);
+            if (job.empty()) { error = "设备标识暂不可用"; break; }
             const bool all = task.minutes < 0;
             const int end = all && !task.end_date ? planner::AddDays(task.date, 1) : task.end_date;
             const int offset = time_zone::OffsetMinutes();
