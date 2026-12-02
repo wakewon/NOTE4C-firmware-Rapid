@@ -1,6 +1,8 @@
-# Youn Ink Four Color
+# 墨序 InkAgenda
 
 把 4.2 英寸四色墨水屏放在桌上，可以随手看今天的安排、勾掉待办，或按住 BOOT 说出下一件事。日程簿、农历和已有清单都能离线查看。需要在手机上整理时，打开设备自带的管理网页即可。
+
+[下载最新正式固件](https://github.com/wakewon/InkAgenda/releases/latest) · [刷写与校验](#固件下载) · [开发仓库](https://github.com/wakewon/NOTE4C-firmware-Rapid)
 
 <img src="docs/agenda-priority.png" width="480" alt="日程簿日视图。左侧显示日期、农历和节气，右侧从逾期的归还图书排到今日安排，下方预告两天后的读书会周年。">
 
@@ -168,7 +170,7 @@ Outlook 的「可勾选日程 · 本机记录完成状态」把勾选结果存�
 
 ## 2BP 四色图像链路
 
-![Youn Ink Four Color 2BP BWRY architecture](README-2bp-architecture.png)
+![墨序 NOTE4C 四色图片从浏览器转换到墨水屏显示的流程](README-2bp-architecture.png)
 
 在「网页管理 → 相册管理 → 上传图片」选择图片，浏览器将其转换为 `2BP BWRY`（黑、白、红、黄）后通过 Wi-Fi 上传到设备。本仓库的 2BP 四色链路与 NOTE4 的 4BP 黑白灰阶相册独立维护：面板颜色、像素格式和刷新驱动均不同。
 
@@ -183,6 +185,19 @@ Outlook 的「可勾选日程 · 本机记录完成状态」把勾选结果存�
 ## 固件
 
 固件位于 `firmware/`，基于 ESP-IDF。默认面向 ZecTrix ESP32-S3 4.2 寸墨水屏，支持四色 BWRY 屏，也保留 1bpp 黑白屏配置。
+
+### 固件下载
+
+每个正式版本提供两种 NOTE4C 镜像。已在使用本项目固件且分区布局一致的设备，升级时一般只需应用镜像。[正式版下载与更新说明](https://github.com/wakewon/InkAgenda/releases)
+
+| 下载文件 | 适用场景 | USB 刷写偏移 |
+| --- | --- | --- |
+| `InkAgenda-v版本-NOTE4C-app.bin` | 升级应用，保留已有清单、照片与账号配置 | `0x20000` |
+| `InkAgenda-v版本-NOTE4C-full.bin` | 首次安装或恢复引导与分区表。整包会覆盖镜像范围内的数据分区，请先备份 | `0x0` |
+
+将两个镜像和 `SHA256SUMS.txt` 下载到同一目录，在 macOS 上运行 `shasum -a 256 -c SHA256SUMS.txt`，Linux 上运行 `sha256sum -c SHA256SUMS.txt`。两个文件均显示 `OK` 后，可在支持 ESP32-S3 的刷写工具中选择镜像和对应偏移。构建自己的固件时也可以使用下方的 USB 刷写脚本。
+
+正式仓库的 `main` 每个提交对应一个正式版。日常修改、测试构建和贡献集中在开发仓库的 `dev` 分支。[发布流程](CONTRIBUTING.md#发布正式版)
 
 ### 编译
 

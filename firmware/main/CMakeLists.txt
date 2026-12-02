@@ -168,6 +168,7 @@ idf_component_register(
         log
 )
 
+idf_build_get_property(firmware_version PROJECT_VER)
 target_compile_definitions(
     ${COMPONENT_LIB}
     PRIVATE
@@ -175,5 +176,5 @@ target_compile_definitions(
     BOARD_NAME=\"zectrix-s3-epaper-4.2\"
     BUILTIN_TEXT_FONT=SourceHanSansSC_Regular_slim
     BUILTIN_ICON_FONT=font_zectrix_16_1
-    PROJECT_VER=\"6.5.9\"  # F5: Make version available to renderer code
+    PROJECT_VER=\"${firmware_version}\"
 )

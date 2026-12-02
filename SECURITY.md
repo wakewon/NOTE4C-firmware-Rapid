@@ -1,22 +1,7 @@
-# Security Notes
+# 墨序 InkAgenda 的安全与隐私
 
-## Secrets
+设备的 Wi-Fi 密码、同步账号令牌、CalDAV 凭据和语音服务密钥属于私人配置。配置备份、NVS 镜像、录音和包含个人事项的真机日志请保存在本地。网页管理的授权方式见[设备使用说明](README.md#第一次使用)。
 
-- Do not commit `.env` or any credential-bearing local config file.
-- Rotate STT provider keys immediately if they are ever pasted into an issue, PR, or commit.
-- Use `.env.example` as the only tracked configuration template.
+使用语音服务时，设备会把录音交给已配置的转写服务，并按设置将转写文本交给对话模型。服务端的数据保留政策取决于所选服务商。[语音服务配置](docs/deepseek-voice-memos.md)
 
-## Audio And Transcript Data
-
-- This bridge sends captured audio to the configured STT provider.
-- Review provider retention, logging, and privacy settings before using real customer or private source code prompts.
-- Debug WAV files are only written when `SAVE_DEBUG_WAV=1`.
-
-## Local Session Data
-
-- If you run with `SEND_TARGET=codex_exec`, Codex may persist its own session history in the current user's profile directory.
-- This repository does not intentionally write credentials into the repo tree, but local tooling may keep per-user history outside the repository.
-
-## Reporting
-
-If you find a vulnerability, avoid posting raw secrets publicly. Rotate the affected secret first, then open an issue with a sanitized report.
+报告安全问题时，请提供固件版本、受影响功能及去除私人数据的复现条件。已泄露的密钥或令牌应先在对应服务撤销。

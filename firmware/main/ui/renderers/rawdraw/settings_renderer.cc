@@ -14,9 +14,9 @@
 #include <ctime>
 #include <string>
 
-// Version from CMakeLists.txt PROJECT_VER
+// Host previews can render this page without ESP-IDF.
 #ifndef PROJECT_VER
-#define PROJECT_VER "3.8.0"
+#define PROJECT_VER "dev"
 #endif
 #ifndef IDF_VER
 #define IDF_VER "unknown"
@@ -356,12 +356,12 @@ void SettingsRenderer::Render(uint8_t* fb, int width, int height) {
             std::string value;
         };
         const InfoRow rows[] = {
-            {"设备名称", "notellm"},
-            {"型号", "Youn-Beta1.0"},
+            {"设备名称", "InkAgenda"},
+            {"型号", "ZecTrix NOTE4C"},
             {"固件版本", version},
             {"硬件版本", chip_model_.empty() ? "ESP32-S3" : chip_model_},
             {"序列号", mac_address_.empty() ? "未读取" : mac_address_},
-            {"官方网站", "blog.lazyyoun.xyz"},
+            {"项目主页", "github.com/wakewon/InkAgenda"},
         };
         // The section's one selectable item (固件) is the cursor on its row.
         const bool firmware_selected = selected_index_ >= 0 &&
@@ -956,12 +956,12 @@ void SettingsRenderer::RenderAboutDialog(uint8_t* fb, int width, int height) {
         std::string value;
     };
     const std::vector<InfoRow> rows = {
-        {"设备名称", "notellm"},
-        {"型号", "Youn-Beta1.0"},
+        {"设备名称", "InkAgenda"},
+        {"型号", "ZecTrix NOTE4C"},
         {"固件版本", firmware_version_.empty() ? "未知" : firmware_version_},
         {"硬件版本", chip_model_.empty() ? "ESP32-S3" : chip_model_},
         {"序列号", mac_address_.empty() ? "未读取" : mac_address_},
-        {"官方网站", "blog.lazyyoun.xyz"},
+        {"项目主页", "github.com/wakewon/InkAgenda"},
     };
     const int row_h = kAboutRowHeight;
     int y = dialog_y + titlebar_h + 12;

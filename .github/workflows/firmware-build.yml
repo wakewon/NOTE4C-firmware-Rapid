@@ -1,13 +1,17 @@
-name: Build NOTE4C firmware
+name: Build InkAgenda firmware
 
 on:
   push:
-    branches:
-      - dev
+    branches: [dev]
   pull_request:
-    branches:
-      - dev
+    branches: [dev]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Stable tag to check against the compiled application descriptor
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -15,42 +19,52 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 35
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build with pinned ESP-IDF v6.0
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/project" \
-            -w /project \
-            espressif/idf:v6.0 \
-            bash -lc '
-              set -euo pipefail
-              idf.py --version
-              grep -A3 "^  idf:$" firmware/dependencies.lock
-              python3 firmware/scripts/package.py --clean
-            '
-
-      - name: Stage artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p firmware-artifacts
-          test -s firmware/build/merged-binary.bin
-          test -s firmware/build/xiaozhi.bin
-          cp firmware/build/merged-binary.bin firmware-artifacts/NOTE4C-full.bin
-          cp firmware/build/xiaozhi.bin firmware-artifacts/NOTE4C-app.bin
-          sha256sum firmware-artifacts/NOTE4C-full.bin firmware-artifacts/NOTE4C-app.bin \
-            > firmware-artifacts/SHA256SUMS.txt
-
-      - name: Upload firmware artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: NOTE4C-dev-firmware
+          persist-credentials: false
+
+      - name: Check release history and image tooling
+        run: |
+          bash .github/scripts/test-promote-release.sh
+          python3 firmware/tests/firmware_images_test.py
+
+      - name: Build both NOTE4C images with ESP-IDF v6.0
+        env:
+          IDF_IMAGE: espressif/idf:v6.0@sha256:59df146f64aa0b13886a13a74682ad157482b446f5cc16582500803c95c71401
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project "$IDF_IMAGE" \
+            bash -ec 'idf.py --version && python3 firmware/scripts/package.py --clean'
+
+      - name: Stage verified images and checksums
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          prefix=NOTE4C
+          if [[ -n "$RELEASE_TAG" ]]; then
+            python3 - <<'PY'
+          import os
+          from firmware.scripts.espimage import BUILD, app_build_stamp
+          tag = os.environ["RELEASE_TAG"]
+          for name in ("xiaozhi.bin", "merged-binary.bin"):
+              stamp = app_build_stamp(BUILD / name)
+              if not stamp or f"v{stamp.version}" != tag:
+                  raise SystemExit(f"{name}: embedded version differs from {tag}")
+          PY
+            prefix="InkAgenda-$RELEASE_TAG-NOTE4C"
+          fi
+          mkdir firmware-artifacts
+          cp firmware/build/xiaozhi.bin "firmware-artifacts/$prefix-app.bin"
+          cp firmware/build/merged-binary.bin "firmware-artifacts/$prefix-full.bin"
+          cd firmware-artifacts
+          sha256sum "$prefix-app.bin" "$prefix-full.bin" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.release_tag || 'NOTE4C-dev-firmware' }}
           path: firmware-artifacts/
           if-no-files-found: error
           retention-days: 7

@@ -14,7 +14,7 @@
 #include <algorithm>
 
 #ifndef PROJECT_VER
-#define PROJECT_VER "3.8.0"
+#define PROJECT_VER "dev"
 #endif
 
 namespace rawdraw {
