@@ -923,7 +923,7 @@ void CustomLcdDisplay::refresh_task_loop() {
             bool fire_idle_cb = false;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
             // Identical pixels already on native-colour glass need no extra waveform.
-            if (prev_buffer_synced && !fast_bw_since_full_) color_clock_.Start(color_frame, last_snapshot_us_);
+            if (prev_buffer_synced && !fast_bw_since_full_) color_clock_.Presented(color_frame, last_snapshot_us_);
             sending_frame_ = false;
             refresh_in_progress = false;
             UpdateDisplayBusyLocked();
@@ -1038,11 +1038,6 @@ void CustomLcdDisplay::refresh_task_loop() {
             return static_cast<unsigned>((esp_timer_get_time() - refresh_started_us) / 1000);
         };
         if (should_full) {
-            if (color_frame) {
-                xSemaphoreTake(dirty_mutex, portMAX_DELAY);
-                color_clock_.Start(color_frame, refresh_started_us);
-                xSemaphoreGive(dirty_mutex);
-            }
             stat_full++;
             if (idle_full) {
                 stat_idle_full++;
@@ -1068,6 +1063,7 @@ void CustomLcdDisplay::refresh_task_loop() {
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
             CommitWaveformLocked();
             CompleteFullColorRefreshLocked();
+            color_clock_.Presented(color_frame, refresh_started_us);
             xSemaphoreGive(dirty_mutex);
             AdoptFullColorFrameAsFastState();
             ESP_LOGW(TAG, "[FULL_COLOR] complete in %u ms; fast cache adopted",

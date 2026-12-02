@@ -62,7 +62,7 @@ const server=createServer(async(req,res)=>{
     if(path==='/api/tasks'){
       if(req.method==='GET')return send({revision:1,utc_offset:480,epoch:1800000000,fold_cutoff:0,tasks:[],notice_seconds:noticeSeconds});
       assert.equal(data.op,'notice_hold');
-      assert.ok(Number.isInteger(data.seconds)&&data.seconds>=0&&data.seconds<=300&&data.seconds%30===0);
+      assert.ok([10,30,60,120,180,300,600,0].includes(data.seconds));
       if(failNotice){failNotice=false;return send({error:'未保存，请重试'},'application/json',503)}
       noticeSeconds=data.seconds;return send({success:true});
     }

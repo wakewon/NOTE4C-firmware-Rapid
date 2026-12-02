@@ -234,7 +234,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
 /tmp/note4c_reminder_test
 ```
 
-The reminder screen tests cover 30-second to five-minute dwell from the first native-colour waveform, an older waveform still in flight, switching alerts, duplicate redraws, manual dismissal and indefinite hold. The browser suite saves and reloads manual, minimum and maximum dwell and retries a failed write.
+The reminder screen tests cover the 10-second to 10-minute presets, button cycling, migration of retired settings, and indefinite hold. A short dwell may expire during a native-colour waveform. The tests check that the notice stays active through that waveform and that a newer alert gets its own timer. The browser suite checks all eight labels and saves and reloads each choice, including a retry after a failed write.
 
 The fixture covers a cross-year overnight event containing two simultaneous
 point reminders, the 24-hour prefetch boundary, the late-delivery limit, silent

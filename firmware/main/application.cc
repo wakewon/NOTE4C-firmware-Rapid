@@ -85,8 +85,8 @@ const char* ReminderVolumeLabel(int percent) {
 }
 std::string ReminderHoldLabel(int seconds) {
     if (!seconds) return "不自动收起";
-    if (seconds < 60) return "30 秒";
-    return std::to_string(seconds / 60) + (seconds % 60 ? " 分 30 秒" : " 分钟");
+    if (seconds < 60) return std::to_string(seconds) + " 秒";
+    return std::to_string(seconds / 60) + " 分钟";
 }
 constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
@@ -1096,8 +1096,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
                          }});
         items.push_back({"提醒屏停留", ReminderHoldLabel(reminder::HoldSeconds()), nullptr,
                          rawdraw::SettingsItemType::Action, false, [sr]() {
-            const int current = reminder::HoldSeconds();
-            const int next = current == reminder::kMaxHoldSeconds ? 0 : current + reminder::kHoldStepSeconds;
+            const int next = reminder::NextHoldSeconds(reminder::HoldSeconds());
             if (reminder::SetHoldSeconds(next)) sr->UpdateItem(kSettingsReminderHoldIndex, ReminderHoldLabel(next));
         }});
         items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,

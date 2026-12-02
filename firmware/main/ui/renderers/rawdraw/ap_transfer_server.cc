@@ -1033,7 +1033,7 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
     // choose the fixed offset it is shown in.
     if (strcmp(op->valuestring, "notice_hold") == 0) {
         int64_t seconds;
-        if (!integer("seconds", 0, reminder::kMaxHoldSeconds, seconds) || !reminder::ValidHoldSeconds(seconds))
+        if (!integer("seconds", 0, reminder::kTimedHoldSeconds.back(), seconds) || !reminder::ValidHoldSeconds(seconds))
             return reply("400 Bad Request", R"({"error":"请选择有效的停留时间"})");
         if (!reminder::SetHoldSeconds(seconds))
             return reply("503 Service Unavailable", R"({"error":"提醒屏停留时间未保存，请重试"})");

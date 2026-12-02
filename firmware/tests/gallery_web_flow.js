@@ -146,11 +146,13 @@
     assert(posted.use_chat_key&&posted.chat_key==='fixture-updated'&&!posted.audio_key,'key submitted only once');
     frame.src='/planner#sync';
     await until(()=>field('sync-panel')&&!field('sync-panel').hidden&&field('notice-seconds').value==='120','reminder duration loaded');
-    assert([...field('notice-seconds').options].map(o=>+o.value).join() === '30,60,90,120,150,180,210,240,270,300,0','duration choices');
+    const options=[...field('notice-seconds').options];
+    assert(options.map(o=>+o.value).join()==='10,30,60,120,180,300,600,0','duration choices');
+    assert(options.map(o=>o.text).join()==='10 秒,30 秒,1 分钟,2 分钟,3 分钟,5 分钟,10 分钟,不自动收起','duration labels');
     change('notice-seconds','0');field('save-notice').click();
     await until(()=>field('notice-result').textContent.includes('请重试')&&!field('save-notice').disabled,'duration write failure');
     assert(field('notice-seconds').value==='0','retry keeps selected duration');
-    for(const seconds of [0,30,300]){
+    for(const seconds of [0,10,30,60,120,180,300,600]){
       change('notice-seconds',String(seconds));field('save-notice').click();
       await until(()=>!field('save-notice').disabled&&field('notice-result').querySelector('.saved-note'),'duration saved');
       await new Promise(resolve=>{frame.addEventListener('load',resolve,{once:true});frame.contentWindow.location.reload()});

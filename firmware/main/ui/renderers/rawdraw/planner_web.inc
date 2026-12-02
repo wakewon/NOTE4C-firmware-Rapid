@@ -90,7 +90,7 @@ R"PLANNER(</style></head><body><main>
 <div id="graph-sources"></div><div class="actions"><button class="primary">保存订阅并同步</button> <button type="submit" name="reset">恢复默认订阅</button></div><p id="graph-result" role="status" aria-live="polite"></p><small id="graph-range" class="form-note"></small><small class="form-note" id="graph-coverage"></small></form></details>
 <footer><h2>纪念日与资讯</h2><label>轮播间隔<select id="board-minutes"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select></label><div class="actions"><button type="button" id="save-board">保存轮播间隔</button></div><p role="status" id="board-result"></p></footer>
 <footer><h2>到期提醒</h2><label>提醒屏停留<select id="notice-seconds"></select></label>
-<small class="form-note">从本条提醒开始全彩刷新时计时。新提醒会优先显示，短按 BOOT 可收起整组。</small>
+<small class="form-note">从本条提醒开始全彩刷新时计时。若计时先结束，彩刷完成后收起。新提醒会优先显示，短按 BOOT 可收起整组。</small>
 <div class="actions"><button type="button" id="save-notice">保存停留时间</button></div><p role="status" id="notice-result"></p></footer>
 <footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
 <label>时区<select id="zone"></select></label>
@@ -105,7 +105,7 @@ R"PLANNER(</style></head><body><main>
 'use strict';
 const el=id=>document.getElementById(id);
 const hold=el('notice-seconds');
-for(let s=30;s<=300;s+=30)hold.add(new Option(s===30?'30 秒':Math.floor(s/60)+(s%60?' 分 30 秒':' 分钟'),s));
+for(const s of [10,30,60,120,180,300,600])hold.add(new Option(s<60?s+' 秒':s/60+' 分钟',s));
 hold.add(new Option('不自动收起',0));
 hold.value='120';
 let holdEdited=false;

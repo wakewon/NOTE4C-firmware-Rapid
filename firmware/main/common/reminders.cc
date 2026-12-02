@@ -454,7 +454,7 @@ void Tick(bool station_connected, bool local_service) {
 void LoadSettings() {
     Settings settings(kNamespace, false);
     const int hold = settings.GetInt("hold_s", kDefaultHoldSeconds);
-    hold_seconds.store(ValidHoldSeconds(hold) ? hold : kDefaultHoldSeconds);
+    hold_seconds.store(HoldSecondsFromStorage(hold));
     const int mode = settings.GetInt("sound", static_cast<int>(Sound::Voice));
     if (mode >= 0 && mode <= static_cast<int>(Sound::Off)) sound_mode.store(static_cast<uint8_t>(mode));
     const int cal = settings.GetInt("calendar_sound",sound_mode.load());

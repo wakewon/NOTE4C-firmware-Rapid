@@ -6,15 +6,16 @@
 namespace ssd2683_fast_bw {
 
 // The refresh task can still be driving an old snapshot when the UI changes.
-// Only the first native-colour waveform for the requested frame starts its dwell.
+// Once the first native-colour frame is on glass, expose its original start
+// time so a short dwell cannot dismiss a frame that is still being drawn.
 class ColorFrameClock {
 public:
     void Track(uint32_t frame) {
         if (frame != frame_) { frame_ = frame; started_us_ = 0; }
     }
     uint32_t Frame() const { return frame_; }
-    void Start(uint32_t snapshot, int64_t now) {
-        if (snapshot && snapshot == frame_ && !started_us_) started_us_ = now;
+    void Presented(uint32_t snapshot, int64_t waveform_start_us) {
+        if (snapshot && snapshot == frame_ && !started_us_) started_us_ = waveform_start_us;
     }
     int64_t Started(uint32_t frame) const { return frame && frame == frame_ ? started_us_ : 0; }
 private:

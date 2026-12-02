@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -14,10 +16,21 @@ struct Notice {
 };
 
 constexpr int kDefaultHoldSeconds = 120;
-constexpr int kHoldStepSeconds = 30;
-constexpr int kMaxHoldSeconds = 300;
+inline constexpr std::array kTimedHoldSeconds{10, 30, 60, 120, 180, 300, 600};
 constexpr bool ValidHoldSeconds(int seconds) {
-    return seconds >= 0 && seconds <= kMaxHoldSeconds && seconds % kHoldStepSeconds == 0;
+    return seconds == 0 || std::find(kTimedHoldSeconds.begin(), kTimedHoldSeconds.end(), seconds) != kTimedHoldSeconds.end();
+}
+constexpr int NextHoldSeconds(int seconds) {
+    for (int preset : kTimedHoldSeconds)
+        if (preset > seconds) return preset;
+    return 0;  // After the longest duration comes manual dismissal.
+}
+constexpr int HoldSecondsFromStorage(int seconds) {
+    if (ValidHoldSeconds(seconds)) return seconds;
+    // Previous firmware offered half-minute steps through five minutes.
+    // Round a retired preset up so an upgrade never cuts a reminder short.
+    if (seconds > 0 && seconds <= 300 && seconds % 30 == 0) return NextHoldSeconds(seconds);
+    return kDefaultHoldSeconds;
 }
 constexpr bool NoticeExpired(int64_t color_started_us, int64_t now_us, int seconds) {
     return seconds > 0 && color_started_us > 0 && now_us - color_started_us >= int64_t(seconds) * 1000000;
