@@ -35,12 +35,16 @@ void CalendarRenderer::Init(int width, int height) {
         ? static_cast<PlannerView>(stored) : PlannerView::Day;
 }
 
-bool CalendarRenderer::ReturnToToday() {
-    const bool changed = Interacting() || browse_date_ != 0 || selected_id_ != 0 || save_failed_ || !result_notice_.empty();
+bool CalendarRenderer::ReturnToToday(bool keep_checked_positions) {
+    const bool changed = Interacting() || browse_date_ != 0 || selected_.id != 0 || save_failed_ || !result_notice_.empty();
+    if ((!keep_checked_positions || held_day_ != Today()) && !held_rows_.empty()) {
+        held_rows_.clear();
+        completion_refresh_ = true;
+    }
     browsing_calendar_ = false;
-    interaction_until_us_ = 0;
+    interaction_until_us_ = held_rows_.empty() ? 0 : esp_timer_get_time() + kInteractionUs;
     browse_date_ = 0;
-    selected_id_ = 0;
+    selected_ = {};
     save_failed_ = false;
     result_notice_.clear();
     result_moved_view_ = false;
@@ -50,7 +54,11 @@ bool CalendarRenderer::ReturnToToday() {
 void CalendarRenderer::ShowResult(int date, const std::string& notice, bool is_error) {
     browsing_calendar_ = false;
     interaction_until_us_ = 0;
-    selected_id_ = 0;
+    selected_ = {};
+    if (!held_rows_.empty()) {
+        held_rows_.clear();
+        completion_refresh_ = true;
+    }
     if (date >= 0) {
         const int today = Today();
         browse_date_ = planner::ValidDate(date) && date != today ? date : 0;
@@ -87,8 +95,9 @@ void CalendarRenderer::LoadTasks() {
         const auto previous_revision = calendar_revision_;
         calendar_offset_ = time_zone::OffsetMinutes();
         calendar_failed_ = !outlook::AppendCached(tasks_, calendar_revision_, calendar_offset_);
-        if (previous_revision != calendar_revision_ && selected_kind_ != planner::ItemKind::Todo)
-            selected_id_ = 0;
+        if (previous_revision != calendar_revision_ && selected_.event_key.empty() &&
+            !selected_.linked && selected_.kind != planner::ItemKind::Todo)
+            selected_ = {};
     }
     almanac_revision_=almanac::Revision();
     loaded_ = true;
@@ -100,9 +109,9 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     LoadTasks();
     const int today = Today();
     const int date = browse_date_ ? browse_date_ : today;
-    const auto items = PlannerPeriodTasks(view_, date, tasks_, today, CurrentMinute());
+    const auto items = DisplayedItems(date, today);
     const int cursor = !BrowsingDates() && !read_failed_ ? SelectedIndex(items) : -1;
-    if (cursor < 0) selected_id_ = 0;
+    if (cursor < 0) selected_ = {};
     const bool failure = read_failed_ || save_failed_ || calendar_failed_;
     const std::string notice = read_failed_       ? "无法读取待办"
                                : calendar_failed_ ? "无法读取日历缓存"
@@ -123,7 +132,7 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
         board_deadline_ = bulletin::NextChange(now, count, board.live, calendar_offset_, board.period);
     }
     DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor, notice, failure || result_is_error_,
-                indicators_, BrowsingDates(), board);
+                indicators_, BrowsingDates(), board, &items);
     needs_full_refresh_ = false;
 }
 
@@ -131,19 +140,37 @@ PersistentDisplayDependencies CalendarRenderer::GetPersistentDisplayDependencies
     return PersistentDisplayDependency::PageDate | PersistentDisplayDependency::Alerts;
 }
 
-int CalendarRenderer::SelectedIndex(const std::vector<const planner::Task*>& items) const {
-    if (!selected_id_) return -1;
-    const auto it = std::find_if(items.begin(), items.end(), [this](const auto* task) {
-        return task->id == selected_id_ && task->kind == selected_kind_ &&
-               (task->calendar != planner::CalendarLink::None) == selected_draft_;
+bool CalendarRenderer::RowKey::Matches(const planner::Task& t) const {
+    if (!event_key.empty())
+        return t.event_key == event_key && (kind == planner::ItemKind::Holiday) == (t.kind == planner::ItemKind::Holiday);
+    return id && t.id == id && t.kind == kind &&
+           (kind == planner::ItemKind::Todo || (t.calendar != planner::CalendarLink::None) == linked);
+}
+
+std::vector<const planner::Task*> CalendarRenderer::DisplayedItems(int date, int today) const {
+    auto items = PlannerPeriodTasks(view_, date, tasks_, today, CurrentMinute());
+    if (held_rows_.empty() || view_ != PlannerView::Day || date != held_day_) return items;
+    // Keep only positions, never old task data. A sync can update or remove a
+    // checked row between two button presses, or materialize a calendar row locally.
+    std::erase_if(items, [&](const auto* t) {
+        return std::any_of(held_rows_.begin(), held_rows_.end(), [&](const auto& h) { return h.key.Matches(*t); });
     });
+    for (const auto& h : held_rows_) {
+        auto it = std::find_if(tasks_.begin(), tasks_.end(), [&](const auto& t) { return h.key.Matches(t); });
+        if (it != tasks_.end() && it->kind != planner::ItemKind::Holiday)
+            items.insert(items.begin() + std::min<size_t>(h.index, items.size()), &*it);
+    }
+    return items;
+}
+
+int CalendarRenderer::SelectedIndex(const std::vector<const planner::Task*>& items) const {
+    if (!selected_.id) return -1;
+    const auto it = std::find_if(items.begin(), items.end(), [this](const auto* task) { return selected_.Matches(*task); });
     return it == items.end() ? -1 : static_cast<int>(it - items.begin());
 }
 
 void CalendarRenderer::Select(const planner::Task& item) {
-    selected_id_ = item.id;
-    selected_kind_ = item.kind;
-    selected_draft_ = item.calendar != planner::CalendarLink::None;
+    selected_ = {item.id, item.kind, item.calendar != planner::CalendarLink::None, item.event_key};
     manual_board_until_ = board_deadline_ ? board_deadline_ : time(nullptr) + bulletin::RotationMinutes() * 60;
 }
 
@@ -152,7 +179,7 @@ bool CalendarRenderer::InteractionExpired() const {
 }
 
 bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
-    const bool expired = InteractionExpired() && ReturnToToday();
+    const bool expired = InteractionExpired() && ReturnToToday(true);
     const int today = Today();
     const int date = browse_date_ ? browse_date_ : today;
     const auto key = event.type;
@@ -160,11 +187,11 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
     save_failed_ = false;
     result_notice_.clear();
     result_moved_view_ = false;
-    if (key == ButtonEvent::kUpLongPress) return ReturnToToday() || cleared;
+    if (key == ButtonEvent::kUpLongPress) return ReturnToToday(true) || cleared;
     if (key == ButtonEvent::kBootDoubleClick) {
         browsing_calendar_ = !browsing_calendar_;
-        selected_id_ = 0;
-        interaction_until_us_ = browsing_calendar_ || browse_date_ ? esp_timer_get_time() + kInteractionUs : 0;
+        selected_ = {};
+        interaction_until_us_ = browsing_calendar_ || browse_date_ || !held_rows_.empty() ? esp_timer_get_time() + kInteractionUs : 0;
         return true;
     }
     if (key != ButtonEvent::kUpClick && key != ButtonEvent::kDownClick && key != ButtonEvent::kBootClick)
@@ -182,16 +209,17 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
             if (!next) return cleared;
             browse_date_ = next == today ? 0 : next;
         }
-        selected_id_ = 0;
+        selected_ = {};
+        held_rows_.clear();
         return true;
     }
 
     LoadTasks();
     if (read_failed_) return true;
-    const auto items = PlannerPeriodTasks(view_, date, tasks_, today, CurrentMinute());
+    const auto items = DisplayedItems(date, today);
     if (items.empty()) {
-        const bool had_selection = selected_id_ != 0;
-        selected_id_ = 0;
+        const bool had_selection = selected_.id != 0;
+        selected_ = {};
         return cleared || had_selection;
     }
     const int count = static_cast<int>(items.size());
@@ -205,20 +233,26 @@ bool CalendarRenderer::HandleInput(const ButtonEvent& event) {
         return true;
     }
     const auto& t = *items[cursor];
-    if (t.kind == planner::ItemKind::Checklist) {
-        const bool ok = outlook::RequestCheck(t.id, calendar_revision_, !t.done);
-        result_notice_ = ok ? "已保存" : "设备正忙，请重试";
-        result_is_error_ = !ok;
-        return true;
-    }
     if (t.kind == planner::ItemKind::Holiday) {
         result_notice_ = "日历事项可在网页管理中查看";
         result_is_error_ = false;
         return true;
     }
-    save_failed_ = !(t.kind == planner::ItemKind::Calendar && t.calendar == planner::CalendarLink::None && !t.event_key.empty()
-                      ? outlook::CheckEvent(t.event_key, !t.done, 0) : planner::SetDone(t.id, !t.done));
-    if (!save_failed_ && !t.done && view_ == PlannerView::Day && date == today) selected_id_ = 0;
+    if (t.kind == planner::ItemKind::Checklist)
+        save_failed_ = !outlook::RequestCheck(t.id, calendar_revision_, !t.done);
+    else if (t.kind == planner::ItemKind::Calendar && t.calendar == planner::CalendarLink::None && !t.event_key.empty())
+        save_failed_ = !outlook::CheckEvent(t.event_key, !t.done, 0);
+    else
+        save_failed_ = !planner::SetDone(t.id, !t.done);
+    if (!save_failed_ && view_ == PlannerView::Day) {
+        if (held_day_ != date) held_rows_.clear();
+        held_day_ = date;
+        if (std::none_of(held_rows_.begin(), held_rows_.end(), [&](const auto& h) { return h.key.Matches(t); })) {
+            const auto place = std::lower_bound(held_rows_.begin(), held_rows_.end(), cursor,
+                                                [](const auto& h, int i) { return h.index < i; });
+            held_rows_.insert(place, {selected_, cursor});
+        }
+    }
     return true;
 }
 }  // namespace rawdraw

@@ -37,12 +37,90 @@ namespace planner {
 bool ReadTasks(std::vector<Task>& dest,uint32_t* rev,bool) {dest=fixture;*rev=version;return true;}
 uint32_t Revision() {return version;}
 std::string last_event;
-bool CheckCalendarEvent(const Task& t,bool done,uint32_t) { last_event = done ? t.event_key : ""; return true; }
-bool SetDone(uint32_t id,bool value) {for(auto& t:fixture) if(t.id==id){ t.done=value;last_toggle=id;++version;return true;} return false;}
+bool CheckCalendarEvent(const Task& t,bool done,uint32_t,int) { last_event = done ? t.event_key : ""; return true; }
+bool SetDone(uint32_t id,bool value) {
+    for (auto& t : fixture) if (t.id == id) {
+        t.done = value;
+        t.completed_date = value ? Today() : 0;
+        t.completion_order = value ? version + 1 : 0;
+        last_toggle = id;
+        ++version;
+        return true;
+    }
+    return false;
+}
 }
 extern const lv_font_t SourceHanSansSC_Regular_slim{},SourceHanSansSC_Medium_slim{};
 const lv_font_t font_zectrix_16_1{},font_zectrix_48_1{};
 extern const lv_font_t fa_settings_16{};
+static void TestCheckedRows() {
+    const int today = planner::Today(), yesterday = planner::AddDays(today, -1);
+    fixture = {{10,yesterday,600,"还书"}, {1,today,-1,"整理"}, {2,today,-1,"报销"},
+               {3,today,-1,"回信"}, {4,today,-1,"读书"}, {5,today,-1,"买菜"},
+               {20,today,-1,"较早完成",true}};
+    fixture[5].undated = true;
+    fixture.back().completed_date = today;
+    fixture.back().completion_order = 1;
+    calendar_fixture.clear();
+    ++version;
+    test_view = 0;
+    CalendarRenderer cal;
+    cal.Init(400,300);
+    std::array<uint8_t,30000> actual{}, expected{};
+    auto draw = [&] { cal.Render(actual.data(),400,300); };
+    auto press = [&](K::Type k) { assert(cal.HandleInput({k})); draw(); };
+    // Compare the actual list, including the checkbox, scroll window and focus,
+    // to the individually specified row order after each user action.
+    auto expect = [&](std::initializer_list<uint32_t> ids, int cursor) {
+        std::vector<const planner::Task*> rows;
+        for (auto id : ids) {
+            auto it = std::find_if(fixture.begin(),fixture.end(),[&](const auto& t) { return t.id == id; });
+            assert(it != fixture.end());
+            rows.push_back(&*it);
+        }
+        DrawPlanner(expected.data(),400,300,PlannerView::Day,today,today,fixture,cursor,{},false,{},false,{},&rows);
+        for (int y=48; y<222; ++y)
+            for (int x=148; x<392; ++x)
+                assert(get_pixel(actual.data(),400,x,y) == get_pixel(expected.data(),400,x,y));
+    };
+    draw();
+    expect({10,1,2,3,4,5,20},-1);
+    press(K::kDownClick); press(K::kBootClick);
+    assert(fixture[0].done && fixture[0].date == yesterday && fixture[0].completed_date == today);
+    expect({10,1,2,3,4,5,20},0);
+    press(K::kBootClick);
+    assert(!fixture[0].done && !fixture[0].completed_date);
+    expect({10,1,2,3,4,5,20},0);
+    press(K::kBootClick); press(K::kDownClick); press(K::kBootClick);
+    expect({10,1,2,3,4,5,20},1);
+    press(K::kUpLongPress);
+    expect({10,1,2,3,4,5,20},-1);
+    assert(!cal.TakeCompletionRefresh());
+    clock_us+=20000001;
+    draw();
+    expect({2,3,4,5,1,10,20},-1);
+    assert(cal.TakeCompletionRefresh() && !cal.TakeCompletionRefresh());
+    press(K::kUpClick); press(K::kUpClick);
+    expect({2,3,4,5,1,10,20},5);
+    press(K::kBootClick);
+    assert(last_toggle == 10 && !fixture[0].done && planner::Overdue(fixture[0],today,0));
+    clock_us+=20000001;
+    draw();
+    expect({10,2,3,4,5,1,20},-1);
+
+    // A completed reminder moves across a week/month boundary. The original
+    // calendar interval remains on the calendar, and its check is reachable on completion day.
+    planner::Task todo{11,20260131,780,"跨月待办",true};
+    todo.completed_date=20260202;
+    auto event=todo; event.id=12; event.kind=planner::ItemKind::Calendar;
+    std::vector<planner::Task> tasks{todo,event};
+    for (auto view : {PlannerView::Day, PlannerView::Week, PlannerView::Month}) {
+        const auto old=PlannerPeriodTasks(view,20260131,tasks,20260202,0);
+        assert(old.size()==1 && old[0]->id==12);
+        const auto current=PlannerPeriodTasks(view,20260202,tasks,20260202,0);
+        assert(current.size()==(view==PlannerView::Day ? 2u : 1u) && current[0]->id==11);
+    }
+}
 int main(){
     std::array<uint8_t,30000> fb{};
     ApTransferRenderer web;
@@ -245,8 +323,10 @@ int main(){
     assert(key(K::kUpLongPress));assert(set.GetSelectedIndex()==2 && !key(K::kUpLongPress));
     key(K::kDownClick);key(K::kBootClick);assert(set.GetSelectedIndex()==5);key(K::kDownClick);assert(set.GetSelectedIndex()==0);
     set.SetItems({});set.Render(fb.data(),400,300);
-    fixture={{1,20260309,60,"跨天",false,0,20260312,0},{2,20260311,-1,"全天"},{3,20260311,90,"早晨"},{4,20260312,0,"午夜"},{5,20260324,-1,"月底"}};
+    const std::vector<planner::Task> scheduled={{1,20260309,60,"跨天",false,0,20260312,0},{2,20260311,-1,"全天"},{3,20260311,90,"早晨"},{4,20260312,0,"午夜"},{5,20260324,-1,"月底"}};
     for(auto v:{PlannerView::Day,PlannerView::Week,PlannerView::Month}){
+        fixture=scheduled;
+        ++version;
         auto items=PlannerPeriodTasks(v,20260311,fixture);
         assert(items.size()==(v==PlannerView::Day?3:v==PlannerView::Week?4:5));
         assert(std::count_if(items.begin(),items.end(),[](auto t){return t->id==1;})==1);
@@ -271,6 +351,7 @@ int main(){
         press(K::kBootDoubleClick);press(K::kBootClick);assert(test_view==((int)v+1)%3 && cal.BrowsingDates());
         press(K::kBootDoubleClick);assert(!cal.BrowsingDates());press(K::kUpLongPress);
     }
+    fixture=scheduled; ++version;
     CalendarRenderer cal;test_view=0;cal.Init(400,300);cal.ShowResult(20260311,"",false);cal.Render(fb.data(),400,300);
     cal.HandleInput({K::kDownClick});cal.Render(fb.data(),400,300);
     const auto selected = PlannerPeriodTasks(PlannerView::Day,20260311,fixture).front()->id;
@@ -285,6 +366,17 @@ int main(){
     CalendarRenderer mixed; mixed.Init(400,300); mixed.ShowResult(20260311,"",false);
     mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300); mixed.HandleInput({K::kDownClick}); mixed.Render(fb.data(),400,300);
     mixed.HandleInput({K::kBootClick}); assert(!last_toggle && !fixture.front().done && planner::last_event=="other-store-1");
+    // A sync materializes the selected event locally and reuses its old cache ID.
+    auto linked = calendar_fixture.front();
+    linked.id = 72;
+    linked.calendar = planner::CalendarLink::Linked;
+    linked.done = true;
+    linked.completed_date = planner::Today();
+    fixture.push_back(linked);
+    calendar_fixture.front().event_key = "another-event";
+    ++version;
+    mixed.Render(fb.data(),400,300);
+    mixed.HandleInput({K::kBootClick}); assert(last_toggle==72 && !fixture.back().done);
     mixed.HandleInput({K::kUpClick}); mixed.HandleInput({K::kBootClick}); assert(last_toggle==1);
     fixture.clear();
     calendar_fixture={{1,20260311,-1,"纪念日",false,0,20260312,0,false,planner::ItemKind::Holiday},
@@ -323,5 +415,6 @@ int main(){
     expect_line(16,212,"结束  2027.01.01 00:15",RED);
     expect_line(16,248,"稍后自动收起，完成后可在清单勾选",BLACK);
     assert(!std::equal(single.begin()+kFooterTop*100,single.end(),fb.begin()+kFooterTop*100));
-    puts("Planner idle and focus, navigation, help, reminders, settings and fonts passed");
+    TestCheckedRows();
+    puts("Planner idle and focus, completion order, navigation, help, reminders, settings and fonts passed");
 }

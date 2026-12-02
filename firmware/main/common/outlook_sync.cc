@@ -629,7 +629,8 @@ void Worker(void* arg) {
                     event.completed_date = 0;
                     std::vector<planner::Task> projected;
                     AppendToPlanner({event}, time_zone::OffsetMinutes(), projected);
-                    if (!planner::CheckCalendarEvent(projected.front(), true)) error = "日程完成状态待同步";
+                    if (!planner::CheckCalendarEvent(projected.front(), true, 0, q.preview.completed_date))
+                        error = "日程完成状态待同步";
                 }
                 std::erase_if(remaining, [](const auto& q) { return q.confirmed; });
                 if (error.empty() && !InstallLocked(std::move(events), prefs,

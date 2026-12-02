@@ -49,6 +49,44 @@ static void Reboot(void (*test)()) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void TestCompletionHistory() {
+    assert(std::filesystem::create_directory("checked-order") && chdir("checked-order") == 0);
+    Reboot([] {
+        const int today = Today(), past = AddDays(today, -45);
+        assert(ChangeTask(Operation::Add, {0,past,600,"过期很久的待办"}, 0) == Result::Saved);
+        assert(ChangeTask(Operation::Add, {0,today,-1,"先完成的待办"}, 1) == Result::Saved);
+        assert(SetDone(2,true) && SetDone(1,true));
+        assert(MaintainCompleted(today) == Result::Saved);
+        std::vector<Task> rows;
+        assert(ReadTasks(rows) && rows.size() == 2);
+        assert(rows[0].date == past && rows[0].minutes == 600 && rows[0].completed_date == today);
+        assert(rows[0].completion_order > rows[1].completion_order);
+        auto revision = Revision();
+        assert(SetDone(2,true) && Revision() == revision);
+    });
+    Reboot([] {
+        std::vector<Task> rows;
+        assert(ReadTasks(rows) && rows.size() == 2 && rows[0].completion_order > rows[1].completion_order);
+        assert(SetDone(2,false) && SetDone(2,true));
+        assert(ReadTasks(rows) && rows[1].completion_order > rows[0].completion_order);
+        assert(SetDone(1,false) && ReadTasks(rows));
+        assert(!rows[0].completed_date && !rows[0].completion_order && Overdue(rows[0],Today(),0));
+        Task event{0,AddDays(Today(),-45),600,"之前的日程",false,0,AddDays(Today(),-45),700};
+        event.kind=ItemKind::Calendar;
+        event.event_key="checked-event";
+        const int completed_on = AddDays(Today(),-1);
+        assert(CheckCalendarEvent(event,true,0,completed_on));
+        const auto revision = Revision();
+        assert(CheckCalendarEvent(event,true) && Revision()==revision);
+        assert(ReconcileCalendar({}, AddDays(Today(),-8)));
+        assert(ReadTasks(rows) && std::any_of(rows.begin(),rows.end(),[&](const auto& t){
+            return t.event_key==event.event_key && t.done && t.completed_date==completed_on;
+        }));
+        assert(CalendarDeleted(event.event_key) && ReadTasks(rows) && rows.size()==2);
+    });
+    assert(chdir("..") == 0);
+}
+
 static void TestVoiceMigration() {
     // Fixed PLN1 bytes written by an older firmware, with an independent CRC.
     constexpr unsigned char legacy[] = {
@@ -207,6 +245,7 @@ int main() {
     TestDatesAndText();
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
+    TestCompletionHistory();
     TestVoiceMigration();
     Reboot([] {
         assert(chdir("migration") == 0);

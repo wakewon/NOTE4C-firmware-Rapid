@@ -48,6 +48,9 @@ struct Snapshot {
 };
 
 enum class SlotState { Valid, Missing, Damaged, IoError };
+bool BySchedule(const Task& a, const Task& b) {
+    return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
+}
 using Clock = std::chrono::steady_clock;
 // A calendar delete spanning two services needs a fresh completion read from the reminder provider.
 std::map<uint32_t, Clock::time_point> confirmed_purges;
@@ -206,6 +209,7 @@ SlotState ReadSlot(int slot, Snapshot& snapshot) {
             length > size_t(end - pos) || length > kMaxTitleBytes) return SlotState::Damaged;
         task.date = int(date);
         task.done = flags & 1;
+        if (task.done) task.completion_order = count - i;
         task.reminded = flags & 2;
         task.title.assign(reinterpret_cast<const char*>(pos), length);
         pos += length;
@@ -229,6 +233,7 @@ bool Load() {
     }
     if (active_slot >= 0) {
         current = std::move(slots[active_slot]);
+        std::sort(current.tasks.begin(), current.tasks.end(), BySchedule);
     } else if (states[0] != SlotState::Missing || states[1] != SlotState::Missing) {
         return false;
     }
@@ -280,7 +285,17 @@ bool Save(const Snapshot& snapshot) {
         }
     }
     Put(data, snapshot.tasks.size(), 2);
-    for (const Task& task : snapshot.tasks) {
+    // Record recency in the order of the existing rows. Older firmware can
+    // still read the snapshot and no extra flash bytes are needed.
+    std::vector<const Task*> ordered;
+    ordered.reserve(snapshot.tasks.size());
+    for (const auto& task : snapshot.tasks) ordered.push_back(&task);
+    std::sort(ordered.begin(), ordered.end(), [](const Task* a, const Task* b) {
+        if (a->completion_order != b->completion_order) return a->completion_order > b->completion_order;
+        return BySchedule(*a, *b);
+    });
+    for (const auto* entry : ordered) {
+        const auto& task = *entry;
         Put(data, task.id, 4);
         if (extended || has_voice) Put(data, task.source_memo, 4);
         Put(data, task.date, 4);
@@ -343,15 +358,16 @@ bool SameReminder(const Task& a, const Task& b) {
 }
 
 Result Install(Snapshot& next) {
-    std::sort(next.tasks.begin(), next.tasks.end(), [](const Task& a, const Task& b) {
-        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
-    });
+    std::sort(next.tasks.begin(), next.tasks.end(), BySchedule);
     // Web clients already carry the snapshot revision. A write can proceed
     // if its own rows have not changed since that snapshot.
     auto stage = [](Delivery d) { return d == Delivery::Edit ? Delivery::Clean : d; };
     std::map<uint32_t, uint32_t> changed;
-    for (const auto& row : next.tasks) {
+    for (auto& row : next.tasks) {
         auto old = std::find_if(current.tasks.begin(), current.tasks.end(), [&](const Task& t) { return t.id == row.id; });
+        if (!row.done) row.completion_order = 0;
+        else if (old != current.tasks.end() && old->done) row.completion_order = old->completion_order;
+        else if (!row.completion_order) row.completion_order = next.revision;
         bool same = old != current.tasks.end() && SameReminder(*old, row) && old->done == row.done &&
             old->kind == row.kind && stage(old->delivery) == stage(row.delivery) && old->calendar == row.calendar &&
             old->cloud_id == row.cloud_id && old->task_scope == row.task_scope && old->cal_scope == row.cal_scope &&
@@ -650,9 +666,7 @@ bool ReadTasks(std::vector<Task>& out, uint32_t* revision, bool include_missing_
         auto &visible = out.emplace_back(row);
         if (row.undated && today) visible.date = row.done && row.completed_date ? row.completed_date : today;
     }
-    std::stable_sort(out.begin(), out.end(), [](const Task &a, const Task &b) {
-        return std::tie(a.date, a.minutes, a.id) < std::tie(b.date, b.minutes, b.id);
-    });
+    std::stable_sort(out.begin(), out.end(), BySchedule);
     if (revision) *revision = current.revision;
     return true;
 }
@@ -858,6 +872,7 @@ static bool ApplyCalendarRoles(Snapshot& next, const std::vector<Task>& events, 
                 row->delivery = separate->delivery;
                 row->done = separate->done;
                 row->completed_date = separate->completed_date;
+                row->completion_order = separate->completion_order;
                 next.tasks.erase(separate);
             } else {
                 row->task_scope = agenda::reminder_scope;
@@ -885,6 +900,7 @@ static bool ApplyCalendarRoles(Snapshot& next, const std::vector<Task>& events, 
         local.calendar = CalendarLink::Linked;
         local.done = row->done;
         local.completed_date = row->completed_date;
+        local.completion_order = row->completion_order;
         local.reminded = row->reminded;
         row->kind = ItemKind::Todo;
         row->origin_id = local.id;
@@ -921,6 +937,9 @@ bool ReconcileCalendar(const std::vector<Task>& events, int window_start, uint32
             } else t.outside_calendar = true;
             continue;
         }
+        // Range queries omit completed history. Keep a visible local check
+        // for undo until retention or an explicit deletion applies.
+        if (t.done && !t.outside_calendar) continue;
         // The Graph window advancing past a due date must not dismiss an overdue task.
         if (window_start && t.kind == ItemKind::Todo && !t.done &&
             (t.end_date ? t.end_date : t.date) < window_start)
@@ -1021,6 +1040,7 @@ bool CalendarDeleted(const std::string& key, uint32_t scope) {
         draft.end_minutes = it->end_minutes;
         draft.done = it->done;
         draft.completed_date = it->completed_date;
+        draft.completion_order = it->completion_order;
         draft.reminded = it->reminded;
         draft.task_scope = draft.cal_scope = agenda::kNoService;
         next.tasks.push_back(std::move(draft));
@@ -1047,7 +1067,7 @@ bool CalendarDeleted(const std::string& key, uint32_t scope) {
     return Install(next) == Result::Saved;
 }
 
-bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision) {
+bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision, int completed_on) {
     if (event.event_key.empty() || event.kind != ItemKind::Calendar || !ValidTask(event)) return false;
     std::lock_guard lock(mutex);
     if (!Load() || current.revision == UINT32_MAX) return false;
@@ -1067,7 +1087,7 @@ bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision
     if (it->outside_calendar || it->delivery == Delivery::Remove) return false;
     if (it->done == done) return true;
     it->done = done;
-    it->completed_date = done ? Today() : 0;
+    it->completed_date = done ? (ValidDate(completed_on) ? completed_on : Today()) : 0;
     if (event.delivery == Delivery::Create) LinkReminder(*it);
     if (it->cloud_id) {
         it->delivery = Delivery::Edit;
@@ -1244,6 +1264,7 @@ Result CopyExisting(bool reminders, bool events, MigrationCounts& queued) {
             copy.undated = source.undated;
             copy.done = source.done;
             copy.completed_date = source.completed_date;
+            copy.completion_order = source.completion_order;
             copy.reminded = source.reminded;
             target = std::prev(next.tasks.end());
         }
@@ -1542,6 +1563,7 @@ bool ImportOfficial(const std::vector<Task>& rows, int today, uint32_t scope, bo
             if (it->undated && value.undated) value.date = it->date;
             value.reminded = it->reminded && SameReminder(*it, value);
             if (it->done && value.done && it->completed_date) value.completed_date = it->completed_date;
+            if (it->done && value.done) value.completion_order = it->completion_order;
             *it = std::move(value);
         } else {
             // Closed history is not a new binding. A subsequent reopen arrives as an active task.

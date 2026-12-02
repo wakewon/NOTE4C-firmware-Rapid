@@ -65,7 +65,8 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view,
                  int date, int today, const std::vector<planner::Task>& tasks,
                  int selected_task = -1, const std::string& notice = {},
                  bool notice_is_error = true, const DeviceIndicators& indicators = {},
-                 bool browsing_dates = false, const BoardFrame& board = {});
+                 bool browsing_dates = false, const BoardFrame& board = {},
+                 const std::vector<const planner::Task*>* displayed_items = nullptr);
 
 void DrawDueReminder(uint8_t* fb, int width, int height, const reminder::Notice& notice,
                      size_t index, size_t count);

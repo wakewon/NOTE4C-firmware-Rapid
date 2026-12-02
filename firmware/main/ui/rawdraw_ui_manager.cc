@@ -1573,18 +1573,17 @@ void RawDrawUiManager::TriggerRefresh(RefreshIntent intent) {
 
     if (refresh_cb_) {
         RecordCurrentFrameAsDisplayed();
-        if (intent == RefreshIntent::FullColor) {
-            ESP_LOGI(kTag, "[FULL_COLOR] request page=%s caller=%p",
-                     GetPageTitle(current_page_), __builtin_return_address(0));
-        }
         // Give an unattended due task its native red band while it is still
         // visible. A quick dismissal replaces this frame before recovery.
         if (!reminders_.empty() && !reminders_[reminder_index_].calendar && intent != RefreshIntent::FullColor) {
             intent = RefreshIntent::FastBwQuality;
-        } else if (current_page_ == RawDrawPageId::Calendar && !quick_switch_open_ && reminders_.empty() &&
-                   calendar_renderer_->Interacting()) {
-            intent = RefreshIntent::FastBwPlannerFocus;
+        } else if (current_page_ == RawDrawPageId::Calendar && !quick_switch_open_ && reminders_.empty()) {
+            if (calendar_renderer_->TakeCompletionRefresh()) intent = RefreshIntent::FullColor;
+            else if (calendar_renderer_->Interacting()) intent = RefreshIntent::FastBwPlannerFocus;
         }
+        if (intent == RefreshIntent::FullColor)
+            ESP_LOGI(kTag, "[FULL_COLOR] request page=%s caller=%p",
+                     GetPageTitle(current_page_), __builtin_return_address(0));
         refresh_cb_(full_rect, intent);
     }
 

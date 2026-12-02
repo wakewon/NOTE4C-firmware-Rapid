@@ -65,6 +65,8 @@ std::string MonthDay(int date) {
 
 std::string When(const planner::Task& task, int viewed_day) {
     if (task.minutes < 0) return {};
+    if (task.done && viewed_day == task.completed_date && !planner::IntersectsDates(task, viewed_day, viewed_day))
+        return {};
     if (!task.end_date) return TimeLabel(task.minutes);
     if (task.date == task.end_date) return TimeLabel(task.minutes) + "–" + TimeLabel(task.end_minutes);
     if (viewed_day == task.date) return TimeLabel(task.minutes) + " 起 · 跨天";
@@ -163,12 +165,22 @@ struct Entries {
     }
 };
 
+bool UsesCompletionDay(const planner::Task& t) {
+    return t.done && t.completed_date && (t.kind == planner::ItemKind::Todo || t.kind == planner::ItemKind::Checklist);
+}
+
+int DisplayDate(const planner::Task& t) {
+    return UsesCompletionDay(t) ? t.completed_date : t.date;
+}
+
 Entries Between(const Tasks& tasks, int first, int last) {
-    if (first == last) return {planner::TasksOnDate(tasks, first)};
     Entries entries;
     for (const auto& task : tasks) {
-        if (planner::IntersectsDates(task, first, last)) entries.items.push_back(&task);
+        const bool in_period = UsesCompletionDay(task) ? first <= task.completed_date && task.completed_date <= last
+                                                       : planner::IntersectsDates(task, first, last);
+        if (in_period) entries.items.push_back(&task);
     }
+    if (first == last) std::stable_partition(entries.items.begin(), entries.items.end(), [](const auto* t) { return t->minutes < 0; });
     return entries;
 }
 
@@ -375,9 +387,7 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
     }
     const int extra_lines = std::min(focus_lines - 1, (space - row_h) / 16);
     const int visible = std::max(1, (space - 16 * extra_lines) / row_h);
-    const int open = list.Open();
-    const int extent = pick < open && open >= visible ? open : count;
-    const int first = std::clamp(pick - visible / 2, 0, std::max(0, extent - visible));
+    const int first = std::clamp(pick - visible / 2, 0, std::max(0, count - visible));
     int y = top;
     for (int i = first; i < std::min(count, first + visible); ++i) {
         const auto& item = *list.items[i];
@@ -514,7 +524,7 @@ void Week(const Paper& p, int date, int today, const Tasks& tasks, int bottom, c
                 if (extra) p.Right(387, y + 5, count, ink);
             }
         }
-        if (focus && d == std::max(monday, focus->date))
+        if (focus && d == std::max(monday, DisplayDate(*focus)))
             DrawRectBorder(p.fb, p.w, {kMargin, y, col - kMargin, row_h}, 2, ink);
         if (index != 6) p.Rule(kMargin, 391, y + row_h - 1);
     }
@@ -557,7 +567,7 @@ void Month(const Paper& p, int date, int today, const Tasks& tasks, int bottom, 
         const Color ink = is_today ? WHITE : BLACK;
         const Color paper = is_today ? RED : WHITE;
         if (is_today) p.Fill(x + 1, y, width - 2, height - 1, paper);
-        if (focus && d == std::max(first, focus->date))
+        if (focus && d == std::max(first, DisplayDate(*focus)))
             DrawRectBorder(p.fb, p.w, {x + 1, y, width - 2, height - 1}, 1, ink);
 
         // Center in the usable cell above the horizontal separator. The
@@ -743,12 +753,11 @@ std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
                                                      int today, int minute) {
     if (!planner::ValidDate(date)) return {};
     if (view == PlannerView::Day) {
-        auto rows = planner::TasksOnDate(tasks, date);
-        if (date == today) {
-            for (const auto& t : tasks)
-                if (t.date < date && planner::Overdue(t, today, minute) &&
-                    !planner::IntersectsDates(t, date, date))
-                    rows.push_back(&t);
+        auto rows = Between(tasks, date, date).items;
+        for (const auto& t : tasks) {
+            const bool carried = date == today && t.date < date && planner::Overdue(t, today, minute);
+            const bool checked_event = t.kind == planner::ItemKind::Calendar && t.done && t.completed_date == date;
+            if ((carried || checked_event) && !planner::IntersectsDates(t, date, date)) rows.push_back(&t);
         }
         auto rank = [&](const planner::Task* t) {
             if (InDayBoard(*t)) return 5;
@@ -758,6 +767,9 @@ std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
             return t->kind == planner::ItemKind::Calendar ? 2 : 1;
         };
         std::stable_sort(rows.begin(), rows.end(), [&](const auto* a, const auto* b) {
+            if (a->done && b->done && !InDayBoard(*a) && !InDayBoard(*b) &&
+                std::tie(a->completed_date, a->completion_order) != std::tie(b->completed_date, b->completion_order))
+                return std::tie(a->completed_date, a->completion_order) > std::tie(b->completed_date, b->completion_order);
             return std::tuple(rank(a), a->date, a->minutes, a->id) <
                    std::tuple(rank(b), b->date, b->minutes, b->id);
         });
@@ -775,7 +787,8 @@ std::vector<const planner::Task*> PlannerPeriodTasks(PlannerView view, int date,
 void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
                  int today, const Tasks& tasks, int selected_task,
                  const std::string& notice, bool notice_is_error,
-                 const DeviceIndicators& indicators, bool browsing_dates,const BoardFrame& board) {
+                 const DeviceIndicators& indicators, bool browsing_dates,const BoardFrame& board,
+                 const std::vector<const planner::Task*>* displayed_items) {
     if (!fb || width != 400 || height != 300) return;
     const Paper p{fb, width, height};
     SetFramebufferHeightHint(height);
@@ -786,12 +799,14 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
     time_t now = board.now ? board.now : time(nullptr);
     struct tm local{};
     const int minute = localtime_r(&now,&local) ? local.tm_hour*60+local.tm_min : -1;
-    const Entries period{PlannerPeriodTasks(view, date, tasks,today,minute)};
+    const Entries period{displayed_items ? *displayed_items : PlannerPeriodTasks(view, date, tasks,today,minute)};
     const auto* focus = selected_task >= 0 && selected_task < period.Count() ? period.items[selected_task] : nullptr;
     if (view != PlannerView::Day && focus) {
         p.Fill(kMargin, bottom - 26, 384, 26, BLACK);
         ItemMark(p, 14, bottom - 20, *focus, WHITE, BLACK);
-        const auto label = MonthDay(focus->date) + " " + (focus->minutes < 0 ? When(*focus, date) : TimeLabel(focus->minutes)) + " ";
+        const int focus_date = DisplayDate(*focus);
+        const bool show_time = focus->minutes >= 0 && planner::IntersectsDates(*focus, focus_date, focus_date);
+        const auto label = MonthDay(focus_date) + " " + (show_time ? TimeLabel(focus->minutes) : "") + " ";
         const int title_x = 36 + MeasureTextWidth(label.c_str(), kBody);
         const auto pos = std::to_string(selected_task + 1) + "/" + std::to_string(period.Count());
         p.Text(36, bottom - 21, label, kBody, YELLOW);

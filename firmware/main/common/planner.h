@@ -48,6 +48,7 @@ struct Task {
     bool auto_purge = false, purge_hold = false;
     uint8_t migration_sides = 0; // Explicit destinations for a copy of an existing item.
     uint8_t detached_sides = 0; // Local content eligible to match the newly selected source; contains no provider identity.
+    uint32_t completion_order = 0; // Local display order only. Larger values were checked more recently.
     bool operator==(const Task &) const = default;
 };
 
@@ -84,7 +85,7 @@ bool ReconcileCalendar(const std::vector<Task>& events, int window_start = 0, ui
                        bool complete_snapshot = true, bool subscription_roles = false,
                        const std::function<bool(const std::string&)>& subscribed = {});
 bool CalendarDeleted(const std::string& key, uint32_t scope = 0);
-bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision = 0);
+bool CheckCalendarEvent(const Task& event, bool done, uint32_t expected_revision = 0, int completed_on = 0);
 bool Overdue(const Task& task, int today, int minute);
 bool NeedsCalendar(const Task& task);
 bool IntersectsDates(const Task& task, int first, int last);

@@ -2,6 +2,7 @@
 
 #include "page_renderer.h"
 #include "planner_view.h"
+#include <utility>
 
 namespace rawdraw {
 
@@ -12,11 +13,12 @@ public:
     bool HandleInput(const ButtonEvent& event) override;
     PersistentDisplayDependencies GetPersistentDisplayDependencies() const override;
 
-    bool ReturnToToday();
+    bool ReturnToToday(bool keep_checked_positions = false);
     bool TasksChanged() const;
     bool BulletinChanged() const;
     int64_t BoardDeadline() const { return board_deadline_; }
     bool InteractionExpired() const;
+    bool TakeCompletionRefresh() { return std::exchange(completion_refresh_, false); }
     bool Interacting() const { return interaction_until_us_ != 0; }
     bool BrowsingDates() const { return browsing_calendar_; }
     void SetIndicators(const DeviceIndicators& indicators) { indicators_ = indicators; }
@@ -35,10 +37,19 @@ private:
     int browse_date_ = 0;
     bool browsing_calendar_ = false;
     int64_t interaction_until_us_ = 0;
-    uint32_t selected_id_ = 0;
+    struct RowKey {
+        uint32_t id = 0;
+        planner::ItemKind kind = planner::ItemKind::Todo;
+        bool linked = false;
+        std::string event_key;
+        bool Matches(const planner::Task& t) const;
+    };
+    struct HeldRow { RowKey key; int index; };
+    RowKey selected_;
+    int held_day_ = 0;
+    std::vector<HeldRow> held_rows_;
+    bool completion_refresh_ = false;
     int loaded_day_ = 0;
-    bool selected_draft_ = false;
-    planner::ItemKind selected_kind_ = planner::ItemKind::Todo;
     uint32_t bulletin_revision_=0;
     int64_t board_deadline_=0, manual_board_until_=0;
     uint32_t almanac_revision_ = 0;
@@ -56,6 +67,7 @@ private:
     bool result_moved_view_ = false;
 
     void LoadTasks();
+    std::vector<const planner::Task*> DisplayedItems(int date, int today) const;
     int SelectedIndex(const std::vector<const planner::Task*>& items) const;
     void Select(const planner::Task& item);
 };
