@@ -17,9 +17,21 @@ git commit -qm 'First development release candidate'
 first=$(git rev-parse HEAD)
 git tag -a v1.0.0 -m 'First official firmware'
 echo 'Untracked local config' > local.env
-bash "$script" "$target" v1.0.0 "$first"
-bash "$script" "$target" v1.0.0 "$first"
 official() { git --git-dir="$target" "$@"; }
+# Simulate an outage after main is visible but before GitHub accepts the tag.
+cat > "$target/hooks/update" <<'HOOK'
+#!/usr/bin/env bash
+[[ $1 != refs/tags/* || ! -f hold-tags ]]
+HOOK
+chmod +x "$target/hooks/update"
+touch "$target/hold-tags"
+if bash "$script" "$target" v1.0.0 "$first"; then exit 1; fi
+staged=$(official rev-parse main)
+if official show-ref --verify --quiet refs/tags/v1.0.0; then exit 1; fi
+rm "$target/hold-tags"
+bash "$script" "$target" v1.0.0 "$first"
+bash "$script" "$target" v1.0.0 "$first"
+[[ $(official rev-parse main) == "$staged" ]]
 [[ $(official rev-list --all --count) == 1 ]]
 [[ $(official rev-parse main) == "$(official rev-parse v1.0.0)" ]]
 [[ $(official rev-parse 'main^{tree}') == "$(git rev-parse "$first^{tree}")" ]]
@@ -34,7 +46,9 @@ bash "$script" "$target" v1.1.0 "$second"
 [[ $(official rev-list --all --count) == 2 ]]
 [[ $(official rev-parse main^) == "$(official rev-parse v1.0.0)" ]]
 [[ $(official rev-parse 'main^{tree}') == "$(git rev-parse "$second^{tree}")" ]]
+official update-ref -d refs/tags/v1.0.0
 bash "$script" "$target" v1.0.0 "$first"
+[[ $(official rev-parse v1.0.0) == "$staged" && $(official rev-list --all --count) == 2 ]]
 if bash "$script" "$target" v1.0.0 "$second"; then exit 1; fi
 if bash "$script" "$target" v1.1.1-rc1 "$second"; then exit 1; fi
 [[ $(official rev-parse main) == "$(official rev-parse v1.1.0)" ]]
