@@ -32,6 +32,7 @@
 #include <esp_sntp.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -1070,7 +1071,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
                 auto next = static_cast<reminder::Sound>((int(reminder::GetSound(calendar))+1)%4);
                 reminder::SetSound(next,calendar);
                 sr->UpdateItem(kSettingsReminderSoundIndex + int(calendar),ReminderSoundLabel(next));
-                if (next == reminder::Sound::Chime) reminder::Preview(calendar);
+                if (next == reminder::Sound::Chime) reminder::Preview();
             }});
         }
         items.push_back({"提醒音量", ReminderVolumeLabel(reminder::GetVolume()), nullptr,
@@ -1798,27 +1799,56 @@ void Application::EnsureNetworkInitialized() {
     network_initialized_ = true;
 }
 
-bool Application::RequestVoiceConnection() {
-    if (!WifiEnabled()) return false;
-    Schedule([this] {
-        if (battery_critical_ || !WifiEnabled() ||
+namespace {
+bool VoiceHotspotUp() {
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) != ESP_OK || (mode != WIFI_MODE_AP && mode != WIFI_MODE_APSTA)) return false;
+    auto* ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    return ap && esp_netif_is_netif_up(ap);
+}
+}
+
+bool Application::RequestVoiceConnection(int timeout_ms) {
+    if (!WifiEnabled() || VoiceHotspotUp() || timeout_ms <= 0) return false;
+    const auto deadline = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
+    Schedule([this, deadline] {
+        if (battery_critical_ || quiet_recovery_ || !WifiEnabled() || esp_timer_get_time() >= deadline ||
+            sleep_phase_ != SleepPhase::Awake || !voice::MemoBusy() ||
             WifiManager::GetInstance().IsConnected() || wifi_connect_deadline_us_ > 0 ||
             (rawdraw_ui_manager_ && rawdraw_ui_manager_->IsApTransferModeRunning()) ||
             WifiManager::GetInstance().IsConfigMode()) return;
-        StartInteractiveWifiAttempt();
+        if (network_sync_pending_) {
+            wifi_connect_deadline_us_ = deadline;  // Join the shared attempt, including its timeout cleanup.
+        } else {
+            StartInteractiveWifiAttempt(deadline);
+        }
     });
     return true;
 }
 
-void Application::StartInteractiveWifiAttempt() {
+Application::VoiceConnection Application::WaitForVoiceConnection(bool local_service, int timeout_ms) {
+    const auto ready = [&] {
+        return (WifiEnabled() && WifiManager::GetInstance().IsConnected()) || (local_service && VoiceHotspotUp());
+    };
+    if (ready()) return VoiceConnection::Ready;
+    const auto until = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
+    if (!RequestVoiceConnection(timeout_ms)) return VoiceConnection::Unavailable;
+    while (WifiEnabled() && esp_timer_get_time() < until) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (ready()) return VoiceConnection::Ready;
+        if (VoiceHotspotUp()) return VoiceConnection::Unavailable;
+    }
+    return WifiEnabled() ? VoiceConnection::Timeout : VoiceConnection::Unavailable;
+}
+
+void Application::StartInteractiveWifiAttempt(int64_t deadline_us) {
     if (!WifiEnabled()) {
         ESP_LOGI(kTag, "Wi-Fi attempt suppressed because switch is OFF");
         return;
     }
     EnsureNetworkInitialized();
-    wifi_connect_deadline_us_ = esp_timer_get_time() + kNetworkSyncTimeoutUs;
-    ESP_LOGI(kTag, "Interactive Wi-Fi attempt started with %lld s timeout",
-             static_cast<long long>(kNetworkSyncTimeoutUs / 1000000));
+    wifi_connect_deadline_us_ = deadline_us ? deadline_us : esp_timer_get_time() + kNetworkSyncTimeoutUs;
+    ESP_LOGI(kTag, "Interactive Wi-Fi attempt started");
     WifiManager::GetInstance().StartStation();
 }
 
@@ -1983,7 +2013,10 @@ void Application::CompleteScheduledNetworkJob(uint32_t job) {
 void Application::FinishScheduledNetworkSession(const char* reason) {
     // A timer wake sleeps right after this, so the radio goes now; a session
     // a key press turned interactive leaves it to the common linger.
-    if (!KeepWifiOn() && (scheduler_timer_wake_ || !wifi_connected_.load(std::memory_order_acquire))) {
+    const bool online = wifi_connected_.load(std::memory_order_acquire);
+    const bool voice_needs_station = (voice::MemoBusy() && (online || wifi_connect_deadline_us_ > esp_timer_get_time())) ||
+                                    (online && (voice_network_work_.load() || official::Busy() || outlook::Busy() || reminder::CacheBusy()));
+    if (!KeepWifiOn() && !voice_needs_station && (scheduler_timer_wake_ || !online)) {
         StopSntpIfStarted();
         if (network_initialized_) {
             WifiManager::GetInstance().StopStation();
@@ -2446,7 +2479,7 @@ void Application::OnSntpSynchronized() {
 
 bool Application::NetworkInUse(int64_t now_us) const {
     auto* ui = rawdraw_ui_manager_.get();
-    return network_sync_pending_ || wifi_connect_deadline_us_ > 0 || voice::MemoWorkerBusy() ||
+    return network_sync_pending_ || wifi_connect_deadline_us_ > 0 || voice::MemoBusy() ||
            official::Busy() || outlook::Busy() || reminder::CacheBusy() || web_management_waiting_wifi_ ||
            IsLocalHttpServiceRunning(ui) ||
            (network_initialized_ && WifiManager::GetInstance().IsConfigMode()) ||
@@ -2470,11 +2503,12 @@ void Application::PumpNetworkLinger(int64_t now_us) {
     }
     if (!wifi_connected_.load(std::memory_order_acquire)) {
         network_release_at_us_ = 0;
+        network_linger_us_ = kNetworkLingerUs;
         return;
     }
     if (NetworkInUse(now_us)) {
         network_release_at_us_ = 0;
-        network_linger_us_ = voice::MemoWorkerBusy() ? kVoiceNetworkLingerUs : kNetworkLingerUs;
+        if (voice::MemoWorkerBusy()) network_linger_us_ = kVoiceNetworkLingerUs;
         return;
     }
     if (network_release_at_us_ == 0) {
@@ -2582,12 +2616,16 @@ void Application::Run() {
                     StartScheduledNetworkSync();
                 }
             }
+            // A voice edit can become due after DHCP selected this session's jobs.
+            // Recheck eligible work on the existing link without moving the periodic deadline.
+            if (voice_network_work_.exchange(false) && online) CheckScheduledJobsOnConnection();
+            reminder::Tick(online, IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()));
             const bool sync_network =
                 online &&
                 (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar));
             if (!outlook::Busy() && !voice::MemoBusy()) official::Tick(sync_network);
             outlook::Tick(
-                !official::Busy() && online &&
+                !official::Busy() && !voice::MemoBusy() && online &&
                 (!network_sync_pending_ || (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar)));
             if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobCalendar) &&
                 !official::Busy() && !outlook::Busy() && !outlook::Due() && !official::Due() &&
@@ -2601,7 +2639,6 @@ void Application::Run() {
                 if (changed)
                     rawdraw_ui_manager_->RequestActivePageRefresh(ui::RefreshIntent::FastBwDeferredInteraction);
             }
-            reminder::Tick(online, IsLocalHttpServiceRunning(rawdraw_ui_manager_.get()));
             if (online && (scheduled_network_jobs_pending_ & kScheduledNetworkJobReminderCache) &&
                 !reminder::CacheBusy()) {
                 CompleteScheduledNetworkJob(kScheduledNetworkJobReminderCache);
@@ -2738,7 +2775,7 @@ void Application::Run() {
             FinishScheduledNetworkSession("timeout");
         }
 
-        if (!scheduler_timer_wake_ && wifi_connect_deadline_us_ > 0 &&
+        if (!network_sync_pending_ && wifi_connect_deadline_us_ > 0 &&
             now_us >= wifi_connect_deadline_us_ &&
             !wifi_connected_.load(std::memory_order_acquire)) {
             ESP_LOGW(kTag, "Interactive Wi-Fi attempt timed out; radio stopped");

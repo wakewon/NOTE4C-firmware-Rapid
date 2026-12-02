@@ -1,4 +1,5 @@
 #include "common/planner.h"
+#include "common/sync_policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -182,6 +183,26 @@ static void TestVoiceCompletion() {
     assert(chdir("..") == 0);
 }
 
+// A voice completion made before the creation receipt still belongs to the current account.
+static void TestVoiceCompletionBeforeUpload() {
+    assert(std::filesystem::create_directory("before-upload") && chdir("before-upload") == 0);
+    Task fresh{0, 20261126, 9 * 60, "买菜"}, migrating{0, 20261126, -1, "交报告"};
+    fresh.delivery = migrating.delivery = Delivery::Create;
+    migrating.migration_sides = CopyReminders;
+    assert(ChangeTask(Operation::Add, fresh, 0) == Result::Saved);
+    assert(ChangeTask(Operation::Add, migrating, 1) == Result::Saved);
+    std::vector<Task> tasks;
+    assert(ReadTasks(tasks) && tasks.size() == 2 && CompleteTasks(tasks) == Result::Saved);
+    assert(ReadTasks(tasks) && agenda::DeferredMigration(tasks[0]) && !agenda::DeferredMigration(tasks[1]));
+    auto sending = tasks[1];
+    assert(StoreSyncResult(sending, Delivery::Sending));
+    sending.delivery = Delivery::Sending;
+    assert(StoreSyncResult(sending, Delivery::Edit, 51));
+    assert(ReadSyncRows(tasks) && std::any_of(tasks.begin(), tasks.end(), [](const Task& t) {
+        return t.cloud_id == 51 && t.done && (t.changes & kDoneChanged);
+    }));
+}
+
 int main() {
     TestDatesAndText();
     char workspace[] = "/tmp/note4c-planner-test-XXXXXX";
@@ -200,6 +221,7 @@ int main() {
     });
     Reboot(TestIntervalsAndDelivery);
     Reboot(TestVoiceCompletion);
+    Reboot(TestVoiceCompletionBeforeUpload);
     Reboot([] {
         assert(chdir("complete") == 0);
         std::vector<Task> tasks;

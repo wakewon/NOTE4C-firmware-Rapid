@@ -16,7 +16,8 @@ async function embedded(name) {
   }
   return parts.join('');
 }
-const html=await embedded('gallery_web.inc');
+const html=await embedded('gallery_web.inc'), home=await embedded('management_web.inc'), voice=await embedded('voice_web.inc');
+let voiceConfig={mock:false,configured:true,audio_base:'https://audio.example.org',chat_base:'https://chat.example.org',chat_model:'chat-test',cache_hours:0,has_audio_key:true,has_chat_key:true};
 const serverSource=await readFile(new URL('ap_transfer_server.cc',source),'utf8');
 const manage=serverSource.match(/R"JS\(\s*(function manageSaved[\s\S]*?)\)JS"/);
 assert.ok(manage,'shared management client');
@@ -28,7 +29,7 @@ let photos=['a','b','c'].map((id,i)=>({
 }));
 const media=new Map();
 for(const p of photos)media.set(p.id,imageDir?await readFile(join(imageDir,p.id+'.bin')):Buffer.alloc(p.size,0x1b));
-let failedDelete=false, failRead=true, failSave=true, failUpload=true, interval=10;
+let failLayout=true, failRead=true, failSave=true, failUpload=true, interval=10;
 const calls=[];
 let finish;
 const result=new Promise(resolve=>{finish=resolve});
@@ -40,17 +41,30 @@ const server=createServer(async(req,res)=>{
       res.end(type==='application/json'?JSON.stringify(data):data);
     };
     if(path==='/gallery')return send(html.replace('</head>','<script defer src="/test.js"></script></head>'),'text/html;charset=utf-8');
+    if(path==='/')return send(home,'text/html;charset=utf-8');
+    if(path==='/voice')return send(voice,'text/html;charset=utf-8');
     if(path==='/manage.js')return send(manage[1],'application/javascript');
     if(path==='/test.js')return send(suite,'application/javascript');
     if(path==='/qa-calls')return send(calls);
     const chunks=[];
     for await(const chunk of req)chunks.push(chunk);
     const body=Buffer.concat(chunks);
+    if(path==='/qa-reorder'){photos.reverse();return send({})}
     if(path==='/qa-result'){send({});finish(body.toString());return}
     if(path==='/favicon.ico')return send({},'application/json',404);
     if(req.method!=='GET')assert.equal(req.headers['x-note4c-ui'],'1','same-origin management write');
     const data=req.headers['content-type']==='application/json'?JSON.parse(body):{};
     calls.push({path,method:req.method,id:id||data.id,data});
+    if(path==='/api/voice/settings'){
+      if(req.method==='GET')return send(voiceConfig);
+      assert.equal(data.asr_protocol,'openai');assert.equal(data.tts_protocol,'openai');
+      assert.equal(data.asr_model,'whisper-1');assert.equal(data.tts_model,'tts-1');assert.equal(data.tts_voice,'alloy');
+      assert.equal(data.tts_url,'https://speech.example.org/custom/synth?ver=1');
+      const {audio_key, chat_key, tts_key, ...settings}=data;
+      assert.equal(audio_key,'');assert.equal(tts_key,'');
+      assert.equal(chat_key,data.use_chat_key?'fixture-updated':'');
+      voiceConfig={...voiceConfig,...settings,shared_key:data.use_chat_key};return send({ok:true});
+    }
     if(path==='/photos')return send({photos});
     if(path==='/photo'&&req.method==='GET'){
       await delay(id==='a'?180:30);
@@ -60,14 +74,17 @@ const server=createServer(async(req,res)=>{
       Object.assign(photos.find(p=>p.id===data.id),data);
       return send({success:true});
     }
-    if(path==='/photos/move'){
-      const i=photos.findIndex(p=>p.id===data.id);
-      assert.ok(i+data.delta>=0 && i+data.delta<photos.length);
-      photos.splice(i+data.delta,0,photos.splice(i,1)[0]);
+    if(path==='/photos/layout'){
+      if(failLayout){failLayout=false;return send({success:false,error:'storage'},'application/json',503)}
+      const current=photos.map(p=>p.id);
+      if(JSON.stringify(current)!==JSON.stringify(data.base))
+        return send({success:false,error:'album_changed'},'application/json',409);
+      assert.ok(data.keep.every(k=>current.includes(k))&&new Set(data.keep).size===data.keep.length);
+      for(const id of current)if(!data.keep.includes(id))media.delete(id);
+      photos=data.keep.map(k=>photos.find(p=>p.id===k));
       return send({success:true});
     }
     if(path==='/photo'&&req.method==='DELETE'){
-      if(id==='b'&&!failedDelete){failedDelete=true;return send({success:false})}
       assert.ok(media.delete(id),'duplicate deletion');
       photos=photos.filter(p=>p.id!==id);return send({success:true});
     }

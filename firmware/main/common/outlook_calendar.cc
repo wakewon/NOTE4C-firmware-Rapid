@@ -587,6 +587,7 @@ void AppendToPlanner(const Events& events, int offset, std::vector<planner::Task
     for (const auto& e : events) {
         planner::Task task{++id, e.start, e.minute, e.title, false, 0, e.end, e.end_minute};
         task.event_key = e.key;
+        task.event_version = e.etag;
         if (e.mirror) task.delivery = planner::Delivery::Create;
         task.done = e.done;
         task.completed_date = e.completed_date;

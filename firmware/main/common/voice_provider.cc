@@ -31,6 +31,7 @@ bool Fail(std::string& error, const char* message) {
 
 struct ResponseType {
     const char* expected;
+    bool accept_binary;
     bool received = false;
     bool matches = false;
 };
@@ -42,20 +43,23 @@ esp_err_t OnHeader(esp_http_client_event_t* event) {
     const View value(event->header_value);
     auto media = value.substr(0, value.find(';'));
     while (!media.empty() && (media.back() == ' ' || media.back() == '\t')) media.remove_suffix(1);
-    type.matches = !type.received && media.size() == strlen(type.expected) &&
-                   strncasecmp(media.data(), type.expected, media.size()) == 0;
+    const auto is = [&](View mime) {
+        return media.size() == mime.size() && strncasecmp(media.data(), mime.data(), media.size()) == 0;
+    };
+    type.matches = !type.received && (is(type.expected) || (type.accept_binary && is("application/octet-stream")));
     type.received = true;
     return ESP_OK;
 }
 
 bool Post(const std::string& url, const std::string& key, const std::string& content_type,
           std::initializer_list<View> parts, const char* expected, size_t limit, std::string& result,
-          std::string& error) {
-    ResponseType type{expected};
+          std::string& error, bool accept_binary = false, SpeechAttempt* attempt = nullptr) {
+    ResponseType type{expected, accept_binary};
     esp_http_client_config_t cfg{};
     cfg.url = url.c_str();
     cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = kTransferMs;
+    const int timeout_ms = attempt ? attempt->timeout_ms : kTransferMs;
+    cfg.timeout_ms = timeout_ms;
     cfg.disable_auto_redirect = true;
     cfg.max_authorization_retries = -1;
     cfg.event_handler = OnHeader;
@@ -72,29 +76,34 @@ bool Post(const std::string& url, const std::string& key, const std::string& con
          esp_http_client_set_header(raw, "Authorization", ("Bearer " + key).c_str()) != ESP_OK))
         return Fail(error, "无法准备网络请求");
 
-    const int64_t deadline = esp_timer_get_time() + int64_t(kTransferMs) * 1000;
+    const int64_t deadline = esp_timer_get_time() + int64_t(timeout_ms) * 1000;
     auto time_left = [&]() {
         const auto remaining = (deadline - esp_timer_get_time()) / 1000;
         return remaining > 0 && esp_http_client_set_timeout_ms(raw, static_cast<int>(remaining)) == ESP_OK;
     };
+    const auto transient = [&](const char* message) {
+        if (attempt) attempt->retryable = true;
+        return Fail(error, message);
+    };
     size_t length = 0;
     for (auto part : parts) length += part.size();
     if (esp_http_client_open(raw, int(length)) != ESP_OK)
-        return Fail(error, "无法连接服务，请检查网络和系统时间");
+        return transient("无法连接服务，请检查网络和系统时间");
     for (auto part : parts) {
         while (!part.empty()) {
-            if (!time_left()) return Fail(error, "语音服务请求超时");
+            if (!time_left()) return transient("语音服务请求超时");
             const int written =
                 esp_http_client_write(raw, part.data(), int(std::min<size_t>(part.size(), 4096)));
-            if (written <= 0) return Fail(error, "发送语音请求失败");
+            if (written <= 0) return transient("发送语音请求失败");
             part.remove_prefix(written);
         }
     }
-    if (!time_left()) return Fail(error, "语音服务请求超时");
+    if (!time_left()) return transient("语音服务请求超时");
     const auto declared = esp_http_client_fetch_headers(raw);
-    if (declared < 0) return Fail(error, "服务未及时返回响应");
+    if (declared < 0) return transient("服务未及时返回响应");
     const int status = esp_http_client_get_status_code(raw);
     if (status != 200) {
+        if (attempt) attempt->retryable = status == 408 || status == 500 || status == 502 || status == 503 || status == 504;
         error = "服务返回 HTTP " + std::to_string(status);
         return false;
     }
@@ -104,16 +113,16 @@ bool Post(const std::string& url, const std::string& key, const std::string& con
 
     char chunk[1024];
     for (;;) {
-        if (!time_left()) return Fail(error, "语音服务请求超时");
+        if (!time_left()) return transient("语音服务请求超时");
         const int count = esp_http_client_read(raw, chunk, sizeof(chunk));
-        if (count < 0) return Fail(error, "读取服务响应失败");
+        if (count < 0) return transient("读取服务响应失败");
         if (!count) break;
         if (size_t(count) > limit - result.size()) return Fail(error, "服务响应超过上限");
         result.append(chunk, size_t(count));
     }
     if (result.empty() || !esp_http_client_is_complete_data_received(raw) ||
         (declared > 0 && static_cast<size_t>(declared) != result.size()))
-        return Fail(error, "服务响应不完整");
+        return transient("服务响应不完整");
     return true;
 }
 bool Configured(const ProviderConfig& cfg, const std::string& key, std::string& error) {
@@ -140,6 +149,7 @@ constexpr char kSystemPrompt[] =
     "其二，说文末列出的当日未完成事项已经做完（如“买菜做完了”“把开会勾掉”）。"
     "只有明确表示完成、且每一项都唯一对应列表中的一个编号时，"
     "返回{\"status\":\"done\",\"done\":[编号]}，编号为整数。"
+    "对已有事项的删除和恢复由设备处理，含糊或混合的操作返回clarify。明确要提醒以后删除文件等仍是新增待办。"
     "一条录音不能既新增又完成。有任何一项含糊、日程无日期、不足以确定区间、超过四项、"
     "要求周期重复、对应不到唯一编号或没有事项时，只返回{\"status\":\"clarify\"}，不得擅自补全或省略。";
 
@@ -167,9 +177,7 @@ bool Transcribe(const ProviderConfig& cfg, const uint8_t* wav, size_t wav_size, 
     char boundary[36];
     snprintf(boundary, sizeof(boundary), "NOTE4C-%08lx%08lx%08lx", (unsigned long)esp_random(),
              (unsigned long)esp_random(), (unsigned long)esp_random());
-    const std::string prefix = std::string("--") + boundary +
-                               "\r\nContent-Disposition: form-data; name=\"file\"; "
-                               "filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+    const std::string prefix = contract::TranscriptionPrefix(cfg, boundary);
     const std::string suffix = std::string("\r\n--") + boundary + "--\r\n";
     std::string response;
     if (!Post(cfg.Endpoint(VoiceApi::Transcribe), cfg.audio_key,
@@ -226,14 +234,15 @@ bool ExtractIntent(const ProviderConfig& cfg, const std::string& transcript, int
 }
 
 bool Synthesize(const ProviderConfig& cfg, const std::string& text, std::vector<int16_t>& pcm16k,
-                std::string& error) try {
+                std::string& error, SpeechAttempt* attempt) try {
+    if (attempt) attempt->retryable = false;
     pcm16k.clear();
     if (!Configured(cfg, cfg.SpeechKey(), error) || cfg.Endpoint(VoiceApi::Speech).empty()) return false;
     if (!contract::ValidText(text, 720)) return Fail(error, "朗读文本为空或过长");
-    const std::string request = "{\"format\":\"pcm\",\"text\":" + contract::JsonString(text) + "}";
+    const std::string request = contract::SpeechRequest(cfg, text);
     std::string pcm;
     if (!Post(cfg.Endpoint(VoiceApi::Speech), cfg.SpeechKey(), "application/json", {request},
-              "audio/pcm", kPcmLimit, pcm, error))
+              "audio/pcm", kPcmLimit, pcm, error, cfg.openai_tts, attempt))
         return false;
     if (pcm.size() < 4 || pcm.size() % 2) return Fail(error, "服务返回的语音数据无效");
     pcm16k.reserve(pcm.size() / 3);

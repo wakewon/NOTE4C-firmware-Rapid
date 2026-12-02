@@ -140,6 +140,7 @@ private:
     static esp_err_t PhotosHandler(httpd_req_t* req);
     static esp_err_t PhotoHandler(httpd_req_t* req);
     static esp_err_t PhotoMetaHandler(httpd_req_t* req);
+    static esp_err_t PhotoLayoutHandler(httpd_req_t* req);
     static esp_err_t PhotoMoveHandler(httpd_req_t* req);
     static esp_err_t PhotoShowHandler(httpd_req_t* req);
     

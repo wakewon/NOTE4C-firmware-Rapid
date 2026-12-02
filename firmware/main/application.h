@@ -68,7 +68,10 @@ public:
     // something visible changed -- refreshes the page with the fast path.
     void UpdateStatusBarForUi(bool request_refresh = true);
     void OnSntpSynchronized();
-    bool RequestVoiceConnection();
+    void NoticeVoiceNetworkWork() { voice_network_work_.store(true); }
+    bool RequestVoiceConnection(int timeout_ms = 30000);
+    enum class VoiceConnection { Ready, Unavailable, Timeout };
+    VoiceConnection WaitForVoiceConnection(bool local_service, int timeout_ms);  // Voice workers only.
 
     // Cross-task request surface. Every one of these may be called from an
     // HTTP handler, a network event task or the button task; each only
@@ -117,6 +120,7 @@ private:
 
     std::atomic<DeviceState> state_{kDeviceStateUnknown};
     std::atomic<bool> wifi_connected_{false};
+    std::atomic<bool> voice_network_work_{false};
     std::atomic<WifiPolicy> wifi_policy_{WifiPolicy::Off};
     bool WifiEnabled() const { return wifi_policy_.load() != WifiPolicy::Off; }
     bool KeepWifiOn() const { return wifi_policy_.load() == WifiPolicy::Always && !battery_critical_ && !quiet_recovery_; }
@@ -238,7 +242,7 @@ private:
     void EnsureNetworkInitialized();
     void ApplyPendingWifiDisableRequest();
     void DisableWifiAndPersist(const char* reason);
-    void StartInteractiveWifiAttempt();
+    void StartInteractiveWifiAttempt(int64_t deadline_us = 0);
     void RequestOutlookSync(bool audit = false);
     void StartScheduledNetworkSync();
     void CheckScheduledJobsOnConnection();

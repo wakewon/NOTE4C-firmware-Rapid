@@ -52,7 +52,8 @@ inline bool PurgeAllowed(const planner::Task& t, int today) {
 }
 inline bool OfficialScope(uint32_t scope) { return scope < 0x40000000u; }
 inline bool DeferredMigration(const planner::Task& t) {
-    return t.done && !push_completed && !t.cloud_id && t.delivery == planner::Delivery::Create;
+    return t.done && !push_completed && !t.cloud_id && t.delivery == planner::Delivery::Create &&
+           !(t.changes & planner::kDoneChanged);
 }
 inline bool Visible(const planner::Task& t) {
     return (t.delivery == planner::Delivery::Local && t.calendar == planner::CalendarLink::None) ||

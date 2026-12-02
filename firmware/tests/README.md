@@ -84,8 +84,16 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
 /tmp/note4c_cue_test
 ```
 
-These check the soft 120 ms recording cues, smooth boundaries, peak level,
-note order and silence between the two motifs in the 340 ms reminder.
+These cover all 16 combinations of calendar and to-do sound settings, the soft
+120 ms recording cues, peak level, note order and silence between the two
+motifs in the 340 ms reminder.
+
+On the board, record once with only calendar sounds enabled, then once with
+only to-do sounds enabled. Check for an ascending pair at the start, a
+descending pair on release, and one LED pulse at each boundary. Repeat with
+both categories set to Silent or Off and check for the two LED pulses alone.
+Verify the first note after the amplifier has been idle. A 120 ms cue can
+finish while the amplifier is still starting even when every I2S write succeeds.
 
 # Wi-Fi provisioning regression checks
 
@@ -176,7 +184,21 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
   main/common/voice_contract.cc main/common/planner.cc /tmp/note4c_store_cjson.o \
   -o /tmp/note4c_voice_contract_test
 /tmp/note4c_voice_contract_test
+
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I tests/host_storage -I main -I managed_components/espressif__cjson/cJSON tests/voice_settings_test.cc \
+  main/common/voice_settings.cc main/common/voice_contract.cc main/common/planner.cc /tmp/note4c_store_cjson.o \
+  -o /tmp/note4c_voice_settings_test
+/tmp/note4c_voice_settings_test
+
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I tests/host_http -I tests/host_storage -I tests/stubs -I main -I managed_components/espressif__cjson/cJSON \
+  tests/voice_http_test.cc main/common/voice_provider.cc main/common/voice_contract.cc \
+  main/common/planner.cc main/common/time_zone.cc /tmp/note4c_store_cjson.o -o /tmp/note4c_voice_http_test
+/tmp/note4c_voice_http_test
 ```
+
+The NVS test reads versions 1 through 4 and checks that endpoints, key associations and cache hours survive the upgrade. It also round-trips mixed protocols and rejects truncated settings.
 
 The contract tests check the completion envelope, UTF-8, JSON types and duplicate
 keys, interval boundaries, all-or-nothing batch parsing, civil dates and times,
@@ -247,7 +269,7 @@ c++ -std=c++20 -pthread -I main -I tests/stubs tests/management_session_test.cc 
 
 ## Gallery web management
 
-Run `CHROME=/path/to/chrome node firmware/tests/gallery_web_test.mjs` from the repository root with Node 20 or newer. The test launches an isolated browser profile, serves the embedded page and shared management client on loopback, and uses disposable photos. To test another browser, run the script with `--serve` and open the printed URL. The suite checks preview conversion for both formats, saving and ordering, selection across refreshes, partial deletion and retry, and slideshow settings.
+Run `CHROME=/path/to/chrome node firmware/tests/gallery_web_test.mjs` from the repository root with Node 20 or newer. The test launches an isolated browser profile, serves the embedded page and shared management client on loopback, and uses disposable photos. To test another browser, run the script with `--serve` and open the printed URL. The suite checks preview conversion for both formats, draft group moves, undo, stale snapshots, batch deletion, retries, slideshow settings, voice protocol selection and ending management from the home page.
 
 ## Interrupted writes, HTTP reads and Wi-Fi profile recovery
 

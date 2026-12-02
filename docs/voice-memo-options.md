@@ -1,8 +1,8 @@
 # 设备语音与可选的电脑中转
 
-NOTE4C 支持按住 BOOT 录入事项，联网后设备可直连语音服务商。到期提醒优先播放由事项文字合成的缓存，平时无需打开电脑。首次使用请看 [设备配置、操作与接口格式](deepseek-voice-memos.md)。
+按住 BOOT 开始录音，设备会同时连接 Wi-Fi，松手后直接向配置的服务商提交语音。到期播报先用本机缓存，缺少缓存时现场联网合成，服务不可用时响机内提示音。[设备配置、操作与接口格式](deepseek-voice-memos.md)
 
-板载 ES8311 以 16 kHz 单声道录制 16 位 PCM。30 秒的 WAV 约为 960 KB，和相册共用 8 MiB 的文件分区。ESP32-S3 有 8 MiB PSRAM；通用语音识别和大模型推理交给配置的服务执行。[板级音频配置](../firmware/main/boards/zectrix-s3-epaper-4.2/config.h) · [分区表](../firmware/partitions/v2/16m.csv)
+板载 ES8311 以 16 kHz 单声道录制 16 位 PCM。30 秒录音约占 960 KB，录音和连续录入的短队列使用设备的 8 MiB PSRAM，转写完成即释放音频。提前下载的提醒语音和相册共用 8 MiB 文件分区。[板级音频配置](../firmware/main/boards/zectrix-s3-epaper-4.2/config.h) · [分区表](../firmware/partitions/v2/16m.csv)
 
 ## 在 Mac 或 Windows 运行中转
 

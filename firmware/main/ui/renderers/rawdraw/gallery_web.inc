@@ -13,11 +13,8 @@ button:enabled:hover,.tabs a:hover{border-color:#766552;background:#ede7db}
 button.primary{background:#9d3028;color:white;border-color:#9d3028;font-weight:650}
 button.primary:enabled:hover{background:#7d241f}button.danger{color:#922e26}
 button:disabled,select:disabled{opacity:.5;cursor:default}:focus-visible{outline:3px solid #a7332b;outline-offset:2px}
-.tabs{display:flex;gap:4px;border-bottom:1px solid #b5a99a;margin-bottom:18px}
-.tabs a{padding:10px 12px;border:1px solid transparent;border-bottom:0;border-radius:4px 4px 0 0;text-decoration:none;color:inherit;font-weight:600}
-.tabs a[aria-current=page]{color:white;background:#29251f}
 .toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin:0 0 12px}
-.toolbar h2{display:flex;align-items:baseline;gap:10px}.count{font:500 14px/1.4 system-ui,sans-serif;color:#655c51}
+.album-tools{margin:16px 0;padding:clamp(14px,2.5vw,20px);background:#fffdf8;border:1px solid #d2cabd}.album-tools .toolbar{margin:0}.album-tools .selection{margin:14px 0 0;border-top:1px solid #d2cabd;padding:12px 0 0}.toolbar h2{display:flex;align-items:baseline;gap:10px}.count{font:500 14px/1.4 system-ui,sans-serif;color:#655c51}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
 .tile{display:block;width:100%;text-align:left;padding:0;position:relative;overflow:hidden;border:1px solid #c3b7a8;border-radius:5px}
 .tile[aria-pressed=true]{box-shadow:inset 0 0 0 2px #9d3028;border-color:#9d3028}
@@ -26,7 +23,10 @@ button:disabled,select:disabled{opacity:.5;cursor:default}:focus-visible{outline
 .frame{position:relative;display:grid;place-items:center;aspect-ratio:4/3;background:#e9e4da;color:#61584c;text-align:center;overflow:hidden}
 .frame canvas{display:block;width:100%;height:auto}.frame small{position:absolute;padding:8px}
 .caption{display:block;padding:8px 11px 10px}.caption strong,.caption small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.selection{background:#eee6d9;padding:10px 12px;border-radius:4px;margin-bottom:12px}
+.grip{display:none;position:absolute;top:4px;left:4px;z-index:1;align-items:center;justify-content:center;width:44px;height:44px;background:#fffdf8;color:#302c25;border:1px solid #b5aa99;border-radius:4px;font-size:24px;line-height:1;cursor:grab;touch-action:none;user-select:none}
+.tile[aria-pressed] .grip{display:flex}.tile.drop{outline:3px solid #9d3028;outline-offset:1px}.tile.dragging{opacity:.6}
+#settings{max-width:720px}
+.selection .hint{margin:0 0 10px}
 .note{overflow-wrap:anywhere;color:#87322a;font-size:14px}.note:not(:empty){margin-block:10px}
 .box{padding:clamp(14px,3vw,22px);border:1px solid #c6bcaf;background:#fffdf8;border-radius:5px}
 .box+.box{margin-top:16px}.empty{text-align:center;padding:38px 16px}.empty a,#viewSaved{display:inline-flex;align-items:center;min-height:42px;color:#902d25;text-underline-offset:3px}
@@ -41,17 +41,17 @@ dialog{width:min(560px,calc(100% - 24px));max-height:90vh;max-height:90dvh;overf
 dialog::backdrop{background:#201c16aa}dialog .frame{max-width:310px;margin:0 auto 15px}dialog form{margin:0}dialog .actions{margin-top:12px}
 .divider{border-top:1px solid #cec4b6;margin-top:16px;padding-top:12px}
 @media(max-width:660px){.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.upload{grid-template-columns:minmax(0,1fr);gap:14px}}
-@media(max-width:380px){.tabs a{padding:10px 8px}.toolbar{gap:6px}.toolbar button{padding-inline:10px}.fields{grid-template-columns:1fr}}
+@media(max-width:380px){.toolbar{gap:6px}.toolbar button{padding-inline:10px}.fields{grid-template-columns:1fr}}
 )HTML"
 #include "management_nav_css.inc"
 R"HTML(</style></head><body><main>
 <header class="manage-header"><a class="manage-home" href="/">设备管理</a><h1>相册管理</h1></header>
 <nav class="tabs" aria-label="相册导航"><a href="#album">设备相册</a><a href="#upload">上传图片</a><a href="#settings">轮播设置</a></nav>
 <div class="box" id="ended" role="status" hidden></div>
-<section id="album">
-<div class="toolbar"><h2>照片 <span class="count" id="count"></span></h2><div class="actions"><button id="reload">刷新</button><button id="choose" disabled>选择</button></div></div>
-<div class="selection" id="selection" hidden><div class="actions"><span id="selectedCount" role="status"></span><button id="all">全选</button><button class="danger" id="batch">删除所选</button></div></div>
-<div class="note" id="albumNote" role="status"></div>
+<section id="album"><div class="album-tools">
+<div class="toolbar"><h2>照片 <span class="count" id="count"></span></h2><div class="actions"><button id="reload">刷新</button><button id="choose" aria-expanded="false" disabled>编辑相册</button></div></div>
+<div class="selection" id="selection" hidden><p class="hint">拖动照片左上角的手柄调整轮播顺序，也可选中多张一起移动。</p><div class="actions"><span id="selectedCount" role="status"></span><button id="all">全选</button><button id="earlier">前移</button><button id="later">后移</button><button class="danger" id="batch">移除所选</button></div><div class="action-row"><button class="primary" id="apply">应用到设备</button><button id="undo">撤销上一步</button><span class="hint" id="changes" role="status"></span></div></div>
+<div class="note" id="albumNote" role="status"></div></div>
 <div class="box empty" id="empty" hidden><h3>相册还是空的</h3><a href="#upload">上传第一张图片</a></div>
 <div class="grid" id="photos"></div></section>
 <section id="upload" hidden><div class="box upload">
@@ -60,11 +60,10 @@ R"HTML(</style></head><body><main>
 <label>屏幕配色<select id="format"><option value="bwry2bpp">四色 · 黑白红黄</option><option value="1bpp">黑白</option></select></label>
 <p class="hint" id="fit"></p><div class="action-row"><button class="primary" id="send" disabled>保存到设备</button></div>
 <div class="note" id="uploadNote" role="status"></div><a id="viewSaved" href="#album" hidden>查看设备相册</a></div></div></section>
-<section id="settings" hidden><div class="box"><h2>图片轮播</h2><p class="hint">设备显示相册大图时，按此间隔切换到下一张。</p>
+<section id="settings" hidden><div class="manage-card"><h2>图片轮播</h2><p class="hint">设备显示相册大图时，按此间隔切换到下一张。</p>
 <label class="rotate">切换间隔<select id="interval" disabled><option value="0">关闭轮播</option><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option></select></label>
 <div class="actions"><button class="primary" id="saveInterval" disabled>保存设置</button><button id="retrySettings" hidden>重新读取</button></div><div class="note" id="settingsNote" role="status"></div></div>
-<div class="box"><h2>结束网页管理</h2><p class="hint">下次连接时，请在设备上重新打开网页管理。</p>
-<div class="action-row"><button id="stop">关闭网页管理</button><button id="sleep">关闭并休眠</button></div><div class="note" id="endNote" role="status"></div></div></section>
+</section>
 </main>
 <dialog id="detail" aria-labelledby="detailTitle"><div class="toolbar"><h2 id="detailTitle">照片详情</h2><button id="close" autofocus>关闭</button></div>
 <div class="frame"><small id="bigHint">正在读取预览…</small><canvas id="big" aria-label="设备保存的照片" role="img" width="400" height="300" hidden></canvas></div>
@@ -72,7 +71,6 @@ R"HTML(</style></head><body><main>
 <label class="wide">说明<textarea name="body" rows="2"></textarea></label></div>
 <div class="actions"><button class="primary" id="saveMeta">保存资料</button></div></form>
 <div class="note" id="detailNote" role="status"></div>
-<div class="divider"><h3>轮播顺序 <span class="count" id="position"></span></h3><div class="actions"><button id="up">前移</button><button id="down">后移</button></div></div>
 <div class="divider actions"><button id="show">在设备上展示</button><button class="danger" id="remove">删除照片</button></div></dialog>
 <script id="bwryCore">
 )HTML"

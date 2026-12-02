@@ -1,4 +1,5 @@
 #include "common/recording_cue.h"
+#include "common/reminders.h"
 
 #include <array>
 #include <cassert>
@@ -20,6 +21,15 @@ double Energy(bool start, unsigned hz, size_t begin, size_t end) {
 }
 
 int main(int argc, char** argv) {
+    using reminder::Sound;
+    constexpr Sound modes[] = {Sound::Voice, Sound::Chime, Sound::Silent, Sound::Off};
+    for (auto todo : modes) {
+        for (auto calendar : modes) {
+            const bool both_muted = (todo == Sound::Silent || todo == Sound::Off) &&
+                                    (calendar == Sound::Silent || calendar == Sound::Off);
+            assert(reminder::SharedCuesEnabled(todo, calendar) == !both_muted);
+        }
+    }
     assert(voice::cue::AlertSample(0) == 0);
     assert(voice::cue::AlertSample(voice::cue::kAlertSamples - 1) == 0);
     for (size_t i = voice::cue::kSamples; i < voice::cue::kSamples + voice::cue::kAlertGap; ++i)

@@ -4,36 +4,49 @@ const $=id=>document.getElementById(id);
 const panels=['album','upload','settings'];
 const fields={title:63,date:23,location:63,body:255};
 const selected=new Set(), images=new Map();
-let photos=[], listed=false, loading=false, selecting=false, active=null;
+let photos=[], listed=false, loading=false, draft=null, active=null;
 let busy=false, ended=false, listVersion=0, savedInterval=null, readingSettings=false;
+let historySteps=[], drag=null, ignoreClickUntil=0;
+const albumIds=()=>photos.map(photo=>photo.id);
+const changed=()=>draft!==null && !sameOrder(draft,albumIds());
+const sameOrder=(a,b)=>a.length===b.length&&a.every((id,i)=>id===b[i]);
 let converted=null, previewVersion=0;
 
 function controls() {
   $('reload').disabled=busy||loading;
-  $('choose').disabled=busy||loading||!photos.length;
-  $('choose').textContent=selecting?'取消选择':'选择';
-  $('selection').hidden=!selecting;
-  $('selectedCount').textContent='已选 '+selected.size+' 张';
-  $('all').textContent=selected.size===photos.length?'取消全选':'全选';
-  $('all').disabled=busy||loading;
-  $('batch').disabled=busy||loading||!selected.size;
+  $('choose').disabled=busy||loading||(!photos.length&&!draft);
+  $('choose').textContent=draft?'退出编辑':'编辑相册';
+  $('choose').setAttribute('aria-expanded',String(!!draft));
+  $('selection').hidden=!draft;
+  if(draft){
+    $('selectedCount').textContent='已选 '+selected.size+' 张';
+    $('all').textContent=selected.size===draft.length&&draft.length?'取消全选':'全选';
+    $('all').disabled=busy||!draft.length;
+    $('batch').disabled=busy||!selected.size;
+    $('earlier').disabled=busy||!canMove(-1);
+    $('later').disabled=busy||!canMove(1);
+    $('apply').disabled=busy||!changed();
+    $('undo').disabled=busy||!historySteps.length;
+    const removed=photos.length-draft.length;
+    $('changes').textContent=removed?'待删除 '+removed+' 张':changed()?'顺序尚未应用':'';
+  }
   $('send').disabled=busy||!converted;
-  for(const id of ['file','format','stop','sleep','close','show','remove','retrySettings']) $(id).disabled=busy;
+  for(const id of ['file','format','close','show','remove','retrySettings']) $(id).disabled=busy;
   $('interval').disabled=busy||savedInterval===null;
   $('saveInterval').disabled=busy||savedInterval===null||Number($('interval').value)===savedInterval;
   for(const tile of $('photos').children)tile.disabled=busy||loading;
   for(const name of Object.keys(fields)) $('meta').elements[name].disabled=busy;
   $('saveMeta').disabled=busy||!dirty();
-  const index=photos.indexOf(active);
-  $('position').textContent=index<0?'':(index+1)+' / '+photos.length;
-  $('up').disabled=busy||index<=0;
-  $('down').disabled=busy||index<0||index>=photos.length-1;
+
 }
 function dirty() {
   return active && Object.keys(fields).some(name=>$('meta').elements[name].value!==(active[name]||''));
 }
 function route() {
   const hash=location.hash.slice(1), view=panels.includes(hash)?hash:'album';
+  if(view!=='album' && draft){
+    if(busy || !leaveEdit()) {history.replaceState(null,'','#album');return}
+  }
   for(const id of panels) {
     $(id).hidden=ended||view!==id;
     const link=document.querySelector('.tabs a[href="#'+id+'"]');
@@ -56,6 +69,8 @@ async function write(url,options) {
     data=await response.json();
   } catch(error) {throw Error('未收到设备回执，请先核对设备上的结果。')}
   if(!response.ok||!data.success) {
+    if(response.status===409 && data.error==='album_changed')throw Error('设备相册已由其他操作更改。请点「刷新」载入最新顺序后再编辑。');
+    if(url==='/photos/layout')throw Error('设备暂未确认更改。可重试「应用到设备」，或刷新核对。');
     if(data.error==='not_found')throw Error('这张照片已移除，请刷新相册。');
     if(url.startsWith('/upload')) throw Error('设备未能保存图片，请检查相册容量和剩余空间。');
     throw Error('设备未能完成操作，请刷新后重试。');
@@ -82,7 +97,7 @@ async function loadAlbum(fresh=false) {
     const ids=new Set(photos.map(p=>p.id));
     for(const id of selected) if(!ids.has(id))selected.delete(id);
     for(const id of images.keys()) if(fresh||!ids.has(id))images.delete(id);
-    selecting=selecting&&photos.length>0;
+
     renderAlbum();$('albumNote').textContent='';return true;
   } catch(e) {if(version===listVersion)$('albumNote').textContent='相册读取失败，请点「刷新」重试。'}
   finally {if(version===listVersion){loading=false;controls()}}
@@ -138,17 +153,17 @@ function renderAlbum() {
   if(observer)observer.disconnect();
   visibleTiles.clear();
   $('photos').replaceChildren();
-  $('empty').hidden=!!photos.length;
+  $('empty').hidden=!!photos.length||!!draft;
   $('count').textContent=photos.length+' 张';
-  for(const p of photos) {
+  for(const p of draft?draft.map(id=>photos.find(photo=>photo.id===id)):photos) {
     const tile=document.createElement('button');
     tile.className='tile';tile.dataset.id=p.id;
-    tile.innerHTML='<span class="frame" aria-hidden="true"><small>正在读取预览…</small></span><span class="caption"><strong></strong><small></small></span>';
+    tile.innerHTML='<span class="grip" aria-hidden="true" title="拖动调整顺序">⠿</span><span class="frame" aria-hidden="true"><small>正在读取预览…</small></span><span class="caption"><strong></strong><small></small></span>';
     tile.querySelector('strong').textContent=p.title||'未命名照片';
     tile.querySelector('.caption small').textContent=[p.date,p.location].filter(Boolean).join(' · ');
     tile.onclick=()=>{
-      if(busy||loading)return;
-      if(!selecting){openDetail(p);return}
+      if(busy||loading||performance.now()<ignoreClickUntil)return;
+      if(!draft){openDetail(p);return}
       if(selected.has(p.id))selected.delete(p.id);else selected.add(p.id);
       updateSelection();
     };
@@ -160,18 +175,96 @@ function renderAlbum() {
 }
 function updateSelection() {
   for(const tile of $('photos').children) {
-    if(selecting) tile.setAttribute('aria-pressed',String(selected.has(tile.dataset.id)));
+    if(draft) tile.setAttribute('aria-pressed',String(selected.has(tile.dataset.id)));
     else tile.removeAttribute('aria-pressed');
   }
   controls();
 }
-$('choose').onclick=()=>{selecting=!selecting;selected.clear();updateSelection()};
+function finishEdit(){
+  draft=null;historySteps=[];selected.clear();renderAlbum();
+}
+function leaveEdit(){
+  if(changed()&&!confirm('放弃尚未应用的相册更改？'))return false;
+  finishEdit();return true;
+}
+$('choose').onclick=()=>{
+  if(draft){leaveEdit();return}
+  draft=albumIds();selected.clear();historySteps=[];$('albumNote').textContent='';renderAlbum();
+};
 $('all').onclick=()=>{
-  const all=selected.size===photos.length;
-  selected.clear();if(!all)for(const p of photos)selected.add(p.id);
+  const all=selected.size===draft.length;
+  selected.clear();if(!all)for(const id of draft)selected.add(id);
   updateSelection();
 };
-$('reload').onclick=()=>loadAlbum(true);
+$('reload').onclick=()=>{if(!draft||leaveEdit())loadAlbum(true)};
+function stage(next){
+  if(sameOrder(next,draft))return;
+  historySteps.push(draft);draft=next;selected.forEach(id=>{if(!next.includes(id))selected.delete(id)});
+  $('albumNote').textContent='';renderAlbum();
+}
+$('undo').onclick=()=>{draft=historySteps.pop();selected.clear();renderAlbum()};
+function canMove(step) {
+  return draft.some((id,i)=>selected.has(id)&&draft[i+step]&&!selected.has(draft[i+step]));
+}
+function moveSelected(step){
+  const next=draft.slice();
+  for(let i=step<0?1:next.length-2; i>=0&&i<next.length;i-=step){
+    if(selected.has(next[i])&&next[i+step]&&!selected.has(next[i+step]))
+      [next[i],next[i+step]]=[next[i+step],next[i]];
+  }
+  stage(next);
+}
+$('earlier').onclick=()=>moveSelected(-1);$('later').onclick=()=>moveSelected(1);
+$('batch').onclick=()=>stage(draft.filter(id=>!selected.has(id)));
+$('apply').onclick=()=>{
+  if(!changed())return;
+  const removed=photos.length-draft.length;
+  if(removed&&!confirm('应用本次更改，并从设备永久删除 '+removed+' 张照片？'))return;
+  action('albumNote',async()=>{
+    await write('/photos/layout',jsonPost({base:albumIds(),keep:draft}));
+    photos=draft.map(id=>photos.find(p=>p.id===id));
+    for(const id of images.keys())if(!draft.includes(id))images.delete(id);
+    finishEdit();manageSaved($('albumNote'),'相册更改已应用');
+  });
+};
+const grid=$('photos');
+function hoverDrop(x,y){
+  const target=document.elementFromPoint(x,y)?.closest('.tile');
+  grid.querySelector('.drop')?.classList.remove('drop');
+  drag.target=target&&grid.contains(target)&&!drag.group.includes(target.dataset.id)?target:null;
+  drag.target?.classList.add('drop');
+}
+function autoScroll(){
+  if(!drag)return;
+  const speed=drag.y<68?-10:drag.y>innerHeight-68?10:0;
+  if(speed){window.scrollBy(0,speed);hoverDrop(drag.x,drag.y)}
+  drag.frame=requestAnimationFrame(autoScroll);
+}
+grid.onpointerdown=e=>{
+  if(!draft||busy||drag||e.button!==0||!e.target.closest('.grip'))return;
+  const tile=e.target.closest('.tile'),id=tile.dataset.id;
+  drag={pointer:e.pointerId,group:selected.has(id)?draft.filter(id=>selected.has(id)):[id],id,x:e.clientX,y:e.clientY,target:null};
+  grid.setPointerCapture(e.pointerId);tile.classList.add('dragging');e.preventDefault();
+};
+grid.onpointermove=e=>{
+  if(!drag||drag.pointer!==e.pointerId)return;
+  drag.x=e.clientX;drag.y=e.clientY;hoverDrop(drag.x,drag.y);
+  if(!drag.frame)drag.frame=requestAnimationFrame(autoScroll);
+};
+function endDrag(e){
+  if(!drag||e.pointerId!==drag.pointer)return;
+  if(e.type==='pointerup')hoverDrop(e.clientX,e.clientY);
+  const {id,group,target,frame}=drag;drag=null;cancelAnimationFrame(frame);
+  grid.querySelector('.dragging')?.classList.remove('dragging');target?.classList.remove('drop');
+  if(grid.hasPointerCapture(e.pointerId))grid.releasePointerCapture(e.pointerId);
+  ignoreClickUntil=performance.now()+160;
+  if(e.type!=='pointerup'||!target)return;
+  const dest=target.dataset.id,next=draft.filter(item=>!group.includes(item));
+  const index=next.indexOf(dest)+(draft.indexOf(dest)>draft.indexOf(id)?1:0);
+  next.splice(index,0,...group);stage(next);
+}
+grid.onpointerup=grid.onpointercancel=grid.onlostpointercapture=endDrag;
+window.addEventListener('beforeunload',e=>{if(changed()){e.preventDefault();e.returnValue=''}});
 function openDetail(p) {
   active=p;
   for(const name of Object.keys(fields))$('meta').elements[name].value=p[name]||'';
@@ -218,43 +311,15 @@ $('meta').onsubmit=e=>{
     } else $('albumNote').textContent='照片资料已保存，相册未能重新读取。请点「刷新」。';
   });
 };
-function move(delta) {
+$('remove').onclick=()=>{
+  if(!active||!confirm('从设备永久删除这张照片？'))return;
   action('detailNote',async()=>{
-    const index=photos.indexOf(active);
-    if(index<0||index+delta<0||index+delta>=photos.length)return;
-    const id=active.id, hasDraft=dirty();
-    await write('/photos/move',jsonPost({id,delta}));
-    photos.splice(index,1);photos.splice(index+delta,0,active);
-    renderAlbum();
-    if(!await loadAlbum()) {
-      $('detailNote').textContent='顺序已保存。返回相册后可点「刷新」核对。';return;
-    }
-    active=photos.find(p=>p.id===id);
-    if(!active){$('detail').close();$('albumNote').textContent='这张照片已从设备移除。';return}
-    if(!hasDraft)for(const name of Object.keys(fields))$('meta').elements[name].value=active[name]||'';
-    manageSaved($('detailNote'),'轮播顺序已保存');
+    const id=active.id;
+    await write('/photo?id='+encodeURIComponent(id),{method:'DELETE'});
+    photos=photos.filter(p=>p.id!==id);images.delete(id);$('detail').close();renderAlbum();
+    manageSaved($('albumNote'),'照片已删除');
   });
-}
-$('up').onclick=()=>move(-1);$('down').onclick=()=>move(1);
-function removePhotos(ids,single) {
-  if(!ids.length||!confirm('从设备永久删除'+(single?'这张照片':'所选的 '+ids.length+' 张照片')+'？'))return;
-  const note=single?'detailNote':'albumNote';
-  action(note,async()=>{
-    let removed=0;
-    for(const id of ids) {
-      try {await write('/photo?id='+encodeURIComponent(id),{method:'DELETE'})}
-      catch(e){throw Error((single?'':'已确认删除 '+removed+' 张，其余仍保留选中。')+e.message)}
-      photos=photos.filter(p=>p.id!==id);
-      selected.delete(id);images.delete(id);removed++;
-      if(!single)$('albumNote').textContent='已删除 '+removed+' / '+ids.length+' 张';
-    }
-    selecting=false;
-    if(single)$('detail').close();
-    manageSaved($('albumNote'),'已删除 '+removed+' 张照片');
-  }).finally(renderAlbum);
-}
-$('remove').onclick=()=>removePhotos([active.id],true);
-$('batch').onclick=()=>removePhotos([...selected],false);
+};
 function endSession(message) {
   ended=true;visibleTiles.clear();if(observer)observer.disconnect();
   if($('detail').open)$('detail').close();
@@ -312,14 +377,6 @@ $('saveInterval').onclick=()=>action('settingsNote',async()=>{
   await write('/settings',jsonPost({slideshow_interval:value}));
   savedInterval=value;manageSaved($('settingsNote'),value?'轮播间隔已设为 '+value+' 分钟':'轮播已关闭');
 });
-function stopService(sleep) {
-  if(!confirm(sleep?'关闭网页管理和 Wi-Fi，让设备休眠？':'结束本次网页管理？'))return;
-  action('endNote',async()=>{
-    await write('/settings',jsonPost(sleep?{service_enabled:false,wifi_enabled:false,sleep:true}:{service_enabled:false}));
-    endSession(sleep?'设备正在休眠':'网页管理已关闭');
-  });
-}
-$('stop').onclick=()=>stopService(false);$('sleep').onclick=()=>stopService(true);
 window.addEventListener('hashchange',route);
 prepareUpload();route();
 )JS"

@@ -44,22 +44,6 @@ void Put32(uint8_t* out, uint32_t n) {
     for (unsigned i = 0; i < 4; ++i) out[i] = n >> (8 * i);
 }
 
-std::array<uint8_t, 44> Header(uint32_t pcm_bytes) {
-    std::array<uint8_t, 44> h{};
-    memcpy(h.data(), "RIFF", 4);
-    Put32(h.data() + 4, pcm_bytes + 36);
-    memcpy(h.data() + 8, "WAVEfmt ", 8);
-    Put32(h.data() + 16, 16);
-    h[20] = h[22] = 1;
-    Put32(h.data() + 24, kRate);
-    Put32(h.data() + 28, kRate * 2);
-    h[32] = 2;
-    h[34] = 16;
-    memcpy(h.data() + 36, "data", 4);
-    Put32(h.data() + 40, pcm_bytes);
-    return h;
-}
-
 enum class FileState { Ready, Missing, Damaged, IoError };
 
 // A .vop starts with the original 16 kHz PCM WAV header, followed by the
@@ -164,7 +148,7 @@ FileState Inspect(FILE* file, bool packed, size_t& bytes, size_t& stored) {
     const uint32_t pcm = uint32_t(header[40]) | uint32_t(header[41]) << 8 |
                          uint32_t(header[42]) << 16 | uint32_t(header[43]) << 24;
     stored = size - header.size();
-    if (!pcm || pcm % 2 || pcm > kMaxPcmBytes || header != Header(pcm) ||
+    if (!pcm || pcm % 2 || pcm > kMaxPcmBytes || header != MakeWavHeader(pcm) ||
         (packed ? stored >= pcm : stored != pcm)) return FileState::Damaged;
     if (packed) {
         const size_t minimum = kPrefix + ((pcm / 2 + kFrame - 1) / kFrame) * kPacket;
@@ -276,6 +260,22 @@ size_t RecordingPcmLimit(size_t budget) {
     return (packets - 1) * kFrame * 2;
 }
 
+WavHeader MakeWavHeader(uint32_t pcm_bytes) {
+    WavHeader h{};
+    memcpy(h.data(), "RIFF", 4);
+    Put32(h.data() + 4, pcm_bytes + 36);
+    memcpy(h.data() + 8, "WAVEfmt ", 8);
+    Put32(h.data() + 16, 16);
+    h[20] = h[22] = 1;
+    Put32(h.data() + 24, kRate);
+    Put32(h.data() + 28, kRate * 2);
+    h[32] = 2;
+    h[34] = 16;
+    memcpy(h.data() + 36, "data", 4);
+    Put32(h.data() + 40, pcm_bytes);
+    return h;
+}
+
 void FreeBuffer::operator()(uint8_t* p) const { free(p); }
 Buffer Allocate(size_t bytes) {
 #ifdef ESP_PLATFORM
@@ -283,6 +283,19 @@ Buffer Allocate(size_t bytes) {
 #else
     return Buffer(static_cast<uint8_t*>(malloc(bytes)));
 #endif
+}
+
+void TrimBuffer(Buffer& buffer, size_t bytes) {
+    // A failed shrink keeps the original, valid WAV.
+#ifdef ESP_PLATFORM
+    auto* smaller = heap_caps_realloc(buffer.get(), bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    auto* smaller = realloc(buffer.get(), bytes);
+#endif
+    if (smaller) {
+        buffer.release();
+        buffer.reset(static_cast<uint8_t*>(smaller));
+    }
 }
 
 bool List(std::vector<Memo>& memos) {
@@ -309,7 +322,7 @@ bool SaveAudio(const Memo& memo, const uint8_t* pcm, size_t bytes, size_t raw_bu
     // representation if this identity is already on disk.
     bool existing_packed;
     if (OpenAudio(memo, existing_packed) || errno != ENOENT) return false;
-    const auto header = Header(bytes);
+    const auto header = MakeWavHeader(bytes);
     Buffer compressed;
     const size_t packed_size = Pack(pcm, bytes, compressed);
     if (packed_size) return Publish(Name(memo, "vop"), header.data(), header.size(), compressed.get(), packed_size);
@@ -325,7 +338,7 @@ bool LoadAudio(const Memo& memo, Buffer& wav, size_t& bytes) {
     if (Inspect(file.get(), packed, size, stored) != FileState::Ready) return false;
     auto data = Allocate(size);
     if (!data) return false;
-    const auto header = Header(size - 44);
+    const auto header = MakeWavHeader(size - 44);
     memcpy(data.get(), header.data(), header.size());
     if (packed) {
         auto input = Allocate(stored);

@@ -14,14 +14,27 @@ struct Response {
     bool complete = true;
     int redirects = 0;
     int64_t read_cost_us = 0;
+    std::string content_type;
 };
 inline Response response;
 inline int active_clients = 0;
 inline int64_t now_us = 0;
+inline int initial_timeout_ms = 0;
+inline int last_timeout_ms = 0;
 }  // namespace http_fixture
 
+enum { HTTP_METHOD_POST, HTTP_EVENT_ON_HEADER };
+struct esp_http_client_event_t {
+    int event_id;
+    const char* header_key;
+    const char* header_value;
+    void* user_data;
+};
+using http_handler_t = esp_err_t (*)(esp_http_client_event_t*);
 struct esp_http_client {
     size_t offset = 0;
+    http_handler_t handler = nullptr;
+    void* user_data = nullptr;
 };
 using esp_http_client_handle_t = esp_http_client*;
 struct esp_http_client_config_t {
@@ -29,10 +42,15 @@ struct esp_http_client_config_t {
     int timeout_ms;
     bool disable_auto_redirect;
     int (*crt_bundle_attach)(void*);
+    int method;
+    int max_authorization_retries;
+    http_handler_t event_handler;
+    void* user_data;
 };
-inline esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t*) {
+inline esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* cfg) {
     ++http_fixture::active_clients;
-    return new esp_http_client{};
+    http_fixture::initial_timeout_ms = cfg->timeout_ms;
+    return new esp_http_client{0, cfg->event_handler, cfg->user_data};
 }
 inline int esp_http_client_cleanup(esp_http_client_handle_t client) {
     delete client;
@@ -41,8 +59,18 @@ inline int esp_http_client_cleanup(esp_http_client_handle_t client) {
 }
 inline int esp_http_client_open(esp_http_client_handle_t, int) { return ESP_OK; }
 inline int esp_http_client_close(esp_http_client_handle_t) { return ESP_OK; }
-inline int esp_http_client_set_timeout_ms(esp_http_client_handle_t, int) { return ESP_OK; }
-inline int64_t esp_http_client_fetch_headers(esp_http_client_handle_t) {
+inline int esp_http_client_set_header(esp_http_client_handle_t, const char*, const char*) { return ESP_OK; }
+inline int esp_http_client_write(esp_http_client_handle_t, const char*, int length) { return length; }
+inline int esp_http_client_set_timeout_ms(esp_http_client_handle_t, int ms) {
+    http_fixture::last_timeout_ms = ms;
+    return ESP_OK;
+}
+inline int64_t esp_http_client_fetch_headers(esp_http_client_handle_t client) {
+    if (client->handler && !http_fixture::response.content_type.empty()) {
+        esp_http_client_event_t event{HTTP_EVENT_ON_HEADER, "Content-Type",
+                                      http_fixture::response.content_type.c_str(), client->user_data};
+        client->handler(&event);
+    }
     return http_fixture::response.declared;
 }
 inline int esp_http_client_get_status_code(esp_http_client_handle_t) {

@@ -246,6 +246,59 @@ void TestTranscriptAndWav() {
     assert(!voice::contract::ValidWav(wav, sizeof(wav)));
 }
 
+void TestNamedDelete() {
+    using namespace voice::contract;
+    std::string name;
+    planner::Task tea, flowers;
+    tea.title = "买茶";
+    flowers.title = "买茶花";
+    flowers.kind = planner::ItemKind::Calendar;
+    std::vector<planner::Task> rows{tea, flowers};
+    for (auto text : {"删除买茶", "请帮我把「买茶」删掉。", "将买茶移除！"}) {
+        assert(DeleteCommand(text, name) && name == tea.title);
+        assert(UniqueDeleteTarget(name, rows) == &rows.front());
+    }
+    assert(DeleteCommand("删除买", name) && !UniqueDeleteTarget(name, rows));
+    assert(DeleteCommand("删除所有待办", name) && name.empty());
+    assert(DeleteCommand("删除", name) && !UniqueDeleteTarget(name, rows));
+    assert(!DeleteCommand("明天提醒我删除旧照片", name));
+    assert(!DeleteCommand("不要删除买茶", name));
+    rows.push_back(tea);
+    assert(!UniqueDeleteTarget("买茶", rows));
+    rows.back().kind = planner::ItemKind::Holiday;
+    assert(UniqueDeleteTarget("买茶", rows) == &rows.front());
+}
+
+void TestKeyReuse() {
+    using namespace voice;
+    ProviderConfig old;
+    old.audio_key = "fixture-transcription";
+    old.chat_key = "fixture-chat";
+    ProviderConfig next;
+    std::string error;
+    assert(ResolveProviderKeys(next, &old, KeyReuse::Independent, error));
+    assert(next.audio_key == old.audio_key && next.chat_key == old.chat_key);
+    next = {};
+    assert(ResolveProviderKeys(next, &old, KeyReuse::ChatForTranscription, error));
+    assert(next.audio_key == old.chat_key && next.SpeechKey() == old.chat_key);
+    next.chat_key = "fixture-updated";
+    assert(ResolveProviderKeys(next, &old, KeyReuse::ChatForTranscription, error));
+    assert(next.audio_key == next.chat_key && next.chat_key == "fixture-updated");
+    next = {};
+    assert(ResolveProviderKeys(next, &old, KeyReuse::TranscriptionForChat, error));
+    assert(next.chat_key == old.audio_key && next.audio_key == old.audio_key);
+    next = {};
+    next.audio_base = "https://other.example.org";
+    next.tts_url = old.audio_base;
+    assert(!ResolveProviderKeys(next, &old, KeyReuse::ChatForTranscription, error));
+    assert(ResolveProviderKeys(next, &old, KeyReuse::Independent, error));
+    assert(next.audio_key.empty() && next.SpeechKey() == old.audio_key);
+    next = {};
+    assert(!ResolveProviderKeys(next, nullptr, KeyReuse::ChatForTranscription, error));
+    next.allow_lan_mock = true;
+    assert(!ResolveProviderKeys(next, nullptr, KeyReuse::ChatForTranscription, error));
+}
+
 void TestSettings() {
     voice::ProviderConfig c;
     std::string error;
@@ -261,6 +314,27 @@ void TestSettings() {
     }
     c.cache_hours = 0;
     assert(c.Endpoint(voice::VoiceApi::Speech) == "https://api.deepseek.com/v1/tools/tts");
+    c.openai_asr = true;
+    assert(!voice::ValidateProviderConfig(c, error));
+    c.asr_model = "whisper-1";
+    assert(voice::ValidateProviderConfig(c, error));
+    c.audio_base = "https://audio.example.org/v1/";
+    assert(c.Endpoint(voice::VoiceApi::Transcribe) == "https://audio.example.org/v1/audio/transcriptions");
+    auto prefix=voice::contract::TranscriptionPrefix(c,"boundary");
+    assert(prefix.starts_with("--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--boundary") &&
+           prefix.ends_with("filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n"));
+    c.asr_model="invalid\nmodel";
+    assert(!voice::ValidateProviderConfig(c,error));
+    c.asr_model.clear();c.openai_asr=false;
+    assert(voice::contract::TranscriptionPrefix(c,"boundary").find("model")==std::string::npos);
+    c.openai_tts=true;c.tts_model="tts-1";c.tts_voice="alloy";
+    c.tts_url="https://speech.example.org/v1";c.tts_key="tts-only";
+    assert(voice::ValidateProviderConfig(c,error) && c.SpeechKey()==c.tts_key);
+    assert(c.Endpoint(voice::VoiceApi::Speech)=="https://speech.example.org/v1/audio/speech");
+    auto speech=voice::contract::SpeechRequest(c,"hi");
+    assert(speech==R"({"model":"tts-1","voice":"alloy","response_format":"pcm","input":"hi"})");
+    c={};
+    assert(voice::contract::SpeechRequest(c,"hi")==R"({"format":"pcm","text":"hi"})");
     c.chat_base = "https://api.example.org:9443/openai/v1";
     c.audio_key = "key1";
     c.chat_key = "key2";
@@ -288,6 +362,7 @@ void TestSettings() {
         assert(!voice::ValidateProviderConfig(c,error));
     }
     c.full_urls = false;
+    c.tts_url.clear();
     c.tts_key.clear();
     c.allow_lan_mock = true;
     c.audio_base = c.chat_base = "http://192.168.1.18:8765";
@@ -336,6 +411,8 @@ int main() {
     TestIntervalWithNestedPoint();
     TestTranscriptAndWav();
     TestSettings();
+    TestKeyReuse();
+    TestNamedDelete();
     TestSpeechChunks();
     std::cout << "Voice task, transcript, WAV and endpoint contracts passed.\n";
 }

@@ -6,7 +6,7 @@
 #include <vector>
 
 namespace voice {
-enum class Activity { Idle, Recording, Connecting, Transcribing, Extracting, Saving };
+enum class Activity { Idle, Recording, Connecting, Transcribing, Extracting };
 
 struct Memo {
     uint32_t id = 0;
@@ -18,9 +18,11 @@ struct MemoState {
     std::vector<Memo> memos;
     Activity activity = Activity::Idle;
     uint32_t active_id = 0;
+    size_t buffered = 0;  // Live recordings waiting behind the current request, in RAM only.
     std::string notice;
     uint32_t last_saved_memo = 0;
     std::vector<planner::Task> added;  // Most recent committed batch shown on the screen.
+    bool removed = false;
     bool completed = false;            // `added` lists items whose completion state was requested.
 };
 MemoState GetMemoState();
@@ -35,6 +37,6 @@ bool StartRecording();
 void FinishRecording();
 bool RetryMemo(uint32_t id);
 bool DeleteMemo(uint32_t id);
-bool TryClaimReminderAudio();
+bool TryClaimReminderAudio(bool after_recording = false);
 void ReleaseReminderAudio();
 }  // namespace voice

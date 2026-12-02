@@ -490,12 +490,45 @@ static bool finish_change(const Change& change, bool index_loaded) {
     return remove_if_present(kMarker);
 }
 
+// The staged index is the final order. Journal only the files to remove.
+struct AlbumLayout {
+    char operation = 'B';
+    uint8_t removed = 0;
+    char ids[PHOTO_MAX_PHOTOS][sizeof(PhotoInfo::id)]{};
+    size_t bytes() const { return offsetof(AlbumLayout, ids) + removed * sizeof(ids[0]); }
+};
+
+static bool finish_layout(const AlbumLayout& layout) {
+    if (layout.removed > PHOTO_MAX_PHOTOS) return false;
+    char path[PHOTO_MAX_PATH];
+    for (unsigned i = 0; i < layout.removed; ++i)
+        if (!make_photo_path(layout.ids[i], path)) return false;
+
+    if (!install_stage(kIndex, kIndexFile)) return false;
+    for (unsigned i = 0; i < layout.removed; ++i) {
+        make_photo_path(layout.ids[i], path);
+        if (!remove_if_present(path)) return false;
+        snprintf(path, sizeof(path), "%s/%s.meta", kPhotoDir, layout.ids[i]);
+        if (!remove_if_present(path)) return false;
+    }
+    return remove_if_present(kMarker);
+}
+
 static bool recover_change() {
     FILE* f = fopen(kMarker, "rb");
     if (!f) return errno == ENOENT;
     // A full disk may only have room to rename the existing sidecar. Its
     // validated ID then serves as the deletion journal without new data.
-    if (fgetc(f) == '{') {
+    const int operation = fgetc(f);
+    if (operation == 'B') {
+        rewind(f);
+        AlbumLayout layout{};
+        const size_t size = fread(&layout, 1, sizeof(layout), f);
+        const bool valid = fgetc(f) == EOF && !ferror(f) && size == layout.bytes();
+        fclose(f);
+        return valid && finish_layout(layout);
+    }
+    if (operation == '{') {
         fclose(f);
         PhotoInfo saved{};
         if (!load_meta_file(kMarker, &saved)) return false;
@@ -884,4 +917,47 @@ int photo_move(const char *id, int delta) {
     s_photos[idx] = s_photos[target];
     s_photos[target] = tmp;
     return publish_change('R', id);
+}
+
+PhotoEditResult photo_apply_layout(const std::vector<std::string>& base, const std::vector<std::string>& keep) {
+    std::lock_guard<std::recursive_mutex> lock(s_storage_mutex);
+    if (!s_initialized && photo_storage_init() != 0) return PhotoEditResult::StorageError;
+    if (base.size() > PHOTO_MAX_PHOTOS || keep.size() > base.size()) return PhotoEditResult::Invalid;
+    AlbumLayout layout;
+    for (const auto& id : base) {
+        char path[PHOTO_MAX_PATH];
+        if (id.size() >= sizeof(PhotoInfo::id) || id.find('\0') != id.npos ||
+            !make_photo_path(id.c_str(), path) || std::count(base.begin(), base.end(), id) != 1)
+            return PhotoEditResult::Invalid;
+    }
+    for (const auto& id : keep) {
+        if (std::find(base.begin(), base.end(), id) == base.end() || std::count(keep.begin(), keep.end(), id) != 1)
+            return PhotoEditResult::Invalid;
+    }
+    for (const auto& id : base)
+        if (std::find(keep.begin(), keep.end(), id) == keep.end())
+            strlcpy(layout.ids[layout.removed++], id.c_str(), sizeof(layout.ids[0]));
+    auto matches = [](const auto& ids) {
+        return ids.size() == size_t(s_photo_count) && std::equal(ids.begin(), ids.end(), s_photos,
+            [](const std::string& id, const PhotoInfo& photo) { return id == photo.id; });
+    };
+    if (matches(keep)) return PhotoEditResult::Saved;
+    if (!matches(base)) return PhotoEditResult::Conflict;
+    prepare_write();
+    for (size_t i = 0; i < keep.size(); ++i) {
+        auto record = std::find_if(s_photos + i, s_photos + s_photo_count,
+            [&](const PhotoInfo& photo) { return keep[i] == photo.id; });
+        if (record != s_photos + i) std::swap(*record, s_photos[i]);
+    }
+    s_photo_count = int(keep.size());
+    // Reserve the complete replacement before publishing or deleting anything.
+    // On a full volume a failed attempt must still leave the original album usable.
+    if (write_index(kIndex) != 0 || !write_file(kMarkerTmp, &layout, layout.bytes()) ||
+        rename(kMarkerTmp, kMarker) != 0) {
+        cancel_preparation();
+        return PhotoEditResult::StorageError;
+    }
+    if (finish_layout(layout)) return PhotoEditResult::Saved;
+    s_initialized = false;
+    return PhotoEditResult::StorageError;
 }

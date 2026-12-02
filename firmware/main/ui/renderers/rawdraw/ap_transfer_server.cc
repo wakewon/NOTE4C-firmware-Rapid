@@ -518,6 +518,7 @@ bool ApTransferServer::StartHttpServer() {
         {.uri = "/photo", .method = HTTP_GET, .handler = PhotoHandler, .user_ctx = nullptr},
         {.uri = "/photo", .method = HTTP_DELETE, .handler = PhotoHandler, .user_ctx = nullptr},
         {.uri = "/photo/meta", .method = HTTP_POST, .handler = PhotoMetaHandler, .user_ctx = nullptr},
+        {.uri = "/photos/layout", .method = HTTP_POST, .handler = PhotoLayoutHandler, .user_ctx = nullptr},
         {.uri = "/photos/move", .method = HTTP_POST, .handler = PhotoMoveHandler, .user_ctx = nullptr},
         {.uri = "/photo/show", .method = HTTP_POST, .handler = PhotoShowHandler, .user_ctx = nullptr},
     };
@@ -738,12 +739,19 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
             !cJSON_AddBoolToObject(result.get(), "cache_reminders", old.cache_hours > 0) ||
             !cJSON_AddNumberToObject(result.get(), "cache_hours", old.cache_hours) ||
             !cJSON_AddBoolToObject(result.get(), "full_urls", old.full_urls) ||
+            !cJSON_AddStringToObject(result.get(), "asr_protocol", old.openai_asr ? "openai" : "deepseek") ||
+            !cJSON_AddStringToObject(result.get(), "tts_protocol", old.openai_tts ? "openai" : "deepseek") ||
+            !cJSON_AddStringToObject(result.get(), "asr_model", old.asr_model.c_str()) ||
+            !cJSON_AddStringToObject(result.get(), "tts_model", old.tts_model.c_str()) ||
+            !cJSON_AddStringToObject(result.get(), "tts_voice", old.tts_voice.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "tts_url", old.tts_url.c_str()) ||
             !cJSON_AddBoolToObject(result.get(), "has_tts_key", !old.tts_key.empty()) ||
+            !cJSON_AddBoolToObject(result.get(), "has_speech_key", !old.SpeechKey().empty()) ||
             !cJSON_AddStringToObject(result.get(), "audio_base", old.audio_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_base", old.chat_base.c_str()) ||
             !cJSON_AddStringToObject(result.get(), "chat_model", old.chat_model.c_str()) ||
             !cJSON_AddBoolToObject(result.get(), "has_audio_key", !old.audio_key.empty()) ||
+            !cJSON_AddBoolToObject(result.get(), "shared_key", !old.audio_key.empty() && old.audio_key == old.chat_key) ||
             !cJSON_AddBoolToObject(result.get(), "has_chat_key", !old.chat_key.empty())) {
             return VoiceReply(req, "500 Internal Server Error", R"({"error":"内存不足"})");
         }
@@ -774,10 +782,13 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     const char* audio_key = VoiceString(body.get(), "audio_key");
     const char* chat_key = VoiceString(body.get(), "chat_key");
     const cJSON* mock = cJSON_GetObjectItemCaseSensitive(body.get(), "mock");
-    const cJSON* share = cJSON_GetObjectItemCaseSensitive(body.get(), "use_audio_key");
+    const cJSON* use_chat_key = cJSON_GetObjectItemCaseSensitive(body.get(), "use_chat_key");
+    const cJSON* use_audio_key = cJSON_GetObjectItemCaseSensitive(body.get(), "use_audio_key");  // Older pages.
     const cJSON* cache = cJSON_GetObjectItemCaseSensitive(body.get(), "cache_reminders");
     if (!op || strcmp(op, "save") != 0 || !audio_base || !chat_base || !model ||
-        !audio_key || !chat_key || !cJSON_IsBool(mock) || !cJSON_IsBool(share) || (cache && !cJSON_IsBool(cache))) {
+        !audio_key || !chat_key || !cJSON_IsBool(mock) || (!use_chat_key && !use_audio_key) ||
+        (use_chat_key && !cJSON_IsBool(use_chat_key)) || (use_audio_key && !cJSON_IsBool(use_audio_key)) ||
+        (cJSON_IsTrue(use_chat_key) && cJSON_IsTrue(use_audio_key)) || (cache && !cJSON_IsBool(cache))) {
         return VoiceReply(req, "400 Bad Request", R"({"error":"请填写完整配置"})");
     }
     if (state == voice::ConfigState::Error) {
@@ -787,7 +798,26 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     const auto* exact = cJSON_GetObjectItemCaseSensitive(body.get(), "full_urls");
     if (exact && !cJSON_IsBool(exact)) return VoiceReply(req,"400 Bad Request",R"({"error":"地址格式无效"})");
     next.full_urls = cJSON_IsTrue(exact);
-    if (next.full_urls) {
+    auto protocol = [&](const char* field, bool previous, bool& openai) {
+        if (!cJSON_GetObjectItemCaseSensitive(body.get(), field)) { openai = previous; return true; }
+        const char* value = VoiceString(body.get(), field);
+        if (!value || (strcmp(value, "openai") && strcmp(value, "deepseek"))) return false;
+        openai = !strcmp(value, "openai");
+        return true;
+    };
+    if (!protocol("asr_protocol", old.openai_asr, next.openai_asr) ||
+        !protocol("tts_protocol", old.openai_tts, next.openai_tts))
+        return VoiceReply(req, "400 Bad Request", R"({"error":"语音协议无效"})");
+    auto model_value = [&](const char* field, const std::string& fallback) -> std::string {
+        auto value = VoiceString(body.get(), field);
+        return value ? value : fallback;
+    };
+    if (next.openai_asr) next.asr_model = model_value("asr_model", old.asr_model);
+    if (next.openai_tts) {
+        next.tts_model = model_value("tts_model", old.tts_model);
+        next.tts_voice = model_value("tts_voice", old.tts_voice);
+    }
+    if (next.full_urls || VoiceString(body.get(), "tts_protocol")) {
         if (const auto* tts = VoiceString(body.get(), "tts_url")) next.tts_url = tts;
         if (const auto* key = VoiceString(body.get(), "tts_key")) next.tts_key = key;
     }
@@ -809,19 +839,9 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
     if (!voice::ValidateProviderConfig(next, error)) {
         return VoiceReply(req, "400 Bad Request", ("{\"error\":" + voice::contract::JsonString(error) + "}").c_str());
     }
-    if (!next.allow_lan_mock && !old.allow_lan_mock && state == voice::ConfigState::Ready) {
-        if (next.tts_key.empty() && next.full_urls && !next.tts_url.empty() &&
-            voice::ProviderOrigin(next.tts_url) != voice::ProviderOrigin(next.audio_base) && next.tts_url == old.tts_url) next.tts_key = old.tts_key;
-        if (next.audio_key.empty() && next.Endpoint(voice::VoiceApi::Transcribe) == old.Endpoint(voice::VoiceApi::Transcribe)) next.audio_key = old.audio_key;
-        if (next.chat_key.empty() && next.Endpoint(voice::VoiceApi::Chat) == old.Endpoint(voice::VoiceApi::Chat)) next.chat_key = old.chat_key;
-    }
-    if (cJSON_IsTrue(share)) {
-        if (next.allow_lan_mock || voice::ProviderOrigin(next.audio_base) != voice::ProviderOrigin(next.chat_base)) {
-            return VoiceReply(req, "400 Bad Request", R"({"error":"仅同一云端服务可共用密钥"})");
-        }
-        next.chat_key = next.audio_key;
-    }
-    if (!voice::ValidateProviderConfig(next, error)) {
+    auto reuse = cJSON_IsTrue(use_chat_key) ? voice::KeyReuse::ChatForTranscription :
+                cJSON_IsTrue(use_audio_key) ? voice::KeyReuse::TranscriptionForChat : voice::KeyReuse::Independent;
+    if (!voice::ResolveProviderKeys(next, state == voice::ConfigState::Ready ? &old : nullptr, reuse, error)) {
         return VoiceReply(req, "400 Bad Request", ("{\"error\":" + voice::contract::JsonString(error) + "}").c_str());
     }
     if (!voice::SaveProviderConfig(next, error)) {
@@ -1538,6 +1558,31 @@ esp_err_t ApTransferServer::PhotoMetaHandler(httpd_req_t* req) {
     }
     SendJson(req, ok ? "{\"success\":true}" : "{\"success\":false}");
     return ok ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t ApTransferServer::PhotoLayoutHandler(httpd_req_t* req) {
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> body(ReadJsonBody(req, 4096, true), cJSON_Delete);
+    auto read_ids = [&](const char* name, std::vector<std::string>& ids) {
+        const auto* list = cJSON_GetObjectItemCaseSensitive(body.get(), name);
+        if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) > PHOTO_MAX_PHOTOS) return false;
+        for (const auto* item = list->child; item; item = item->next) {
+            if (!cJSON_IsString(item) || strlen(item->valuestring) >= sizeof(PhotoInfo::id)) return false;
+            ids.emplace_back(item->valuestring);
+        }
+        return true;
+    };
+    std::vector<std::string> base, keep;
+    auto result = read_ids("base", base) && read_ids("keep", keep)
+        ? photo_apply_layout(base, keep) : PhotoEditResult::Invalid;
+    if (result == PhotoEditResult::Conflict)
+        return VoiceReply(req, "409 Conflict", R"({"success":false,"error":"album_changed"})");
+    if (result == PhotoEditResult::Invalid)
+        return VoiceReply(req, "400 Bad Request", R"({"success":false,"error":"invalid_layout"})");
+    if (result != PhotoEditResult::Saved)
+        return VoiceReply(req, "503 Service Unavailable", R"({"success":false,"error":"storage"})");
+    auto* self = static_cast<ApTransferServer*>(req->user_ctx);
+    if (self && self->photos_changed_callback_) self->photos_changed_callback_();
+    return VoiceReply(req, "200 OK", R"({"success":true})");
 }
 
 esp_err_t ApTransferServer::PhotoMoveHandler(httpd_req_t* req) {

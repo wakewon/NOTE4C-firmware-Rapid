@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <string>
+#include <vector>
 
 #define PHOTO_MAX_PHOTOS 50
 #define PHOTO_MAX_PATH 64
@@ -143,5 +144,10 @@ int photo_update_info(const char *id, const PhotoInfo *updates);
  * @brief Move a photo in the display order by delta (-1 up, +1 down)
  */
 int photo_move(const char *id, int delta);
+
+enum class PhotoEditResult { Saved, Conflict, Invalid, StorageError };
+// Both lists contain photo IDs in display order. Only IDs explicitly present
+// in the base snapshot may be removed. A repeated successful request is safe.
+PhotoEditResult photo_apply_layout(const std::vector<std::string>& base, const std::vector<std::string>& keep);
 
 #endif  // PHOTO_STORAGE_H

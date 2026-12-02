@@ -711,6 +711,9 @@ Result CompleteTasks(const std::vector<Task>& expected) {
             if (it->cloud_id) {
                 it->changes |= kDoneChanged;
                 it->delivery = Delivery::Edit;
+            } else if (it->delivery == Delivery::Create && !(it->migration_sides & CopyReminders)) {
+                // Consecutive voice commands can complete a new task before its first upload.
+                it->changes |= kDoneChanged;
             }
             it->done = true;
             it->completed_date = Today();
@@ -1377,7 +1380,8 @@ bool StoreSyncResult(const Task& expected, Delivery state, uint32_t cloud_id, co
         it->cloud_id = cloud_id;
         it->delivery = state;
         if (cloud_id && state == Delivery::Clean) it->detached_sides &= ~CopyReminders;
-        it->changes = state == Delivery::Edit ? kDetailsChanged | kDoneChanged : 0;
+        // Creating the remote ID does not acknowledge local edits such as a spoken completion.
+        if (state != Delivery::Sending) it->changes = state == Delivery::Edit ? kDetailsChanged | kDoneChanged : 0;
     }
     ++next.revision;
     return Install(next) == Result::Saved;

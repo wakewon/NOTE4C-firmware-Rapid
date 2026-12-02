@@ -1,6 +1,7 @@
 #pragma once
 #include "voice_memos.h"
 #include <algorithm>
+#include <array>
 #include <memory>
 
 namespace voice::store {
@@ -20,6 +21,9 @@ size_t RecordingPcmLimit(size_t budget);
 struct FreeBuffer { void operator()(uint8_t* p) const; };
 using Buffer = std::unique_ptr<uint8_t, FreeBuffer>;
 Buffer Allocate(size_t bytes);
+using WavHeader = std::array<uint8_t, 44>;
+WavHeader MakeWavHeader(uint32_t pcm_bytes);
+void TrimBuffer(Buffer& buffer, size_t bytes);
 bool List(std::vector<Memo>& memos);
 bool SaveAudio(const Memo& memo, const uint8_t* pcm, size_t bytes, size_t raw_budget = kMaxPcmBytes);
 bool LoadAudio(const Memo& memo, Buffer& wav, size_t& bytes);

@@ -193,6 +193,17 @@ static void TestBoundsAndConcurrency() {
 }
 
 int main() {
+    // A fresh, immediately submitted recording can be framed and shrunk entirely in RAM.
+    {
+        using namespace voice::store;
+        auto wav = Allocate(kMaxPcmBytes + sizeof(WavHeader));
+        assert(wav);
+        const auto header = MakeWavHeader(3200);
+        memcpy(wav.get(), header.data(), header.size());
+        memset(wav.get() + header.size(), 0x65, 3200);
+        TrimBuffer(wav, header.size() + 3200);
+        assert(voice::contract::ValidWav(wav.get(), header.size() + 3200) && wav.get()[3200] == 0x65);
+    }
     char workspace[] = "/tmp/note4c-voice-store-XXXXXX";
     assert(mkdtemp(workspace) && chdir(workspace) == 0);
     const auto pcm = Samples(3200);

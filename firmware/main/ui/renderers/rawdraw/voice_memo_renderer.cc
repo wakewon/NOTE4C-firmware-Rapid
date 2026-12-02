@@ -116,13 +116,11 @@ void Band(const Canvas& c, const std::string& label, const std::string& meta = {
     c.Right(390, 50, meta);
 }
 
-// Saving, transcribing and extracting share one label: each distinct label
-// is a waveform, and the three follow each other within seconds.
+// Transcription and intent extraction share a label to avoid an extra waveform.
 const char* ActivityLabel(Activity activity) {
     switch (activity) {
         case Activity::Recording: return "正在录音";
         case Activity::Connecting: return "正在连接 Wi-Fi";
-        case Activity::Saving:
         case Activity::Transcribing:
         case Activity::Extracting: return "正在识别并整理";
         default: return "";
@@ -134,8 +132,8 @@ void Transport(const Canvas& c, Activity activity) {
     constexpr int wave[] = {14,32,48,28,62,36,18};
     for (size_t i = 0; i < std::size(wave); ++i) c.Fill(19 + i * 9, 129 - wave[i] / 2, 5, wave[i], WHITE);
     c.Text(106, 96, ActivityLabel(activity));
-    c.Text(106, 126, activity == Activity::Recording ? "松开 BOOT 即可提交" : "完成后在日程中显示结果");
-    c.Text(106, 152, activity == Activity::Recording ? "最长 30 秒" : "长按上可先返回");
+    c.Text(106, 126, activity == Activity::Recording ? "松开 BOOT 即可提交" : "处理后显示操作结果");
+    c.Text(106, 152, activity == Activity::Recording ? "最长 30 秒" : "可继续录音，或长按上返回");
 }
 
 void Choice(const Canvas& c, bool yes, const char* positive) {
@@ -198,7 +196,7 @@ std::vector<VoiceMemoRenderer::Action> VoiceMemoRenderer::Actions() const {
 
 const char* VoiceMemoRenderer::ActionLabel(Action action) {
     switch (action) {
-        case Action::Retry: return "重试并加入日程";
+        case Action::Retry: return "立即联网处理";
         case Action::Read: return "查看转写全文";
         case Action::Delete: return "删除这条备忘";
     }
@@ -232,7 +230,7 @@ bool VoiceMemoRenderer::HandleInput(const ButtonEvent& event) {
     if (screen_ == Screen::Saved) {
         if (activate) {
             exit_ = Exit::Planner;
-            exit_date_ = state_.completed || state_.added.empty() ? 0 : state_.added.front().date;
+            exit_date_ = state_.completed || state_.removed || state_.added.empty() ? 0 : state_.added.front().date;
         } else if (back) {
             exit_ = Exit::Back;
         } else if (step) {
@@ -293,14 +291,10 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         c.Fill(15 + 5 * i, 21 - lengths[i] / 2, 3, lengths[i], WHITE);
     }
     c.Text(48, 14, "语音备忘", WHITE);
-    // The memo being worked on joins the list for a few seconds; counting it
-    // would spend a waveform on one digit and another to take it back.
-    const size_t queued = state_.memos.size() -
-        (state_.activity != Activity::Idle && std::any_of(state_.memos.begin(), state_.memos.end(),
-            [this](const voice::Memo& memo) { return memo.id == state_.active_id; }) ? 1 : 0);
-    const std::string pending = "待处理 " + std::to_string(queued) + " / 12";
+    const std::string pending = state_.buffered ? "排队 " + std::to_string(state_.buffered) :
+        state_.memos.empty() ? "" : "原有备忘 " + std::to_string(state_.memos.size());
     c.Right(390, 14, pending, YELLOW);
-    DrawHeaderStatus(fb, w, h, 390 - MeasureTextWidth(pending.c_str(), &planner_pixel_16) - 14, 9, indicators_);
+    DrawHeaderStatus(fb, w, h, pending.empty() ? 390 : 376 - MeasureTextWidth(pending.c_str(), &planner_pixel_16), 9, indicators_);
     const auto* memo = Selected();
     const std::string stamp = memo ? Recorded(*memo) : "";
     const auto show_notice = [&](const char* fallback) {
@@ -319,7 +313,7 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         return;
     }
     if (screen_ == Screen::Saved && !state_.added.empty()) {
-        Band(c, state_.completed ? (state_.added.front().done ? "已完成事项" : "已恢复未完成") : "已加入日程", std::to_string(state_.added.size()) + " 项");
+        Band(c, state_.removed ? "已提交删除" : state_.completed ? (state_.added.front().done ? "已完成事项" : "已恢复未完成") : "已加入日程", std::to_string(state_.added.size()) + " 项");
         for (size_t i = 0; i < std::min<size_t>(4, state_.added.size()); ++i) {
             const int y = 79 + 47 * i;
             const auto& item = state_.added[i];
@@ -331,14 +325,14 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         return;
     }
     if (screen_ == Screen::List || !memo) {
-        Band(c, "语音收件箱", "最长 30 秒");
+        Band(c, "即时语音", "最长 30 秒");
         c.Fill(8, 79, 384, 39, RED);
         c.Text(20, 91, "按住 BOOT 说话", WHITE);
         c.Right(381, 91, "松手提交", WHITE);
         if (state_.memos.empty()) {
             c.Text(16, 134, "说一个提醒时间，或一段日程的起止时间；");
             c.Text(16, 160, "也可以说“买菜做完了”，勾选今天的待办。");
-            c.Text(16, 192, "没有待处理的语音。");
+            c.Text(16, 192, "删除时说“删除”加事项的完整标题。");
             show_notice("");
         } else {
             const int index = memo ? static_cast<int>(memo - state_.memos.data()) : 0;
@@ -347,9 +341,9 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
                 const auto& row = state_.memos[i];
                 const bool text = !row.transcript.empty();
                 Row(c, 124 + 42 * (i - start), 41, text ? FirstLine(row.transcript, 232) : Recorded(row),
-                    text ? "已转写" : "待转写", i == index);
+                    text ? "原有转写" : "原有录音", i == index);
             }
-            show_notice("选择暂存，可重试或删除。");
+            show_notice("原有备忘可立即处理或删除。");
         }
     } else if (screen_ == Screen::Actions) {
         const auto actions = Actions();
@@ -373,9 +367,9 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         Band(c, "删除备忘", "不可撤销");
         c.Fill(9, 89, 5, 98, RED);
         c.Text(28, 96, stamp);
-        c.Text(28, 130, "删除这条待处理的语音或文字？");
+        c.Text(28, 130, "删除这条原有录音或转写？");
         if (!state_.notice.empty()) c.Text(18, 192, FirstLine(state_.notice, 366));
-        Choice(c, confirm_, "删除暂存");
+        Choice(c, confirm_, "删除备忘");
     }
 }
 

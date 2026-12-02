@@ -43,6 +43,7 @@ int main() {
     const auto day = planner::TasksOnDate(items, 20261130);
     assert(day.size() == 2 && day[0]->kind == planner::ItemKind::Holiday && day[0]->minutes == -1);
     assert(day[1]->minutes == 23 * 60 && day[1]->end_date == 20261201 && day[1]->end_minutes == 0);
+    assert(day[1]->event_version == "W/\"v1\"");
     assert(planner::TasksOnDate(items, 20261201).size() == 1 &&
            planner::TasksOnDate(items, 20261202).empty());
     assert(planner::TasksOnDate(items, 20261208).front()->end_minutes == 60);

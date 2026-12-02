@@ -10,7 +10,7 @@ namespace voice {
 namespace {
 constexpr char kNamespace[] = "voice_api";
 constexpr char kKey[] = "provider";
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;
 constexpr uint32_t kMockFlag = 1;
 constexpr uint32_t kCacheRemindersFlag = 2;
 std::atomic<uint32_t> revision{1};
@@ -31,8 +31,11 @@ struct StoredConfig {
     LegacyConfig core;
     char tts_url[241];
     char tts_key[513];
+    char asr_model[97], tts_model[97], tts_voice[97];
 };
-constexpr uint32_t kFullUrlsFlag = 4;
+constexpr uint32_t kFullUrlsFlag = 4, kOpenAiAsr = 8, kOpenAiTts = 16;
+constexpr size_t kOldFullSize = (offsetof(StoredConfig, asr_model) + alignof(StoredConfig) - 1)
+                              / alignof(StoredConfig) * alignof(StoredConfig);
 
 template <size_t N>
 bool StoreText(char (&out)[N], const std::string& value) {
@@ -73,14 +76,19 @@ ConfigState ReadProviderConfig(ProviderConfig& config, std::string& error) {
     saved.allow_lan_mock = (data.flags & kMockFlag) != 0;
     // Version 4 stores the selected hours in the upper bits of the original
     // flags word. The credentials and blob size stay compatible with v3.
-    saved.cache_hours = data.version == kVersion ? static_cast<int>(data.flags >> 8) :
+    saved.cache_hours = data.version >= 4 ? static_cast<int>(data.flags >> 8) :
             (data.version >= 2 && (data.flags & kCacheRemindersFlag) ? kLegacyCacheHours : 0);
     saved.full_urls = data.version >= 3 && (data.flags & kFullUrlsFlag);
+    saved.openai_asr = data.version == kVersion && (data.flags & kOpenAiAsr);
+    saved.openai_tts = data.version == kVersion && (data.flags & kOpenAiTts);
     const bool known_format = (data.version == 1 && data.flags <= 1) ||
                               (data.version == 2 && data.flags <= (kMockFlag | kCacheRemindersFlag)) ||
                               (data.version == 3 && data.flags <= (kMockFlag | kCacheRemindersFlag | kFullUrlsFlag)) ||
-                              (data.version == kVersion && (data.flags & 0xff & ~(kMockFlag | kFullUrlsFlag)) == 0);
-    if (result != ESP_OK || size != (data.version >= 3 ? sizeof(stored) : sizeof(data)) || !known_format ||
+                              (data.version == 4 && (data.flags & 0xff & ~(kMockFlag | kFullUrlsFlag)) == 0) ||
+                              (data.version == kVersion && (data.flags & 0xff & ~(kMockFlag | kFullUrlsFlag | kOpenAiAsr | kOpenAiTts)) == 0);
+    if (result != ESP_OK || size != (data.version == kVersion ? sizeof(stored) : data.version >= 3 ? kOldFullSize : sizeof(data)) || !known_format ||
+        (data.version == kVersion && (!ReadText(stored.asr_model, saved.asr_model) ||
+         !ReadText(stored.tts_model, saved.tts_model) || !ReadText(stored.tts_voice, saved.tts_voice))) ||
         !ReadText(stored.tts_url, saved.tts_url) || !ReadText(stored.tts_key, saved.tts_key) ||
         !ReadText(data.audio_base, saved.audio_base) || !ReadText(data.chat_base, saved.chat_base) ||
         !ReadText(data.chat_model, saved.chat_model) || !ReadText(data.audio_key, saved.audio_key) ||
@@ -101,9 +109,10 @@ bool SaveProviderConfig(const ProviderConfig& config, std::string& error) {
     StoredConfig stored{};
     auto& data = stored.core;
     data.version = kVersion;
-    data.flags = (config.allow_lan_mock ? kMockFlag : 0) |
+    data.flags = (config.openai_asr ? kOpenAiAsr : 0) | (config.openai_tts ? kOpenAiTts : 0) | (config.allow_lan_mock ? kMockFlag : 0) |
                  (static_cast<uint32_t>(config.cache_hours) << 8) | (config.full_urls ? kFullUrlsFlag : 0);
-    if (!StoreText(stored.tts_url, config.tts_url) || !StoreText(stored.tts_key, config.tts_key) ||
+    if (!StoreText(stored.asr_model, config.asr_model) || !StoreText(stored.tts_model, config.tts_model) ||
+        !StoreText(stored.tts_voice, config.tts_voice) || !StoreText(stored.tts_url, config.tts_url) || !StoreText(stored.tts_key, config.tts_key) ||
         !StoreText(data.audio_base, config.audio_base) || !StoreText(data.chat_base, config.chat_base) ||
         !StoreText(data.chat_model, config.chat_model) || !StoreText(data.audio_key, config.audio_key) ||
         !StoreText(data.chat_key, config.chat_key)) {

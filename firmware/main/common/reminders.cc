@@ -24,6 +24,7 @@
 #include <ctime>
 #include <limits>
 #include <memory>
+#include <span>
 
 namespace reminder {
 namespace {
@@ -46,6 +47,7 @@ std::vector<std::string> candidates;
 int64_t screen_until_us = 0;
 std::atomic<bool> playing{false}, fetching{false}, catalog_changed{true}, showing{false};
 std::atomic<bool> batch_complete{false};
+std::atomic<uint32_t> dismissal{0};
 int64_t next_tick_us = 0;
 uint32_t config_revision = 0;
 bool checked_config = false;
@@ -92,13 +94,14 @@ void RetryMarks(int64_t now) {
 }
 bool HasAudioProvider(voice::ProviderConfig& cfg) {
     std::string error;
-    return voice::LoadProviderConfig(cfg,error) && cfg.cache_hours > 0 && (cfg.allow_lan_mock || !cfg.SpeechKey().empty());
+    return voice::LoadProviderConfig(cfg, error) && !cfg.Endpoint(voice::VoiceApi::Speech).empty() &&
+           (cfg.allow_lan_mock || !cfg.SpeechKey().empty());
 }
 void CheckConfig() {
     const auto revision = voice::ProviderConfigRevision();
     if (checked_config && revision == config_revision) return;
     voice::ProviderConfig cfg;
-    has_provider = HasAudioProvider(cfg);
+    has_provider = HasAudioProvider(cfg) && cfg.cache_hours > 0;
     const auto endpoint = has_provider ? cfg.Endpoint(voice::VoiceApi::Speech) : std::string{};
     if (!has_provider || (checked_config && endpoint != speech_endpoint))
         catalog = cache::Reconcile({});
@@ -159,10 +162,8 @@ void LoadPlan(int64_t now) {
 size_t FreeBudget() {
     size_t total = 0, used = 0;
     if (voice::MemoWorkerBusy() || esp_spiffs_info("assets", &total, &used) != ESP_OK) return 0;
-    // Reproducible clips yield to a full-length, untranscribed recording.
-    const auto available = voice::store::RecordingBudget(total, used);
-    const size_t recording = voice::store::FullRecordingBudget();
-    return available > recording ? available - recording : 0;
+    // Keep the SPIFFS headroom for planner writes and legacy transcripts. Live recordings use RAM.
+    return voice::store::RecordingBudget(total, used);
 }
 struct Batch {
     std::vector<planner::Task> jobs;
@@ -174,10 +175,10 @@ void Fetch(void* pointer) {
         const auto deadline = esp_timer_get_time() + 60LL * 1000000;
         size_t completed = 0;
         for (const auto& task : batch->jobs) {
-            if (esp_timer_get_time() >= deadline || FreeBudget() < 4096) break;
+            if (esp_timer_get_time() >= deadline || playing.load() || FreeBudget() < 4096) break;
             const auto permission_version = voice::ProviderConfigRevision();
             voice::ProviderConfig cfg;
-            if (!HasAudioProvider(cfg)) break;
+            if (!HasAudioProvider(cfg) || !cfg.cache_hours) break;
             std::vector<planner::Task> latest;
             if (!planner::ReadReminderTasks(latest)) break;
             const auto name = CacheName(task);
@@ -232,28 +233,34 @@ void StartCache(int64_t now) {
     }
 }
 
-void ApplyVolume(AudioCodec& codec) {
+bool StartSpeaker(AudioCodec& codec) {
+    codec.EnableOutput(true);
+    if (!codec.output_enabled()) return false;
     const int percent = volume.load();
+    // During recording the duplex codec is already open. Apply the hardware gain
+    // with output enabled, then let the board amplifier settle before the first sample.
     if (codec.output_volume() != percent) codec.SetOutputVolume(percent);
+    constexpr int kAmplifierStartupMs = 250;
+    vTaskDelay(pdMS_TO_TICKS(kAmplifierStartupMs));
+    return true;
 }
 
-bool Output(const std::vector<uint8_t>& clip) {
+bool Output(std::span<const uint8_t> clip = {}, std::span<const int16_t> speech = {}) {
     auto* codec = Board::GetInstance().GetAudioCodec();
     if (!codec || codec->input_enabled() || codec->output_enabled()) return false;
-    // Applied when the output is enabled. The codec persists it, so only
-    // write when the setting actually differs.
-    ApplyVolume(*codec);
-    codec->EnableOutput(true);
-    bool ok = codec->output_enabled();
+    if (!StartSpeaker(*codec)) return false;
+    bool ok = true;
     std::array<int16_t,320> block{};
     // Two short pitched notes when no synthesized audio is available. Keep it
     // procedural so a full filesystem and a disconnected radio still work.
-    const size_t length = clip.empty() ? voice::cue::kAlertSamples : clip.size()*2;
+    const size_t length = !speech.empty() ? speech.size() : !clip.empty() ? clip.size()*2 : voice::cue::kAlertSamples;
     for (size_t pos = 0; ok && pos < length;) {
         const size_t count = std::min(block.size(), length-pos);
         for (size_t j=0; j<count; ++j) {
             size_t i = pos+j;
-            if (clip.empty()) {
+            if (!speech.empty()) {
+                block[j] = speech[i];
+            } else if (clip.empty()) {
                 block[j] = voice::cue::AlertSample(i);
             } else {
                 block[j] = DecodeSample(clip[i/2]);
@@ -270,35 +277,106 @@ struct Delivery {
     planner::Task task;
     Sound sound;
 };
+// Network time is shared between association, synthesis and at most one retry.
+constexpr int kDueNetworkMs = 12000;
+constexpr int kDueJoinMs = 6500;
+constexpr int kDueRequestMs = 5000;
+int RemainingMs(int64_t deadline) {
+    return static_cast<int>(std::max<int64_t>(0, deadline - esp_timer_get_time()) / 1000);
+}
+
+bool StillCurrent(const planner::Task& target) {
+    std::vector<planner::Task> latest;
+    if (!planner::ReadReminderTasks(latest)) return true;  // A read failure must not mute an accepted alarm.
+    return std::any_of(latest.begin(), latest.end(), [&](const auto& row) {
+        return row.id == target.id && !row.done && row.kind == target.kind && row.date == target.date &&
+               row.minutes == target.minutes && row.title == target.title && row.end_date == target.end_date &&
+               row.end_minutes == target.end_minutes;
+    });
+}
+
+bool GetDueSpeech(const planner::Task& task, uint32_t initial_dismissal,
+                  std::vector<uint8_t>& clip, std::vector<int16_t>& speech) {
+    voice::ProviderConfig config;
+    const auto revision = voice::ProviderConfigRevision();
+    if (!HasAudioProvider(config)) return false;
+    auto wanted = [&] {
+        return Mode(task) == Sound::Voice && dismissal.load() == initial_dismissal &&
+               voice::ProviderConfigRevision() == revision;
+    };
+    const auto name = CacheName(task);
+    if (config.cache_hours && cache::Load(name, clip)) return wanted();
+
+    const auto deadline = esp_timer_get_time() + int64_t(kDueNetworkMs) * 1000;
+    for (int i = 0; i < 2 && wanted() && RemainingMs(deadline) > 0; ++i) {
+        auto connection = Application::GetInstance().WaitForVoiceConnection(
+            config.allow_lan_mock, std::min(kDueJoinMs, RemainingMs(deadline)));
+        if (connection == Application::VoiceConnection::Unavailable || !wanted()) break;
+        if (connection == Application::VoiceConnection::Ready) {
+            Application::GetInstance().NoticeVoiceNetworkWork();
+            // A prefetch already in flight at the deadline may have finished during DHCP.
+            if (config.cache_hours && cache::Load(name, clip)) return wanted();
+            voice::SpeechAttempt attempt{std::min(kDueRequestMs, RemainingMs(deadline))};
+            if (attempt.timeout_ms <= 0 || !StillCurrent(task)) break;
+            std::string error;
+            if (voice::Synthesize(config, SpeechText(task), speech, error, &attempt))
+                return wanted() && RemainingMs(deadline) > 0;
+            if (!attempt.retryable) break;
+        }
+        if (i == 0 && RemainingMs(deadline) > 300) vTaskDelay(pdMS_TO_TICKS(250));
+        else break;
+    }
+    return false;
+}
+
 void Deliver(void* pointer) {
-    const bool audible = static_cast<Delivery*>(pointer)->sound != Sound::Silent;
     {
         std::unique_ptr<Delivery> job(static_cast<Delivery*>(pointer));
-        const auto* task = &job->task;
-        std::vector<uint8_t> clip;
-        voice::ProviderConfig config;
-        if (job->sound == Sound::Voice && HasAudioProvider(config)) cache::Load(CacheName(*task), clip);
-        // Claim the exact still-live occurrence durably immediately before the
-        // two side effects. A reset must not replay a notification in a loop.
-        const auto result = Mode(*task) != Sound::Off && IsDue(*task,time(nullptr)) ? planner::MarkReminded(*task) : planner::Result::Invalid;
+        const auto& task = job->task;
+        const bool claimed_audio = job->sound < Sound::Silent;
+        const auto initial_dismissal = dismissal.load();
+        // Claim this occurrence once and show the notice before any potentially slow network call.
+        const auto result = Mode(task) != Sound::Off && IsDue(task,time(nullptr)) ? planner::MarkReminded(task) : planner::Result::Invalid;
         if (result == planner::Result::Saved || result == planner::Result::StorageError) {
-            if (result == planner::Result::StorageError) {
-                Application::GetInstance().Schedule([missed = *task]{ RememberUncommitted(missed); });
-                ESP_LOGW(kTag, "Reminder delivered with RTC deduplication; flash write deferred");
-            }
-            Notice notice{task->title, task->kind == planner::ItemKind::Calendar, task->date,
-                          task->minutes, task->end_date, task->end_minutes};
+            if (result == planner::Result::StorageError)
+                Application::GetInstance().Schedule([missed = task]{ RememberUncommitted(missed); });
+            Notice notice{task.title, task.kind == planner::ItemKind::Calendar, task.date,
+                          task.minutes, task.end_date, task.end_minutes};
             Application::GetInstance().Schedule([notice = std::move(notice)]() mutable {
                 showing.store(true);
                 screen_until_us = esp_timer_get_time() + kNoticeHoldUs;
                 Application::GetInstance().ShowReminderNotice(std::move(notice));
             });
-            const bool sound = audible && Output(clip);
-            ESP_LOGI(kTag, "Delivered id=%lu mode=%d cached=%d audio=%d", static_cast<unsigned long>(task->id),
-                     static_cast<int>(job->sound), !clip.empty(), sound);
+            std::vector<uint8_t> clip;
+            std::vector<int16_t> speech;
+            bool spoken = false, current = true, played = false;
+            if (claimed_audio) {
+                const auto permission_revision = voice::ProviderConfigRevision();
+                try {
+                    if (Mode(task) == Sound::Voice)
+                        spoken = GetDueSpeech(task, initial_dismissal, clip, speech);
+                } catch (const std::bad_alloc&) {
+                    ESP_LOGW(kTag, "Insufficient memory for spoken reminder");
+                }
+                // The same speaker reservation covers the local chime on a synthesis failure.
+                while (voice::RecordingAudioActive() && dismissal.load() == initial_dismissal && Mode(task) < Sound::Silent)
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                try {
+                    current = StillCurrent(task);
+                } catch (const std::bad_alloc&) {
+                    ESP_LOGW(kTag, "Insufficient memory to recheck due reminder");
+                }
+                if (current && dismissal.load() == initial_dismissal && Mode(task) < Sound::Silent) {
+                    if (spoken && Mode(task) == Sound::Voice && voice::ProviderConfigRevision() == permission_revision)
+                        played = Output(clip, speech);
+                    if (!played) played = Output();
+                }
+            }
+            ESP_LOGI(kTag, "Delivered id=%lu mode=%d audio=%d", static_cast<unsigned long>(task.id),
+                     static_cast<int>(job->sound), played);
         }
+        if (claimed_audio) voice::ReleaseReminderAudio();
     }
-    if (audible) voice::ReleaseReminderAudio();
     playing.store(false);
     vTaskDelete(nullptr);
 }
@@ -330,10 +408,10 @@ void Tick(bool station_connected, bool local_service) {
     // The notice counts from the end of the waveform that shows it: delivered
     // during a 23 s colour refresh it would otherwise be dismissed seconds
     // after it finally appeared.
-    if (screen_until_us && display && display->IsDisplayRefreshPending()) {
+    if (screen_until_us && (playing.load() || (display && display->IsDisplayRefreshPending()))) {
         screen_until_us = std::max(screen_until_us, us + kNoticeHoldUs);
     }
-    if (screen_until_us && voice::RecordingAudioActive()) {
+    if (screen_until_us && !playing.load() && voice::RecordingAudioActive()) {
         DismissNotice(true);
     } else if (screen_until_us && us >= screen_until_us &&
                (!display || !display->IsDisplayRefreshPending())) {
@@ -353,10 +431,10 @@ void Tick(bool station_connected, bool local_service) {
             // A silent notice does not need the speaker, so a recording in
             // progress does not hold it back.
             const bool audible = sound != Sound::Silent;
-            if (audible && !voice::TryClaimReminderAudio()) break;
+            if (audible && !voice::TryClaimReminderAudio(true)) break;
             auto* job = new (std::nothrow) Delivery{t, sound};
             playing.store(true);
-            if (!job || xTaskCreate(Deliver, "reminder_due", 8192, job, 4, nullptr) != pdPASS) {
+            if (!job || xTaskCreate(Deliver, "reminder_due", 16 * 1024, job, 4, nullptr) != pdPASS) {
                 delete job;
                 playing.store(false);
                 if (audible) voice::ReleaseReminderAudio();
@@ -366,7 +444,7 @@ void Tick(bool station_connected, bool local_service) {
     }
     if (!candidates.empty()) CheckConfig();
     const bool connected = station_connected || (mock_provider && local_service);
-    if (connected && has_provider && VoiceMode() && !fetching.load() && !voice::MemoWorkerBusy() &&
+    if (connected && has_provider && VoiceMode() && !fetching.load() && !playing.load() && !voice::MemoWorkerBusy() &&
         (RetryDue(now) || permit_connected_retry) && Missing())
         StartCache(now);
 }
@@ -396,10 +474,8 @@ void SetVolume(int percent) {
     Settings(kNamespace, true).SetInt("volume", percent);
 }
 bool PlayRecordingTone(AudioCodec& codec, bool start) {
-    if (GetSound() >= Sound::Silent || codec.output_enabled()) return false;
-    ApplyVolume(codec);
-    codec.EnableOutput(true);
-    if (!codec.output_enabled()) return false;
+    if (!SharedCuesEnabled(GetSound(), GetSound(true)) || codec.output_enabled()) return false;
+    if (!StartSpeaker(codec)) return false;
     constexpr size_t length = voice::cue::kSamples;
     std::array<int16_t, 160> block;
     bool ok = true;
@@ -416,8 +492,8 @@ bool PlayRecordingTone(AudioCodec& codec, bool start) {
     return true;
 }
 
-bool Preview(bool calendar) {
-    if (GetSound(calendar) >= Sound::Silent || playing.load() || !voice::TryClaimReminderAudio()) return false;
+bool Preview() {
+    if (!SharedCuesEnabled(GetSound(), GetSound(true)) || playing.load() || !voice::TryClaimReminderAudio()) return false;
     playing.store(true);
     if (xTaskCreate(PlayPreview, "reminder_demo", 4096, nullptr, 4, nullptr) == pdPASS) return true;
     playing.store(false);
@@ -433,7 +509,7 @@ void NoteNoticeNavigation() {
 }
 void DismissNotice(bool by_key) {
     screen_until_us = 0;
-    showing.store(false);
+    if (showing.exchange(false) && by_key) ++dismissal;
     if (auto* ui = Application::GetInstance().GetRawDrawUiManager()) ui->ClearReminderNotice(by_key);
 }
 bool DueWithin(int seconds) {
@@ -443,10 +519,6 @@ bool DueWithin(int seconds) {
         const auto when = StartEpoch(t);
         return Mode(t) != Sound::Off && !t.done && !t.reminded && when > now && when <= now + seconds && !FindUncommitted(t);
     });
-}
-void ReleaseCacheForRecording() {
-    cache::Reconcile({});
-    catalog_changed.store(true);
 }
 bool CacheBusy() { return fetching.load(); }
 bool Busy() { return fetching.load() || playing.load() || showing.load(); }

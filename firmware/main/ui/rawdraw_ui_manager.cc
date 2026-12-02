@@ -1966,11 +1966,11 @@ void RawDrawUiManager::PumpVoiceResult() {
     if (!finished || quick_switch_open_ || !reminders_.empty()) return;
     const auto state = voice::GetMemoState();
     const bool success = state.last_saved_memo != 0 && !state.added.empty();
-    const int date = success && !state.completed && !state.added.front().undated ? state.added.front().date : 0;
+    const int date = success && !state.completed && !state.removed && !state.added.front().undated ? state.added.front().date : 0;
     if (current_page_ == RawDrawPageId::VoiceMemos) {
         // Spoken on the planner and waited for: the planner, showing the day
         // the memo changed, is the confirmation. A failure stays here, where
-        // the memo can be retried.
+        // the person can see the reason and record again.
         if (success && voice_return_page_ == RawDrawPageId::Calendar) {
             SwitchToPlannerAt(date, state.notice, false);
         }

@@ -311,15 +311,43 @@ std::string ProviderOrigin(std::string_view url) {
 
 std::string ProviderConfig::Endpoint(VoiceApi api) const {
     if (full_urls) return api == VoiceApi::Speech ? tts_url : api == VoiceApi::Chat ? chat_base : audio_base;
-    std::string base = api == VoiceApi::Chat ? chat_base : audio_base;
+    std::string base = api == VoiceApi::Chat ? chat_base : (api == VoiceApi::Speech && !tts_url.empty() ? tts_url : audio_base);
     if (base.ends_with('/')) base.pop_back();
+    if (api == VoiceApi::Transcribe && openai_asr) return base + "/audio/transcriptions";
+    if (api == VoiceApi::Speech && openai_tts) return base + "/audio/speech";
     return base + (api == VoiceApi::Chat     ? "/chat/completions"
                    : api == VoiceApi::Speech ? "/v1/tools/tts"
                                              : "/v1/tools/asr");
 }
 
 const std::string& ProviderConfig::SpeechKey() const {
-    return full_urls && ProviderOrigin(tts_url) != ProviderOrigin(audio_base) ? tts_key : audio_key;
+    return !tts_url.empty() && ProviderOrigin(tts_url) != ProviderOrigin(audio_base) ? tts_key : audio_key;
+}
+
+bool ResolveProviderKeys(ProviderConfig& next, const ProviderConfig* previous, KeyReuse reuse, std::string& error) {
+    if (previous && !next.allow_lan_mock && !previous->allow_lan_mock) {
+        auto unchanged = [&](VoiceApi api) { return next.Endpoint(api) == previous->Endpoint(api); };
+        if (next.audio_key.empty() && unchanged(VoiceApi::Transcribe)) next.audio_key = previous->audio_key;
+        if (next.chat_key.empty() && unchanged(VoiceApi::Chat)) next.chat_key = previous->chat_key;
+        if (next.tts_key.empty() && !next.tts_url.empty() && unchanged(VoiceApi::Speech) &&
+            ProviderOrigin(next.tts_url) != ProviderOrigin(next.audio_base)) next.tts_key = previous->SpeechKey();
+    }
+    if (reuse != KeyReuse::Independent) {
+        if (next.allow_lan_mock || ProviderOrigin(next.chat_base) != ProviderOrigin(next.audio_base)) {
+            error = "仅同一云端服务可共用密钥";
+            return false;
+        }
+        if (reuse == KeyReuse::ChatForTranscription) {
+            if (next.chat_key.empty()) {
+                error = "请先填写对话密钥，或为转写使用独立密钥";
+                return false;
+            }
+            next.audio_key = next.chat_key;
+        } else {
+            next.chat_key = next.audio_key;
+        }
+    }
+    return ValidateProviderConfig(next, error);
 }
 
 bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
@@ -330,8 +358,8 @@ bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
     };
     if (!ValidAddress(c.chat_base, c.allow_lan_mock, c.full_urls) ||
         !ValidAddress(c.audio_base, c.allow_lan_mock, c.full_urls) ||
-        (c.full_urls && (c.cache_hours > 0 || !c.tts_url.empty()) &&
-         !ValidAddress(c.tts_url, c.allow_lan_mock, true)))
+        ((!c.tts_url.empty() || (c.full_urls && c.cache_hours > 0)) &&
+         !ValidAddress(c.tts_url, c.allow_lan_mock, c.full_urls)))
         error = "服务地址格式不正确";
     else if (!ValidCacheHours(c.cache_hours))
         error = "提醒语音缓存时长无效";
@@ -345,25 +373,84 @@ bool ValidateProviderConfig(const ProviderConfig& c, std::string& error) {
               ((c.tts_key == c.audio_key && ProviderOrigin(c.tts_url) != ProviderOrigin(c.audio_base)) ||
                (c.tts_key == c.chat_key && ProviderOrigin(c.tts_url) != ProviderOrigin(c.chat_base)))))
         error = "不同来源的接口请使用各自的密钥";
-    else if (c.chat_model.empty() || c.chat_model.size() > 96 ||
-             !std::all_of(c.chat_model.begin(), c.chat_model.end(), [](char v) {
-                 return Alnum(v) || v == '-' || v == '.' || v == '_' || v == '/' || v == ':';
-             }))
-        error = "聊天模型名称无效";
+    else {
+        auto identifier = [](const std::string& id) {
+            return !id.empty() && id.size() <= 96 && std::all_of(id.begin(), id.end(), [](char v) {
+                return Alnum(v) || v == '-' || v == '.' || v == '_' || v == '/' || v == ':';
+            });
+        };
+        if (!identifier(c.chat_model)) error = "对话模型名称无效";
+        else if (c.openai_asr && !identifier(c.asr_model)) error = "请填写有效的转写模型 ID";
+        else if (c.openai_tts && (!identifier(c.tts_model) || !identifier(c.tts_voice)))
+            error = "请填写有效的合成模型和音色 ID";
+    }
     return error.empty();
 }
 
 namespace contract {
+std::string TranscriptionPrefix(const ProviderConfig& cfg, const std::string& boundary) {
+    const auto part = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"";
+    std::string fields;
+    if (cfg.openai_asr) fields = part + "model\"\r\n\r\n" + cfg.asr_model + "\r\n";
+    return fields + part + "file\"; filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n";
+}
+std::string SpeechRequest(const ProviderConfig& cfg, const std::string& text) {
+    if (cfg.openai_tts)
+        return "{\"model\":" + JsonString(cfg.tts_model) + ",\"voice\":" + JsonString(cfg.tts_voice) +
+               ",\"response_format\":\"pcm\",\"input\":" + JsonString(text) + "}";
+    return "{\"format\":\"pcm\",\"text\":" + JsonString(text) + "}";
+}
+
+static std::string CompactTitle(View input) {
+    std::string out;
+    for (char c : input)
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') out.push_back(c);
+    return out;
+}
+
+bool DeleteCommand(View transcript, std::string& target) {
+    const std::string compact = CompactTitle(transcript);
+    View text(compact);
+    target.clear();
+    for (View p : {"。", "！", ".", "!"})
+        if (text.ends_with(p)) text.remove_suffix(p.size());
+    for (View p : {"请", "帮我"})
+        if (text.starts_with(p)) text.remove_prefix(p.size());
+    bool command = false;
+    for (View verb : {"删除", "删掉", "移除"}) {
+        if (text.starts_with(verb)) {
+            text.remove_prefix(verb.size());
+        } else if ((text.starts_with("把") || text.starts_with("将")) && text.ends_with(verb)) {
+            text.remove_prefix(View("把").size());
+            text.remove_suffix(verb.size());
+        } else continue;
+        command = true;
+        break;
+    }
+    if (!command) return false;
+    if ((text.starts_with("「") && text.ends_with("」")) || (text.starts_with("“") && text.ends_with("”")))
+        text = text.substr(3, text.size() - 6);
+    for (View ambiguous : {"它","这个","那个","这条","那条","全部","所有","所有待办","所有日程","上一条","刚才的"})
+        if (text == ambiguous) return true;
+    target.assign(text);
+    return true;
+}
+
+const planner::Task* UniqueDeleteTarget(View name, const std::vector<planner::Task>& tasks) {
+    if (name.empty()) return nullptr;
+    const planner::Task* match = nullptr;
+    for (const auto& task : tasks) {
+        if (task.kind == planner::ItemKind::Holiday || CompactTitle(task.title) != name) continue;
+        if (match) return nullptr;
+        match = &task;
+    }
+    return match;
+}
+
 // Only a named state change is accepted. An unqualified undo must never fall
 // through to the model and become a new task or a guessed completion.
 ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& tasks, planner::Task& match) {
-    auto normalize = [](View input) {
-        std::string out;
-        for (char c : input)
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') out.push_back(c);
-        return out;
-    };
-    const std::string text = normalize(transcript);
+    const std::string text = CompactTitle(transcript);
     View name(text);
     for (auto s : {View("。"), View("！"), View("."), View("!")})
         if (name.ends_with(s)) name.remove_suffix(s.size());
@@ -411,7 +498,7 @@ ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& ta
     size_t exact_count = 0, partial_count = 0;
     for (const auto& t : tasks) {
         if (t.kind != planner::ItemKind::Todo && t.kind != planner::ItemKind::Calendar) continue;
-        const auto title = normalize(t.title);
+        const auto title = CompactTitle(t.title);
         if (title == name) {
             exact = &t;
             ++exact_count;

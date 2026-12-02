@@ -9,8 +9,13 @@ constexpr size_t kMaxTranscriptBytes = 4096;
 enum class ReopenResult { Other, Matched, Ambiguous };
 ReopenResult ResolveReopen(std::string_view transcript, const std::vector<planner::Task>& tasks,
                            planner::Task& match);
+// A recognized delete command never falls through to model-generated additions.
+bool DeleteCommand(std::string_view transcript, std::string& name);
+const planner::Task* UniqueDeleteTarget(std::string_view name, const std::vector<planner::Task>& tasks);
 bool ValidText(std::string_view text, size_t max_bytes);
 bool ValidWav(const uint8_t* wav, size_t size);
+std::string TranscriptionPrefix(const ProviderConfig& cfg, const std::string& boundary);
+std::string SpeechRequest(const ProviderConfig& cfg, const std::string& text);
 std::string JsonString(std::string_view text);
 bool ParseTranscript(const std::string& body, std::string& transcript);
 // Additions only, as before completion was supported.

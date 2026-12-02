@@ -21,3 +21,6 @@ inline int nvs_set_u32(nvs_handle_t, const char*, uint32_t n) {
     return ESP_OK;
 }
 inline int nvs_commit(nvs_handle_t) { return fail_commit ? ESP_FAIL : ESP_OK; }
+int nvs_get_blob(nvs_handle_t, const char*, void*, size_t*);
+int nvs_set_blob(nvs_handle_t, const char*, const void*, size_t);
+int nvs_erase_key(nvs_handle_t, const char*);

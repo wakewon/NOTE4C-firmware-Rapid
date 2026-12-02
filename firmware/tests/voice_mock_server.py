@@ -34,11 +34,16 @@ class Mock(BaseHTTPRequestHandler):
             if not 0 < n < 1_050_000:
                 raise ValueError("bad request size")
             payload = self.rfile.read(n)
-            if self.path == "/v1/tools/asr":
+            if self.path in ("/v1/tools/asr", "/v1/audio/transcriptions", "/audio/transcriptions"):
                 mime = self.headers.get("Content-Type", "")
                 msg = BytesParser(policy=policy.default).parsebytes(
                     b"Content-Type: " + mime.encode("ascii") + b"\r\n\r\n" + payload)
                 files = list(msg.iter_parts())
+                if self.path.endswith("/audio/transcriptions"):
+                    models = [p for p in files if p.get_param("name", header="Content-Disposition") == "model"]
+                    if len(models) != 1 or not models[0].get_content().strip():
+                        raise ValueError("expected transcription model")
+                    files.remove(models[0])
                 if len(files) != 1 or files[0].get_param("name", header="Content-Disposition") != "file":
                     raise ValueError("missing WAV part")
                 with wave.open(io.BytesIO(files[0].get_payload(decode=True))) as w:
@@ -56,10 +61,13 @@ class Mock(BaseHTTPRequestHandler):
                     "overnight": "明晚十点到后天早上六点值班，凌晨两点巡检。",
                     "soon": "两分钟后做语音联调自检。",
                     "done": "第一项已经做完了。",
+                    "delete": "删除语音联调自检。",
                 }.get(scenario, "明天下午三点做语音联调自检。")
+                if scenario == "delete":
+                    self.server.turn += 1  # Named deletion is resolved by the device after ASR.
                 self.json({"request_id": "local-mock", "text": text,
                            "duration_ms": len(samples) * 1000 // 32000})
-            elif self.path == "/chat/completions":
+            elif self.path in ("/chat/completions", "/v1/chat/completions"):
                 q = json.loads(payload)
                 if (q["messages"][-1]["role"] != "user" or not q["messages"][-1]["content"]
                         or q["response_format"]["type"] != "json_object" or q["stream"]):
@@ -105,10 +113,18 @@ class Mock(BaseHTTPRequestHandler):
                 print("CHAT returned", scenario, flush=True)
                 self.json({"choices": [{"index": 0, "finish_reason": "stop", "message": {
                     "role": "assistant", "content": content}}]})
-            elif self.path == "/v1/tools/tts":
+            elif self.path in ("/v1/tools/tts", "/v1/audio/speech", "/audio/speech"):
                 q = json.loads(payload)
-                if q["format"] != "pcm" or not q["text"].strip():
+                if self.path.endswith("/audio/speech"):
+                    valid = q.get("model") and q.get("voice") and q.get("input") and q.get("response_format") == "pcm"
+                else:
+                    valid = q.get("format") == "pcm" and q.get("text", "").strip()
+                if not valid:
                     raise ValueError("invalid TTS request")
+                if self.server.tts_failures > 0:
+                    self.server.tts_failures -= 1
+                    self.send_error(503)
+                    return
                 tone = b"".join(struct.pack("<h",int(400*math.sin(2*math.pi*220*t/24_000)))
                                 for t in range(7200))
                 print("TTS returned 300 ms of synthetic PCM16 at 24 kHz",flush=True)
@@ -129,11 +145,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1",help="Computer's reachable LAN IPv4 address")
     parser.add_argument("--port", type=int, default=18787)
-    parser.add_argument("--scenarios", nargs="+", choices=("ready", "invalid", "clarify", "overnight", "soon", "wrapped", "ambiguous", "done"), default=["ready"])
+    parser.add_argument("--scenarios", nargs="+", choices=("ready", "invalid", "clarify", "overnight", "soon", "wrapped", "ambiguous", "done", "delete"), default=["ready"])
+    parser.add_argument("--tts-failures", type=int, default=0, help="Return HTTP 503 for the first N synthesis requests")
     args = parser.parse_args()
     with ScenarioServer((args.bind, args.port), Mock) as server:
         server.turn = 0
         server.scenarios = args.scenarios
+        server.tts_failures = args.tts_failures
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -26,6 +26,8 @@ struct ProviderConfig {
     int cache_hours = 0;
     bool full_urls = false;
     std::string tts_url, tts_key;
+    bool openai_asr = false, openai_tts = false;
+    std::string asr_model, tts_model, tts_voice;
     std::string Endpoint(VoiceApi api) const;
     const std::string& SpeechKey() const;
 };
@@ -39,6 +41,8 @@ struct Intent {
 constexpr size_t kMaxListedTasks = 20;
 
 std::string ProviderOrigin(std::string_view url);
+enum class KeyReuse { Independent, ChatForTranscription, TranscriptionForChat };
+bool ResolveProviderKeys(ProviderConfig& next, const ProviderConfig* previous, KeyReuse reuse, std::string& error);
 bool ValidateProviderConfig(const ProviderConfig& config, std::string& error);
 // Views borrow text. Synthesize and play each chunk before requesting the next.
 bool SplitSpeechText(std::string_view text, std::vector<std::string_view>& chunks);
@@ -50,6 +54,9 @@ bool Transcribe(const ProviderConfig& config, const uint8_t* wav, size_t wav_siz
 bool ExtractIntent(const ProviderConfig& config, const std::string& transcript, int reference_date,
                    int reference_minutes, const std::vector<planner::Task>& open_tasks, Intent& intent,
                    std::string& error);
+// A due alert has a shorter deadline than a background prefetch. Only transport
+// failures and transient server responses are eligible for its one quick retry.
+struct SpeechAttempt { int timeout_ms; bool retryable = false; };
 bool Synthesize(const ProviderConfig& config, const std::string& text, std::vector<int16_t>& pcm16k,
-                std::string& error);
+                std::string& error, SpeechAttempt* attempt = nullptr);
 }  // namespace voice

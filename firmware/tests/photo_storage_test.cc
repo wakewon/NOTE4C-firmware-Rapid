@@ -12,6 +12,11 @@
 #include "settings.h"
 
 static const char *stop_before_rename = nullptr, *fail_open = nullptr;
+static const char* stop_before_unlink = nullptr;
+static int checked_unlink(const char* path) {
+    if (stop_before_unlink && !strcmp(stop_before_unlink, path)) _exit(74);
+    return unlink(path);
+}
 static int checked_rename(const char* from, const char* to) {
     if (stop_before_rename && !strcmp(stop_before_rename, from)) _exit(73);
     return rename(from, to);
@@ -25,7 +30,9 @@ static FILE* checked_open(const char* path, const char* mode) {
 }
 #define rename checked_rename
 #define fopen checked_open
+#define unlink checked_unlink
 #include "common/photo_storage.cc"
+#undef unlink
 #undef fopen
 #undef rename
 
@@ -125,6 +132,55 @@ int main() {
     fail_open = kMarkerTmp;
     assert(photo_delete(b.id) == 0);
     fail_open = nullptr;
+    reboot();
+    assert(photo_get_count() == 0);
+    auto c = row("test-c", "third");
+    const std::vector<std::string> original{a.id, b.id, c.id}, final{c.id, a.id};
+    assert(photo_save(&a, old_pixels.data()) == 0 && photo_save(&b, old_pixels.data()) == 0 &&
+           photo_save(&c, next_pixels.data()) == 0);
+    assert(photo_apply_layout(original, {a.id, a.id}) == PhotoEditResult::Invalid);
+    assert(photo_apply_layout(original, {"absent"}) == PhotoEditResult::Invalid);
+    assert(photo_apply_layout({a.id, b.id}, {}) == PhotoEditResult::Conflict);
+    for (auto stage : {kIndex, kMarkerTmp}) {
+        fail_open = stage;
+        assert(photo_apply_layout(original, final) == PhotoEditResult::StorageError);
+        fail_open = nullptr;
+        assert(photo_get_count() == 3);
+        assert(photo_get_by_index(0, &first) == 0 && !strcmp(first.id, a.id));
+        assert(photo_exists(b.id));
+    }
+    char removed_path[PHOTO_MAX_PATH];
+    assert(make_photo_path(b.id, removed_path));
+    for (const auto* stage : {kMarkerTmp, kIndex, static_cast<const char*>(removed_path)}) {
+        auto child = fork();
+        assert(child >= 0);
+        if (!child) {
+            if (stage == removed_path) stop_before_unlink = stage;
+            else stop_before_rename = stage;
+            photo_apply_layout(original, final);
+            _exit(1);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+        assert(WEXITSTATUS(status) == (stage == removed_path ? 74 : 73));
+        reboot();
+        if (stage == kMarkerTmp) {
+            assert(photo_get_count() == 3 && photo_exists(b.id));
+        } else {
+            assert(photo_get_count() == 2 && !photo_exists(b.id));
+            assert(!std::filesystem::exists(removed_path));
+            assert(photo_get_by_index(0, &first) == 0 && !strcmp(first.id, c.id));
+            verify(a.id, "first", 0x55);
+            verify(c.id, "third", 0xff);
+            if (stage == kIndex) {
+                assert(photo_save(&b, old_pixels.data()) == 0);
+                assert(photo_apply_layout({c.id, a.id, b.id}, original) == PhotoEditResult::Saved);
+            }
+        }
+    }
+    assert(photo_apply_layout(original, final) == PhotoEditResult::Saved);
+    assert(photo_apply_layout(final, {a.id, c.id}) == PhotoEditResult::Saved);
+    assert(photo_apply_layout({a.id, c.id}, {}) == PhotoEditResult::Saved);
     reboot();
     assert(photo_get_count() == 0);
     char id[16]{};

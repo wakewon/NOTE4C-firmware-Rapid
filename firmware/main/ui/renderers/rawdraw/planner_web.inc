@@ -29,10 +29,10 @@ button:disabled{opacity:.55}.primary{background:#9d2923;color:white;border-color
 
 :root{--ink:#24251f;--accent:#9e3328;--paper:#f6f4ed}body{background:var(--paper);color:var(--ink)}
 main{max-width:1020px;margin:0 auto;padding:26px clamp(16px,4vw,40px) 48px}header{border-top:7px solid var(--ink);border-bottom:0;padding:17px 0}header a{font-size:14px}
-.tabs{display:flex;gap:4px;border-bottom:1px solid #aaa799;padding:0 0 8px;flex-wrap:wrap}.tabs a{padding:8px 16px;text-decoration:none;border-radius:3px;font-weight:650}.tabs a[aria-current]{background:var(--ink);color:white}
+
 .workspace{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(260px,.8fr);gap:26px;align-items:start}.records{grid-column:1;grid-row:1}.item-form{grid-column:2;grid-row:1;margin:0}.summary,.bar,.buttons{display:flex;gap:10px;align-items:center;justify-content:space-between}.buttons{justify-content:flex-start;flex-wrap:wrap}.event,.task{padding:14px 0;border-bottom:1px solid #d8d4c8}.event{display:grid;gap:6px}button{min-height:38px}.task input{flex:none;width:23px;height:23px;cursor:pointer}.task{flex-wrap:wrap}.item{min-width:120px}fieldset{border:0;padding:0;min-width:0}.advanced,#graph-subscription-panel{margin:14px 0;border-top:1px solid #d2cabd;padding-top:12px}summary{cursor:pointer;font-weight:600}
 #sync-panel{max-width:720px}#sync-panel form{margin-top:10px}#status:empty{min-height:0;margin:14px 0}#graph-sources select{max-width:100%}.dates{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px}.dates label,.workspace>*{min-width:0!important}input[type=date],input[type=time]{min-width:0;-webkit-appearance:none;appearance:none}.summary,.bar{flex-wrap:wrap}#outlook-code{letter-spacing:.08em}input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
-@media(max-width:680px){main{padding:12px 14px 32px}.tabs a{padding:8px 12px}.workspace{display:flex;flex-direction:column;gap:18px}.workspace>*{width:100%}.records{order:1}.item-form{order:2}.task button{min-height:40px}.dates label{min-width:118px}}
+@media(max-width:680px){main{padding:12px 14px 32px}.workspace{display:flex;flex-direction:column;gap:18px}.workspace>*{width:100%}.records{order:1}.item-form{order:2}.task button{min-height:40px}.dates label{min-width:118px}}
 )PLANNER"
 #include "management_nav_css.inc"
 R"PLANNER(</style></head><body><main>
@@ -58,7 +58,7 @@ R"PLANNER(</style></head><body><main>
 <div id="tasks"></div>
 <details id="history" hidden><summary id="history-label"></summary><div id="older"></div></details>
 </section></section><section id="sync-panel" hidden><h2>同步服务</h2>
-<form id="service-form"><fieldset disabled id="service-fields">
+<form id="service-form" class="manage-card"><fieldset disabled id="service-fields">
 <label>日历服务<select id="calendar"><option value="none">不同步</option><option value="outlook">Outlook</option><option value="caldav">CalDAV 日历</option></select></label>
 <div id="dav-event-fields"><label>日历服务器或集合地址<input id="calendar_url" type="url" placeholder="https://…/calendar/"></label>
 <label>日历账号<input id="calendar_user" autocomplete="off"></label><label>日历专用密码<input id="calendar_password" type="password" autocomplete="new-password"></label>
@@ -76,7 +76,7 @@ R"PLANNER(</style></head><body><main>
 <small>默认仅清理设备。关联两个服务的事项，只有两边期限均届满并均允许删除时才处理云端。版本冲突、邀请或重复日程优先保留。</small>
 </details><details class="advanced"><summary>自动同步频率</summary>
 <label>待办检查间隔<select id="reminder_interval"></select></label><label>日历检查间隔<select id="calendar_interval"></select></label>
-<small>按需连接时，设备按「定时联网」的间隔连网校时，再检查到期的服务和本机改动。待办、日历和失败重试共用连接。手动同步可立即联网。</small>
+<small>按需连接时，设备在「定时联网」时校时，检查待办和日历的变更。手动同步、语音录入和缺少缓存的到期播报可立即联网，顺带处理到期的同步。按键编辑会留到下次连接。</small>
 </details><details class="advanced"><summary>上传本机历史事项</summary>
 <p><small>未完成待办和仍在进行或尚未开始的日程会自动合并。以下两项默认关闭，只影响从本机上传。</small></p>
 <label><input type="checkbox" id="push_completed"> 也上传本机已完成待办</label>
@@ -85,7 +85,7 @@ R"PLANNER(</style></head><body><main>
 </fieldset></form><p id="service-status" role="status"></p><section class="advanced" id="outlook-advanced"><h2>Outlook 账号</h2>
 <label id="outlook-client-field">公共客户端应用 ID<input id="outlook-id" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" maxlength="36" autocapitalize="none" spellcheck="false"></label>
 <div class="actions"><button type="button" id="outlook-save">保存应用 ID</button><button class="primary" type="button" id="outlook-login" hidden>开始微软授权</button><button type="button" id="outlook-forget" hidden>解除绑定</button></div>
-<p id="outlook-result" role="status"></p><p id="outlook-flow" hidden>在<a id="outlook-link" target="_blank" rel="noopener noreferrer">微软验证页面</a>输入 <strong id="outlook-code"></strong> 并确认日历权限。</p></section><details id="graph-subscription-panel"><summary>Outlook 高级设置 · 订阅与同步范围</summary><form id="graph-subscriptions">
+<p id="outlook-result" role="status"></p><p id="outlook-flow" hidden>在<a id="outlook-link" target="_blank" rel="noopener noreferrer">微软验证页面</a>输入 <strong id="outlook-code"></strong> 并确认日历权限。</p></section><details id="graph-subscription-panel"><summary>Outlook 高级设置 · 订阅与同步范围</summary><form id="graph-subscriptions" class="manage-card">
 <label>从今天起同步未来 <select id="graph-months" aria-label="日历滚动范围"></select></label>
 <div id="graph-sources"></div><div class="actions"><button class="primary">保存订阅并同步</button> <button type="submit" name="reset">恢复默认订阅</button></div><p id="graph-result" role="status" aria-live="polite"></p><small id="graph-range" class="form-note"></small><small class="form-note" id="graph-coverage"></small></form></details>
 <footer><h2>纪念日与资讯</h2><label>轮播间隔<select id="board-minutes"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select></label><div class="actions"><button type="button" id="save-board">保存轮播间隔</button></div><p role="status" id="board-result"></p></footer>
