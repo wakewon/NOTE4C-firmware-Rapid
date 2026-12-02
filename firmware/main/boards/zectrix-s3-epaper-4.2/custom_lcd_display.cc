@@ -474,6 +474,13 @@ bool CustomLcdDisplay::FrameWaitingToStart(int64_t input_us) {
     return waiting;
 }
 
+int64_t CustomLcdDisplay::ColorFrameStartedAt(uint32_t frame) {
+    if (!frame || !LockFramebuffer(0)) return 0;
+    const auto started = color_clock_.Started(frame);
+    UnlockFramebuffer();
+    return started;
+}
+
 bool CustomLcdDisplay::FrameWasVisibleAt(int64_t release_us) {
     if (!LockFramebuffer(10)) return false;
     const auto n = lcd_spi_data.buffer_len;
@@ -886,6 +893,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         menu_entry = menu_preflash_requested_;
         menu_preflash_requested_ = false;
         sending_frame_ = true;
+        const auto color_frame = color_clock_.Frame();
         last_snapshot_us_ = esp_timer_get_time();
         memcpy(tx_buf, buffer, lcd_spi_data.buffer_len);
         xSemaphoreGive(dirty_mutex);
@@ -914,6 +922,8 @@ void CustomLcdDisplay::refresh_task_loop() {
             maybe_log_stats(last_sample_tick);
             bool fire_idle_cb = false;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+            // Identical pixels already on native-colour glass need no extra waveform.
+            if (prev_buffer_synced && !fast_bw_since_full_) color_clock_.Start(color_frame, last_snapshot_us_);
             sending_frame_ = false;
             refresh_in_progress = false;
             UpdateDisplayBusyLocked();
@@ -1028,6 +1038,11 @@ void CustomLcdDisplay::refresh_task_loop() {
             return static_cast<unsigned>((esp_timer_get_time() - refresh_started_us) / 1000);
         };
         if (should_full) {
+            if (color_frame) {
+                xSemaphoreTake(dirty_mutex, portMAX_DELAY);
+                color_clock_.Start(color_frame, refresh_started_us);
+                xSemaphoreGive(dirty_mutex);
+            }
             stat_full++;
             if (idle_full) {
                 stat_idle_full++;

@@ -86,6 +86,9 @@ public:
     bool AllowsInputDuringRefresh() const;
     bool FrameWaitingToStart(int64_t input_us);
     bool FrameWasVisibleAt(int64_t release_us);
+    // Called while drawing under the framebuffer mutex, so the tag travels with its pixels.
+    void TrackColorFrameLocked(uint32_t frame) { color_clock_.Track(frame); }
+    int64_t ColorFrameStartedAt(uint32_t frame);
     // Force a full e-paper refresh on the next immediate update.
     void RequestUrgentFullRefresh() override;
 
@@ -243,6 +246,7 @@ private:
     void CommitWaveformLocked();
     bool sending_frame_ = false;
     int64_t last_snapshot_us_ = 0;
+    ssd2683_fast_bw::ColorFrameClock color_clock_;
     int64_t frame_visible_since_us_ = 0;
     bool prev_buffer_synced = false;  // 标志：prev_buffer 是否已与屏幕同步
     bool refresh_in_progress = false;

@@ -17,6 +17,8 @@ async function embedded(name) {
   return parts.join('');
 }
 const html=await embedded('gallery_web.inc'), home=await embedded('management_web.inc'), voice=await embedded('voice_web.inc');
+const planner=await embedded('planner_web.inc')+await embedded('calendar_editor.inc')+'</main></body></html>';
+let noticeSeconds=120, failNotice=true;
 let voiceConfig={mock:false,configured:true,audio_base:'https://audio.example.org',chat_base:'https://chat.example.org',chat_model:'chat-test',cache_hours:0,has_audio_key:true,has_chat_key:true};
 const serverSource=await readFile(new URL('ap_transfer_server.cc',source),'utf8');
 const manage=serverSource.match(/R"JS\(\s*(function manageSaved[\s\S]*?)\)JS"/);
@@ -43,6 +45,7 @@ const server=createServer(async(req,res)=>{
     if(path==='/gallery')return send(html.replace('</head>','<script defer src="/test.js"></script></head>'),'text/html;charset=utf-8');
     if(path==='/')return send(home,'text/html;charset=utf-8');
     if(path==='/voice')return send(voice,'text/html;charset=utf-8');
+    if(path==='/planner')return send(planner,'text/html;charset=utf-8');
     if(path==='/manage.js')return send(manage[1],'application/javascript');
     if(path==='/test.js')return send(suite,'application/javascript');
     if(path==='/qa-calls')return send(calls);
@@ -55,6 +58,14 @@ const server=createServer(async(req,res)=>{
     if(req.method!=='GET')assert.equal(req.headers['x-note4c-ui'],'1','same-origin management write');
     const data=req.headers['content-type']==='application/json'?JSON.parse(body):{};
     calls.push({path,method:req.method,id:id||data.id,data});
+    if(path==='/api/agenda/settings')return send({calendar:'none',reminder:'none',reminder_days:-1,calendar_days:-1});
+    if(path==='/api/tasks'){
+      if(req.method==='GET')return send({revision:1,utc_offset:480,epoch:1800000000,fold_cutoff:0,tasks:[],notice_seconds:noticeSeconds});
+      assert.equal(data.op,'notice_hold');
+      assert.ok(Number.isInteger(data.seconds)&&data.seconds>=0&&data.seconds<=300&&data.seconds%30===0);
+      if(failNotice){failNotice=false;return send({error:'未保存，请重试'},'application/json',503)}
+      noticeSeconds=data.seconds;return send({success:true});
+    }
     if(path==='/api/voice/settings'){
       if(req.method==='GET')return send(voiceConfig);
       assert.equal(data.asr_protocol,'openai');assert.equal(data.tts_protocol,'openai');

@@ -490,6 +490,7 @@ public:
     void AddReminderNotice(reminder::Notice notice);
     void ClearReminderNotice(bool by_key);
     bool HasReminderNotice() const { return !reminders_.empty(); }
+    int64_t ReminderColorStartedAt() const;
     bool PrepareGalleryInteractiveWakeFrame(
         int retained_index, bool retained_fullscreen,
         const rawdraw::ButtonEvent& wake_event);
@@ -627,6 +628,8 @@ private:
 
     std::vector<reminder::Notice> reminders_;
     size_t reminder_index_ = 0;
+    uint32_t reminder_frame_ = 0;
+    void SelectReminderLocked(size_t index);
 
     // Global quick switch overlay
     std::atomic<bool> menu_frame_active_{false};

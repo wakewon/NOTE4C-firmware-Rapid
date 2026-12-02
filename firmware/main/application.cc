@@ -60,14 +60,15 @@ constexpr int kSettingsRestartIndex = 1;
 constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
 constexpr int kSettingsReminderVolumeIndex = 6;
-constexpr int kSettingsOutlookIndex = 7;
-constexpr int kSettingsOfficialIndex = 8;
-constexpr int kSettingsSlideshowIndex = 10;
-constexpr int kSettingsBoardIndex = 11;
-constexpr int kSettingsNetworkSyncIndex = 13;
-constexpr int kSettingsWifiIndex = 14;
-constexpr int kSettingsHttpServerIndex = 15;
-constexpr int kSettingsLanIpIndex = 16;
+constexpr int kSettingsReminderHoldIndex = 7;
+constexpr int kSettingsOutlookIndex = 8;
+constexpr int kSettingsOfficialIndex = 9;
+constexpr int kSettingsSlideshowIndex = 11;
+constexpr int kSettingsBoardIndex = 12;
+constexpr int kSettingsNetworkSyncIndex = 14;
+constexpr int kSettingsWifiIndex = 15;
+constexpr int kSettingsHttpServerIndex = 16;
+constexpr int kSettingsLanIpIndex = 17;
 
 const char* ReminderSoundLabel(reminder::Sound sound) {
     switch (sound) {
@@ -81,6 +82,11 @@ const char* ReminderSoundLabel(reminder::Sound sound) {
 
 const char* ReminderVolumeLabel(int percent) {
     return percent <= reminder::kVolumeLevels[0] ? "低" : percent >= reminder::kVolumeLevels[2] ? "高" : "中";
+}
+std::string ReminderHoldLabel(int seconds) {
+    if (!seconds) return "不自动收起";
+    if (seconds < 60) return "30 秒";
+    return std::to_string(seconds / 60) + (seconds % 60 ? " 分 30 秒" : " 分钟");
 }
 constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
@@ -1088,6 +1094,12 @@ void Application::Initialize(bool display_stall_recovery_boot,
                              sr->UpdateItem(kSettingsReminderVolumeIndex, ReminderVolumeLabel(next));
                              reminder::Preview();
                          }});
+        items.push_back({"提醒屏停留", ReminderHoldLabel(reminder::HoldSeconds()), nullptr,
+                         rawdraw::SettingsItemType::Action, false, [sr]() {
+            const int current = reminder::HoldSeconds();
+            const int next = current == reminder::kMaxHoldSeconds ? 0 : current + reminder::kHoldStepSeconds;
+            if (reminder::SetHoldSeconds(next)) sr->UpdateItem(kSettingsReminderHoldIndex, ReminderHoldLabel(next));
+        }});
         items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
         items.push_back(
@@ -1161,6 +1173,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
              {std::pair{kSettingsRestartIndex, "重启"}, std::pair{kSettingsTimeZoneIndex, "时区"},
               std::pair{kSettingsReminderSoundIndex, "待办提醒"},
               std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
+              std::pair{kSettingsReminderHoldIndex, "提醒屏停留"},
               std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "日历同步"},
               std::pair{kSettingsOfficialIndex, "待办同步"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
               std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "网页管理"},
@@ -1446,6 +1459,7 @@ void Application::OnBootLongPress(uint32_t releases) {
     if (ExitWifiConfigPortal("BOOT long press")) return;
     if (rawdraw_ui_manager_->CanStartVoiceCapture()) {
         if (boot_release_count_.load() != releases) return;
+        if (rawdraw_ui_manager_->HasReminderNotice()) reminder::DismissNotice(true);
         if (voice::StartRecording() && releases != boot_release_count_.load()) voice::FinishRecording();
         rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::VoiceMemos);
         return;
@@ -1529,6 +1543,7 @@ int64_t Application::InteractiveWindowUs() const {
 }
 
 void Application::NoteButtonActivity() {
+    EndLowPowerWait("button");
     const int64_t now_us = esp_timer_get_time();
     interactive_idle_since_us_ = now_us;
     last_input_us_ = now_us;
@@ -2217,17 +2232,19 @@ void Application::InitializePowerManagement() {
 // A slideshow wake spends ~23 of its ~27 s waiting for the panel to finish
 // its waveform, and at 240 MHz that idle wait was most of the energy the
 // wake cost. Inside this window the chip light-sleeps between BUSY polls
-// instead. Only where nothing can need it awake: a scheduled wake that no key
-// has turned interactive, on battery, with no network session -- the radio
-// and the USB console do not survive light sleep, and on external power there
-// is nothing to save.
+// instead. A reminder may also stay on the glass for minutes, or until a key.
+// While it is simply being read, the same button-wake light sleep is available
+// on battery once playback and network activity are finished.
 void Application::UpdateLowPowerWait(bool display_busy) {
 #if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE
     if (awake_lock_ == nullptr) {
         return;
     }
-    const bool wanted = scheduler_timer_wake_ && display_busy && !network_sync_pending_ && !voice::MemoBusy() &&
-                        !official::Busy() && !outlook::Busy() && !reminder::Busy() && !quiet_recovery_ &&
+    const bool notice = rawdraw_ui_manager_ && rawdraw_ui_manager_->HasReminderNotice();
+    const bool wait = notice ? !KeepWifiOn() && !wifi_connected_ && !NetworkInUse(esp_timer_get_time())
+                             : scheduler_timer_wake_ && display_busy;
+    const bool wanted = wait && !network_sync_pending_ && !voice::MemoBusy() &&
+                        !official::Busy() && !outlook::Busy() && !reminder::WorkBusy() && !quiet_recovery_ &&
                         !ZectrixIsExternalPowerPresent();
     if (!wanted) {
         EndLowPowerWait(display_busy ? "conditions changed" : "panel idle");
@@ -2247,7 +2264,7 @@ void Application::UpdateLowPowerWait(bool display_busy) {
     }
     low_power_wait_active_ = true;
     low_power_wait_started_us_ = esp_timer_get_time();
-    ESP_LOGI(kTag, "Low-power wait: light sleep allowed until the waveform completes");
+    ESP_LOGI(kTag, "Light sleep allowed during display or reminder wait");
     // Last: from here on the chip may sleep whenever every task is blocked.
     esp_pm_lock_release(awake_lock_);
 #else
@@ -3042,6 +3059,7 @@ void Application::UpdateStatusBarForUi(bool request_refresh) {
         // Evaluate every helper before OR-ing: || would short-circuit and skip
         // the remaining state pushes as soon as one reported a change.
         dirty |= sr && sr->UpdateItem(kSettingsBoardIndex, FormatMinutesLabel(bulletin::RotationMinutes()));
+        dirty |= sr && sr->UpdateItem(kSettingsReminderHoldIndex, ReminderHoldLabel(reminder::HoldSeconds()));
         dirty |= UpdateWifiSettingsItem(
             sr, wifi_policy_, wifi_connected);
         dirty |= sr && sr->UpdateItem(

@@ -1,4 +1,6 @@
 #include "common/reminder_cache.h"
+#include "common/reminders.h"
+#include "boards/zectrix-s3-epaper-4.2/ssd2683_fast_bw.h"
 #include "common/time_zone.h"
 #include <algorithm>
 #include <cassert>
@@ -9,7 +11,38 @@
 #include <unistd.h>
 
 using namespace reminder;
+static void TestNoticeDwell() {
+    constexpr int64_t second = 1000000;
+    ssd2683_fast_bw::ColorFrameClock glass;
+    assert(kDefaultHoldSeconds == 120 && ValidHoldSeconds(0));
+    for (int s = -1; s <= 301; ++s)
+        assert(ValidHoldSeconds(s) == (s >= 0 && s <= 300 && s % 30 == 0));
+    glass.Track(1);
+    const auto old = glass.Frame();
+    // A second alarm arrives while the old snapshot is still being sent.
+    glass.Track(2);
+    glass.Start(old, 100 * second);
+    assert(!NoticeExpired(glass.Started(2), 500 * second, 30));
+    const auto latest = glass.Frame();
+    glass.Start(latest, 510 * second);
+    glass.Track(latest);
+    glass.Start(latest, 530 * second);  // status redraw during dwell
+    for (int s = 30; s <= 300; s += 30) {
+        assert(!NoticeExpired(glass.Started(latest), (510+s)*second-1, s));
+        assert(NoticeExpired(glass.Started(latest), (510+s)*second, s));
+    }
+    assert(!NoticeExpired(glass.Started(latest), 86400 * second, 0));
+    glass.Track(3);  // manually navigating back to the first alarm is a new frame
+    assert(!glass.Started(3) && !glass.Started(latest));
+    glass.Start(3, 600 * second);
+    assert(NoticeExpired(glass.Started(3), 720 * second, kDefaultHoldSeconds));
+    glass.Track(0);  // dismissed before another queued refresh starts
+    glass.Start(3, 730 * second);
+    assert(!glass.Started(3) && !glass.Started(0));
+}
+
 int main() {
+    TestNoticeDwell();
     planner::Task night{1,20261231,1430,"跨年夜班"};
     night.end_date = 20270101; night.end_minutes = 120;
     planner::Task point{2,20270101,30,"检查阀门"};

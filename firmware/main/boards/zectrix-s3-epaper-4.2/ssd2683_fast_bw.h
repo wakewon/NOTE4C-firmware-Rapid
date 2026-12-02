@@ -5,6 +5,23 @@
 
 namespace ssd2683_fast_bw {
 
+// The refresh task can still be driving an old snapshot when the UI changes.
+// Only the first native-colour waveform for the requested frame starts its dwell.
+class ColorFrameClock {
+public:
+    void Track(uint32_t frame) {
+        if (frame != frame_) { frame_ = frame; started_us_ = 0; }
+    }
+    uint32_t Frame() const { return frame_; }
+    void Start(uint32_t snapshot, int64_t now) {
+        if (snapshot && snapshot == frame_ && !started_us_) started_us_ = now;
+    }
+    int64_t Started(uint32_t frame) const { return frame && frame == frame_ ? started_us_ : 0; }
+private:
+    uint32_t frame_ = 0;
+    int64_t started_us_ = 0;
+};
+
 enum class MenuFrame : uint8_t { Outside, Entry, Navigation };
 
 // Coalesce menu navigation while the framebuffer can still change. An isolated

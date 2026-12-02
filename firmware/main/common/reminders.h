@@ -13,7 +13,17 @@ struct Notice {
     int end_date, end_minutes;
 };
 
-void NoteNoticeNavigation();
+constexpr int kDefaultHoldSeconds = 120;
+constexpr int kHoldStepSeconds = 30;
+constexpr int kMaxHoldSeconds = 300;
+constexpr bool ValidHoldSeconds(int seconds) {
+    return seconds >= 0 && seconds <= kMaxHoldSeconds && seconds % kHoldStepSeconds == 0;
+}
+constexpr bool NoticeExpired(int64_t color_started_us, int64_t now_us, int seconds) {
+    return seconds > 0 && color_started_us > 0 && now_us - color_started_us >= int64_t(seconds) * 1000000;
+}
+int HoldSeconds();
+bool SetHoldSeconds(int seconds);
 // How a due reminder is announced. The on-screen notice is shown in every mode.
 // Voice uses a cached clip or requests speech at delivery time, with chime fallback.
 enum class Sound : uint8_t { Voice = 0, Chime = 1, Silent = 2, Off = 3 };
@@ -37,6 +47,7 @@ int NextWakeSeconds();
 bool WantsCacheConnection();
 void NoteConnectionAttempt();
 bool CacheBusy();
+bool WorkBusy();  // audio and cache work, excluding time spent reading the screen
 bool Busy();
 // True while a timed reminder falls due within `seconds`. A timer wake can come
 // a few seconds early (the RTC RC clock drifts against the PCF8563 the system

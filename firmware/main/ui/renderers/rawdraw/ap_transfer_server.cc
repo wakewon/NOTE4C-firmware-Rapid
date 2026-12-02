@@ -16,6 +16,7 @@
 #include "common/voice_contract.h"
 #include "common/outlook_sync.h"
 #include "common/calendar_bulletin.h"
+#include "common/reminders.h"
 #include <ctime>
 #include "settings.h"
 #include "wifi_manager.h"
@@ -941,9 +942,9 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
         const time_t now = time(nullptr);
         const long long epoch = now >= 1577836800 ? static_cast<long long>(now) : 0;
         char prefix[160];
-        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"fold_cutoff\":%d,\"board_minutes\":%d,\"tasks\":[",
+        snprintf(prefix, sizeof(prefix), "{\"revision\":%lu,\"utc_offset\":%d,\"epoch\":%lld,\"fold_cutoff\":%d,\"board_minutes\":%d,\"notice_seconds\":%d,\"tasks\":[",
                  static_cast<unsigned long>(revision), time_zone::OffsetMinutes(), epoch,
-                 planner::AddDays(planner::Today(), -3), bulletin::RotationMinutes());
+                 planner::AddDays(planner::Today(), -3), bulletin::RotationMinutes(), reminder::HoldSeconds());
         std::string response(prefix);
         char fields[320];
         char escaped[2 * planner::kMaxTitleBytes + 8];
@@ -1030,6 +1031,14 @@ esp_err_t ApTransferServer::PlannerTasksHandler(httpd_req_t* req) {
 
     // The time itself comes only from SNTP once Wi-Fi is up; the page may
     // choose the fixed offset it is shown in.
+    if (strcmp(op->valuestring, "notice_hold") == 0) {
+        int64_t seconds;
+        if (!integer("seconds", 0, reminder::kMaxHoldSeconds, seconds) || !reminder::ValidHoldSeconds(seconds))
+            return reply("400 Bad Request", R"({"error":"请选择有效的停留时间"})");
+        if (!reminder::SetHoldSeconds(seconds))
+            return reply("503 Service Unavailable", R"({"error":"提醒屏停留时间未保存，请重试"})");
+        return reply("200 OK", R"({"success":true})");
+    }
     if (strcmp(op->valuestring, "board_interval") == 0) {
         int64_t m;
         if (!integer("minutes", 5, 120, m) || !bulletin::SetRotationMinutes(m))

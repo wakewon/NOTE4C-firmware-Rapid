@@ -212,6 +212,13 @@ void RuntimeGuardSetScheduledWake(bool scheduled_wake) {
     }
 }
 
+void RuntimeGuardNoteReminderVisible(int64_t now_us) {
+    // Intentional dwell can outlast the scheduled wake budget. Display BUSY
+    // and main-loop progress retain their independent watchdog deadlines.
+    if (s_scheduled_wake.load(std::memory_order_acquire))
+        s_scheduled_wake_since_us.store(now_us, std::memory_order_release);
+}
+
 void RuntimeGuardRegisterDisplay(CustomLcdDisplay* display) {
     s_display.store(display, std::memory_order_release);
 }

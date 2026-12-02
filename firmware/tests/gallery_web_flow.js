@@ -144,11 +144,23 @@
     await until(()=>field('share').checked&&field('audioKeyField').hidden&&!field('save').disabled&&!field('chatKey').value,'shared key restored after saving');
     const posted=(await calls()).filter(c=>c.path==='/api/voice/settings'&&c.method==='POST').at(-1).data;
     assert(posted.use_chat_key&&posted.chat_key==='fixture-updated'&&!posted.audio_key,'key submitted only once');
+    frame.src='/planner#sync';
+    await until(()=>field('sync-panel')&&!field('sync-panel').hidden&&field('notice-seconds').value==='120','reminder duration loaded');
+    assert([...field('notice-seconds').options].map(o=>+o.value).join() === '30,60,90,120,150,180,210,240,270,300,0','duration choices');
+    change('notice-seconds','0');field('save-notice').click();
+    await until(()=>field('notice-result').textContent.includes('请重试')&&!field('save-notice').disabled,'duration write failure');
+    assert(field('notice-seconds').value==='0','retry keeps selected duration');
+    for(const seconds of [0,30,300]){
+      change('notice-seconds',String(seconds));field('save-notice').click();
+      await until(()=>!field('save-notice').disabled&&field('notice-result').querySelector('.saved-note'),'duration saved');
+      await new Promise(resolve=>{frame.addEventListener('load',resolve,{once:true});frame.contentWindow.location.reload()});
+      await until(()=>!field('sync-panel').hidden&&field('notice-seconds').value===String(seconds),'duration persisted');
+    }
     frame.src='/';await until(()=>field('sleep'),'management menu');
     frame.contentWindow.confirm=()=>false;field('sleep').click();assert(!field('sleep').disabled,'cancel end session');
     frame.contentWindow.confirm=()=>true;field('sleep').click();await until(()=>field('endActions').hidden,'sleep from home');
     assert((await calls()).some(c=>c.path==='/settings'&&c.data.sleep&&c.data.wifi_enabled===false),'end session payload');
-    report='PASS album drafts, conflicts, batch deletes, metadata, uploads, slideshow, voice protocols and session controls';
+    report='PASS album editing, uploads, slideshow, voice protocols, reminder duration and session controls';
   } catch(error){report='FAIL '+error.message+'\n'+error.stack}
   await fetch('/qa-result',{method:'POST',body:report});
   window.webkit?.messageHandlers?.qa?.postMessage(report);

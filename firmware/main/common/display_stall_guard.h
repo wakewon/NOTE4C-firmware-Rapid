@@ -19,6 +19,7 @@ void StartDisplayStallGuard();
 // Main-task progress and state published to the independent guard.
 void RuntimeGuardNoteProgress(RuntimeGuardPhase phase);
 void RuntimeGuardSetScheduledWake(bool scheduled_wake);
+void RuntimeGuardNoteReminderVisible(int64_t now_us);
 void RuntimeGuardRegisterDisplay(CustomLcdDisplay* display);
 
 // A guard recovery uses esp_restart(). main.cc consumes its RTC-retained record

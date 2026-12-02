@@ -793,7 +793,7 @@ bool RawDrawUiManager::RenderActivePageToFramebuffer() {
     menu_frame_active_.store((quick_switch_open_ || current_page_ == RawDrawPageId::Settings) &&
                              reminders_.empty(), std::memory_order_release);
     if (!lcd_->LockFramebuffer(kFramebufferLockTimeoutMs)) {
-        if (quick_switch_open_ || current_page_ == RawDrawPageId::Settings) {
+        if (quick_switch_open_ || current_page_ == RawDrawPageId::Settings || !reminders_.empty()) {
             RequestActivePageRefresh(RefreshIntent::FastBwDeferredInteraction);
         }
         ESP_LOGW(kTag, "Framebuffer busy for %ums; active page not re-rendered",
@@ -1117,12 +1117,11 @@ bool RawDrawUiManager::DispatchInput(const rawdraw::ButtonEvent& event) {
         if (event.type == rawdraw::ButtonEvent::kDownClick || event.type == rawdraw::ButtonEvent::kUpClick) {
             if (reminders_.size() > 1) {
                 {
-                    reminder::NoteNoticeNavigation();
                     std::lock_guard lock(ui_state_mutex_);
                     const size_t count = reminders_.size();
-                    reminder_index_ = (reminder_index_ + (event.type == rawdraw::ButtonEvent::kDownClick ? 1 : count - 1)) % count;
+                    SelectReminderLocked((reminder_index_ + (event.type == rawdraw::ButtonEvent::kDownClick ? 1 : count - 1)) % count);
                 }
-                RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+                RefreshActivePage(RefreshIntent::FastBwQuality);
             }
             return true;
         }
@@ -1245,6 +1244,7 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
     }
     framebuffer_date_key_ = CurrentLocalDateKey();
     std::lock_guard<std::mutex> lock(ui_state_mutex_);
+    lcd_->TrackColorFrameLocked(reminders_.empty() ? 0 : reminder_frame_);
     const rawdraw::DeviceIndicators indicators{BatteryStep(status_bar_data_.battery_level),
                                                status_bar_data_.battery_charging,
                                                status_bar_data_.battery_alert,
@@ -1575,7 +1575,7 @@ void RawDrawUiManager::TriggerRefresh(RefreshIntent intent) {
         RecordCurrentFrameAsDisplayed();
         // Give an unattended due task its native red band while it is still
         // visible. A quick dismissal replaces this frame before recovery.
-        if (!reminders_.empty() && !reminders_[reminder_index_].calendar && intent != RefreshIntent::FullColor) {
+        if (!reminders_.empty() && intent != RefreshIntent::FullColor) {
             intent = RefreshIntent::FastBwQuality;
         } else if (current_page_ == RawDrawPageId::Calendar && !quick_switch_open_ && reminders_.empty()) {
             if (calendar_renderer_->TakeCompletionRefresh()) intent = RefreshIntent::FullColor;
@@ -1799,9 +1799,18 @@ void RawDrawUiManager::AddReminderNotice(reminder::Notice notice) {
         std::lock_guard lock(ui_state_mutex_);
         if (reminders_.size() == planner::kMaxTasks) reminders_.pop_back();
         reminders_.insert(reminders_.begin(), std::move(notice));
-        reminder_index_ = 0;
+        SelectReminderLocked(0);
     }
-    RefreshActivePage(RefreshIntent::FastBwDeferredInteraction);
+    RefreshActivePage(RefreshIntent::FastBwQuality);
+}
+
+void RawDrawUiManager::SelectReminderLocked(size_t index) {
+    reminder_index_ = index;
+    if (++reminder_frame_ == 0) ++reminder_frame_;
+}
+
+int64_t RawDrawUiManager::ReminderColorStartedAt() const {
+    return lcd_ && !reminders_.empty() ? lcd_->ColorFrameStartedAt(reminder_frame_) : 0;
 }
 
 void RawDrawUiManager::ClearReminderNotice(bool by_key) {

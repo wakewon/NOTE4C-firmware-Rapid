@@ -89,6 +89,9 @@ R"PLANNER(</style></head><body><main>
 <label>从今天起同步未来 <select id="graph-months" aria-label="日历滚动范围"></select></label>
 <div id="graph-sources"></div><div class="actions"><button class="primary">保存订阅并同步</button> <button type="submit" name="reset">恢复默认订阅</button></div><p id="graph-result" role="status" aria-live="polite"></p><small id="graph-range" class="form-note"></small><small class="form-note" id="graph-coverage"></small></form></details>
 <footer><h2>纪念日与资讯</h2><label>轮播间隔<select id="board-minutes"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option></select></label><div class="actions"><button type="button" id="save-board">保存轮播间隔</button></div><p role="status" id="board-result"></p></footer>
+<footer><h2>到期提醒</h2><label>提醒屏停留<select id="notice-seconds"></select></label>
+<small class="form-note">从本条提醒开始全彩刷新时计时。新提醒会优先显示，短按 BOOT 可收起整组。</small>
+<div class="actions"><button type="button" id="save-notice">保存停留时间</button></div><p role="status" id="notice-result"></p></footer>
 <footer><h2>时间与时区</h2><p id="clock-state">正在读取设备时间…</p>
 <label>时区<select id="zone"></select></label>
 <div class="actions"><button id="save-zone" type="button">保存时区</button></div>
@@ -101,6 +104,12 @@ R"PLANNER(</style></head><body><main>
 </section><script>
 'use strict';
 const el=id=>document.getElementById(id);
+const hold=el('notice-seconds');
+for(let s=30;s<=300;s+=30)hold.add(new Option(s===30?'30 秒':Math.floor(s/60)+(s%60?' 分 30 秒':' 分钟'),s));
+hold.add(new Option('不自动收起',0));
+hold.value='120';
+let holdEdited=false;
+hold.onchange=()=>{holdEdited=true};
 for(const id of ['reminder_interval','calendar_interval'])for(const [m,text] of [[10,'10 分钟'],[30,'30 分钟'],[60,'1 小时'],[360,'6 小时'],[720,'12 小时'],[1440,'每天'],[2880,'每两天'],[10080,'每周']])document.getElementById(id).add(new Option(text,m));
 let serviceConfig=null,settingsBusy=false,outlookLinked=false;
 const secretIds=['calendar_password','todo_password','token'];
@@ -458,6 +467,7 @@ async function load(){
   if(data.utc_offset!==offset){offset=data.utc_offset;if(!editId&&!draftChanged)resetEditor()}
   el('sync-status').textContent=data.official_status;el('sync').hidden=false;checkPending=!!data.check_pending;
   el('board-minutes').value=data.board_minutes??30;
+  if(!holdEdited)hold.value=data.notice_seconds??120;
   showClock(data.epoch);
   allItems=data.tasks;foldCutoff=data.fold_cutoff;render(allItems,foldCutoff);el('save').disabled=false;
   return data.tasks;
@@ -585,12 +595,19 @@ for(const [m,place] of Object.entries(ZONES).sort((a,b)=>a[0]-b[0])){
 el('zone').value=String(offset);
 el('save-zone').onclick=()=>mutate({op:'timezone',utc_offset:Number(el('zone').value)});
 
-el('save-board').onclick=async()=>{
- const b=el('save-board'),msg=el('board-result');b.disabled=true;
- try{const r=await manageFetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'board_interval',minutes:+el('board-minutes').value})});
- if(!r.ok)throw Error((await r.json()).error||'轮播间隔未保存');manageSaved(msg,'资讯轮播间隔已保存')}
- catch(e){msg.textContent=e.message}finally{b.disabled=false}
-};
+function displaySetting(name,input,op,field,label){
+ const button=el('save-'+name),msg=el(name+'-result');
+ button.onclick=async()=>{
+  button.disabled=input.disabled=true;
+  try{const r=await manageFetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,[field]:+input.value})});
+   if(!r.ok)throw Error((await r.json()).error||label+'未保存');
+   if(input===hold)holdEdited=false;
+   manageSaved(msg,label+'已保存');
+  }catch(e){msg.textContent=e.message}finally{button.disabled=input.disabled=false}
+ };
+}
+displaySetting('board',el('board-minutes'),'board_interval','minutes','资讯轮播间隔');
+displaySetting('notice',hold,'notice_hold','seconds','提醒屏停留时间');
 let checkPending=false,watchTimer=0;
 el('sync').onclick=async()=>{
   clearTimeout(watchTimer);
