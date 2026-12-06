@@ -54,6 +54,11 @@ CONFIG_LV_USE_ASSERT_STYLE=y
 CONFIG_LV_FONT_FMT_TXT_LARGE=y
 CONFIG_LV_USE_FONT_COMPRESSED=n
 CONFIG_LV_USE_FONT_PLACEHOLDER=n
+# Nothing is drawn with LVGL (the panel is driven by rawdraw), but
+# lv_display.c still links LV_FONT_DEFAULT: UNSCII 8 is ~2 KB of flash where
+# Montserrat 14 was ~15 KB.
+CONFIG_LV_FONT_DEFAULT_UNSCII_8=y
+CONFIG_LV_FONT_MONTSERRAT_14=n
 CONFIG_LV_USE_LODEPNG=y
 
 # Disable extra widgets to save flash size

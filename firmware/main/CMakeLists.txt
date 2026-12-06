@@ -84,32 +84,16 @@ set(SOURCES
     "common/ble_gatt_service.cc"
     "common/ble_image_receiver.cc"
     "common/holiday_fetcher.cc"
-    "ui/widgets/status_bar.cc"
-    "ui/renderers/rawdraw/ebook_renderer.cc"
-    "ui/renderers/rawdraw/chat_renderer.cc"
     "ui/renderers/rawdraw/settings_renderer.cc"
-    "ui/renderers/rawdraw/wifi_renderer.cc"
-    "ui/renderers/rawdraw/weather_renderer.cc"
-    "ui/renderers/rawdraw/weather_detail_renderer.cc"
-    "ui/renderers/rawdraw/lifebar_renderer.cc"
-    "ui/renderers/rawdraw/almanac_renderer.cc"
-    "ui/renderers/rawdraw/log_renderer.cc"
-    "ui/renderers/rawdraw/yearprogress_renderer.cc"
     "ui/renderers/rawdraw/calendar_renderer.cc"
     "ui/renderers/rawdraw/planner_view.cc"
     "ui/renderers/rawdraw/voice_memo_renderer.cc"
     "ui/renderers/rawdraw/photo_gallery.cc"
     "ui/renderers/rawdraw/photo_detail_renderer.cc"
-    "ui/renderers/rawdraw/news_renderer.cc"
-    "ui/renderers/rawdraw/font_debug_renderer.cc"
-    "ui/renderers/rawdraw/font_metrics_renderer.cc"
     "ui/renderers/rawdraw/ap_transfer_renderer.cc"
     "ui/renderers/rawdraw/ap_transfer_server.cc"
     "ui/rawdraw_ui_manager.cc"
     "ui/epd_refresh.cc"
-    "streaming/text_chunker.cc"
-    "streaming/tts_streamer.cc"
-    "streaming/stream_pipeline.cc"
 )
 
 set(INCLUDE_DIRS
@@ -124,9 +108,7 @@ set(INCLUDE_DIRS
     "ui/renderers"
     "ui/renderers/common"
     "ui/renderers/rawdraw"
-    "streaming"
     "protocols"
-    "components/78__esp-ml307/include"
     "boards/common"
     "rawdraw"
     "rawdraw/components"
@@ -166,7 +148,15 @@ idf_component_register(
         esp_event
         esp_pm
         log
+        gzip_page
 )
+
+set(WEB_PAGE_DIR "ui/renderers/rawdraw")
+gzip_page_embed(${COMPONENT_LIB} gallery "${WEB_PAGE_DIR}/gallery_web.inc")
+gzip_page_embed(${COMPONENT_LIB} voice "${WEB_PAGE_DIR}/voice_web.inc")
+gzip_page_embed(${COMPONENT_LIB} manage_login "${WEB_PAGE_DIR}/manage_login.inc")
+gzip_page_embed(${COMPONENT_LIB} management "${WEB_PAGE_DIR}/management_web.inc")
+gzip_page_embed(${COMPONENT_LIB} planner "${WEB_PAGE_DIR}/planner_page.inc")
 
 idf_build_get_property(firmware_version PROJECT_VER)
 target_compile_definitions(

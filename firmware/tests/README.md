@@ -36,6 +36,33 @@ single / grouped reminders with long titles and cross-year end times. Month grid
 four to six weeks, centered single- and double-digit dates, the 9-to-9+ count
 threshold, highlighted dates and both display palettes.
 
+## Repacked Source Han fonts
+
+The firmware compiles the two Source Han faces from `pack_font.py`'s repacked
+copy of the lv_font_conv sources in `main/components/78__xiaozhi-fonts/src/`.
+From `firmware/`, compare them through LVGL's own `lv_font_fmt_txt.c` for every
+code point up to U+10FFFF: the glyph descriptor, every pixel of the raw bitmap
+rawdraw draws, and the A8 buffer an LVGL label would get. macOS uses
+`-Wl,-dead_strip`; on Linux substitute `-Wl,--gc-sections`.
+
+```sh
+L=managed_components/lvgl__lvgl F=main/components/78__xiaozhi-fonts O=/tmp/note4c_font
+mkdir -p $O
+python3 $F/pack_font.py $F/src/SourceHanSansSC_Medium_slim.c $O/medium.c
+python3 $F/pack_font.py $F/src/SourceHanSansSC_Regular_slim.c $O/regular.c
+set -- -ffunction-sections -fdata-sections -DLV_CONF_SKIP -DLV_FONT_FMT_TXT_LARGE=1 -DLV_USE_LOG=0 \
+  -DLV_LVGL_H_INCLUDE_SIMPLE -I $L -I $L/src -I $F/src -fsanitize=address,undefined
+cc "$@" -c $L/src/font/lv_font_fmt_txt.c -o $O/fmt_txt.o
+cc "$@" -c $L/src/misc/lv_utils.c -o $O/utils.o
+cc "$@" -DSourceHanSansSC_Medium_slim=source_medium -c $F/src/SourceHanSansSC_Medium_slim.c -o $O/src_medium.o
+cc "$@" -DSourceHanSansSC_Regular_slim=source_regular -c $F/src/SourceHanSansSC_Regular_slim.c -o $O/src_regular.o
+cc "$@" -c $O/medium.c -o $O/medium.o
+cc "$@" -c $O/regular.c -o $O/regular.o
+c++ -std=c++20 -Wall -Wextra "$@" -Wl,-dead_strip tests/packed_font_test.cc $F/src/packed_font.cc \
+  $O/fmt_txt.o $O/utils.o $O/src_medium.o $O/src_regular.o $O/medium.o $O/regular.o -o $O/packed_font_test
+$O/packed_font_test
+```
+
 ## Outlook calendar snapshots
 
 From `firmware/`, exercise the Graph page reader, all-day source dates, fixed-offset display, exclusive midnight ends, calendar and occurrence pagination, subscription filtering and range changes, read compatibility for legacy checklist categories, rejection of category writes, cache preservation on incomplete results, and round-tripping pending calendar edits with their transaction IDs and ETags. The UI test above also exercises an event and a local task with the same numeric ID.

@@ -39,7 +39,6 @@ class Display;
 class Led;
 class Backlight;
 class Camera;
-class NetworkInterface;
 class Board {
 private:
     Board(const Board&) = delete; // 禁用拷贝构造函数
@@ -69,7 +68,6 @@ public:
     virtual bool GetTemperature(float& esp32temp);
     virtual Display* GetDisplay();
     virtual Camera* GetCamera();
-    virtual NetworkInterface* GetNetwork() = 0;
     virtual void StartNetwork() = 0;
     // Request network (idempotent). Default calls StartNetwork().
     virtual void RequestNetwork() { StartNetwork(); }

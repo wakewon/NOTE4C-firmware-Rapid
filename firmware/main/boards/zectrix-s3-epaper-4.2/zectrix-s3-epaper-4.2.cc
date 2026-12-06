@@ -27,8 +27,6 @@
 #include "config.h"
 #include "custom_lcd_display.h"
 #include "display/pages/factory_test_page_adapter.h"
-#include "esp_network.h"
-#include "network_interface.h"
 #include "rtc_pcf8563.h"
 #include "ssid_manager.h"
 #include "ui/rawdraw_ui_manager.h"
@@ -133,10 +131,6 @@ public:
 
     Display* GetDisplay() override {
         return display_;
-    }
-
-    NetworkInterface* GetNetwork() override {
-        return &network_;
     }
 
     void StartNetwork() override {
@@ -709,7 +703,6 @@ private:
     std::mutex battery_adc_mutex_;
     adc_oneshot_unit_handle_t battery_adc_ = nullptr;
     adc_cali_handle_t battery_cali_ = nullptr;
-    EspNetwork network_;
     NetworkEventCallback network_event_callback_;
     bool network_started_ = false;
     CustomLcdDisplay* display_ = nullptr;

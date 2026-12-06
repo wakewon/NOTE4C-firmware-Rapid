@@ -3,7 +3,10 @@
 #include <cJSON.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <memory>
@@ -78,6 +81,92 @@ std::string Fingerprint(std::string_view value) {
     snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
     return hex;
 }
+// The text std::to_string(double) gives under C++26 (P2587): plain
+// std::to_chars, the shortest digits that read back as the same double, fixed
+// or scientific whichever is shorter (fixed on a tie). Remote versions saved
+// by earlier firmware hash that text, so it must not change, but to_chars
+// itself linked ~120 KB of Ryu tables for this one field. newlib's correctly
+// rounded %e and strtod find the same digits.
+std::string ExactInteger(double a) {
+    int binary_exp = 0;
+    const uint64_t mantissa = static_cast<uint64_t>(std::ldexp(std::frexp(a, &binary_exp), 53));
+    int shift = binary_exp - 53;
+    if (shift <= 0) return std::to_string(mantissa >> -shift);
+    // Beyond 2^53 newlib's %.0f pads the shortest digits with zeros where
+    // to_chars prints the exact value. Only values under 10^23 (2^77) get
+    // here: three 32-bit limbs, most significant first.
+    uint32_t limb[3] = {0, static_cast<uint32_t>(mantissa >> 32), static_cast<uint32_t>(mantissa)};
+    for (; shift > 0; --shift) {
+        limb[0] = limb[0] << 1 | limb[1] >> 31;
+        limb[1] = limb[1] << 1 | limb[2] >> 31;
+        limb[2] <<= 1;
+    }
+    std::string reversed;
+    while (limb[0] || limb[1] || limb[2]) {
+        uint64_t remainder = 0;
+        for (auto& l : limb) {
+            const uint64_t current = remainder << 32 | l;
+            l = static_cast<uint32_t>(current / 10);
+            remainder = current % 10;
+        }
+        reversed += static_cast<char>('0' + remainder);
+    }
+    return {reversed.rbegin(), reversed.rend()};
+}
+std::string ShortestDouble(double v) {
+    if (std::isnan(v)) return std::signbit(v) ? "-nan" : "nan";
+    if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+    if (v == 0) return std::signbit(v) ? "-0" : "0";
+    const double a = std::fabs(v);
+    int binary_exp = 0;
+    // Below a power of two the doubles are twice as dense, so the nearest
+    // decimal can miss while the next one up still reads back as `a`.
+    const bool power_of_two = std::frexp(a, &binary_exp) == 0.5;
+    char sci[40];
+    for (int precision = 0; precision <= 17; ++precision) {
+        snprintf(sci, sizeof(sci), "%.*e", precision, a);
+        if (strtod(sci, nullptr) == a) break;
+        if (!power_of_two) continue;
+        char up[40];
+        char* e = strchr(sci, 'e');
+        int exp = atoi(e + 1);
+        memcpy(up, sci, e - sci);
+        char* d = up + (e - sci) - 1;
+        for (;; --d) {
+            if (*d == '.') continue;
+            if (*d != '9') { ++*d; break; }
+            *d = '0';
+            if (d == up) { *d = '1'; ++exp; break; }
+        }
+        snprintf(up + (e - sci), sizeof(up) - (e - sci), "e%d", exp);
+        if (strtod(up, nullptr) == a) {
+            strcpy(sci, up);
+            break;
+        }
+    }
+    const char* e = strchr(sci, 'e');
+    std::string digits;
+    for (const char* c = sci; c < e; ++c)
+        if (*c != '.') digits += *c;
+    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+    const int exp = atoi(e + 1);
+    char exponent[16];
+    snprintf(exponent, sizeof(exponent), "e%c%02d", exp < 0 ? '-' : '+', std::abs(exp));
+    std::string scientific = digits.substr(0, 1);
+    if (digits.size() > 1) scientific += "." + digits.substr(1);
+    scientific += exponent;
+    std::string fixed;
+    if (exp < 0) {
+        fixed = "0." + std::string(-exp - 1, '0') + digits;
+    } else if (digits.size() <= static_cast<size_t>(exp) + 1) {
+        // An integer of exp + 1 digits; work out the exact ones only where
+        // they could be shorter than the scientific form.
+        fixed = static_cast<size_t>(exp) + 1 <= scientific.size() ? ExactInteger(a) : std::string(exp + 1, '0');
+    } else {
+        fixed = digits.substr(0, exp + 1) + "." + digits.substr(exp + 1);
+    }
+    return (v < 0 ? "-" : "") + (fixed.size() <= scientific.size() ? fixed : scientific);
+}
 bool Parse(const cJSON *row, int today, Task &t) {
     const auto *id = Field(row, "id");
     const auto *done = Field(row, "completed");
@@ -121,7 +210,7 @@ bool Parse(const cJSON *row, int today, Task &t) {
     }
     ReadSpan(Text(row, "description"), t);
     const auto* updated = Field(row, "updateDate");
-    const auto stamp = cJSON_IsNumber(updated) ? std::to_string(updated->valuedouble) : Text(row, "updateDate");
+    const auto stamp = cJSON_IsNumber(updated) ? ShortestDouble(updated->valuedouble) : Text(row, "updateDate");
     t.remote_version = Fingerprint(Text(row, "title")) + Fingerprint(date + "|" + time + "|" +
                        std::to_string(t.end_date) + "|" + std::to_string(t.end_minutes)) +
                        (t.done ? "1" : "0") + Fingerprint(stamp + "|" + Text(row, "description"));

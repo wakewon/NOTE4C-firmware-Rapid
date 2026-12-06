@@ -202,23 +202,11 @@ int MiniTimeWidth(const char* text) {
 
 const char* RawDrawUiManager::GetPageTitle(RawDrawPageId page) {
     switch (page) {
-        case RawDrawPageId::Chat:     return "对话";
-        case RawDrawPageId::Ebook:    return "电子书";
-        case RawDrawPageId::Wifi:     return "WiFi状态";
         case RawDrawPageId::Settings: return "设置";
         case RawDrawPageId::Gallery:  return "相册";
-        case RawDrawPageId::Weather:  return "天气";
-        case RawDrawPageId::News:     return "热点";
-        case RawDrawPageId::WeatherDetail: return "天气详情";
         case RawDrawPageId::PhotoDetail: return "照片详情";
-        case RawDrawPageId::LifeBar:  return "人生进度";
-        case RawDrawPageId::Almanac:  return "老黄历";
-        case RawDrawPageId::Log:      return "日志";
-        case RawDrawPageId::YearProgress: return "年度进度";
         case RawDrawPageId::Calendar:   return "日历";
         case RawDrawPageId::VoiceMemos: return "语音备忘";
-        case RawDrawPageId::FontDebug:  return "对齐测试";
-        case RawDrawPageId::FontMetrics: return "字体指标";
         case RawDrawPageId::APTransfer:
             return WifiManager::GetInstance().IsConfigMode() ? "网络配网" : "网页管理";
         default:               return "未知";
@@ -241,23 +229,11 @@ RawDrawUiManager::RawDrawUiManager(bool planner_home)
     , voice_wakeup_state_() {
     // Create renderers
     clock_.SetColor(rawdraw::ThemeManager::Get().Style(rawdraw::ThemeToken::Accent).fg);
-    chat_renderer_ = std::make_unique<rawdraw::ChatRenderer>();
-    ebook_renderer_ = std::make_unique<rawdraw::EbookRenderer>();
-    wifi_renderer_ = std::make_unique<rawdraw::WifiRenderer>();
     settings_renderer_ = std::make_unique<rawdraw::SettingsRenderer>();
     photo_gallery_renderer_ = std::make_unique<rawdraw::PhotoGalleryRenderer>();
     photo_detail_renderer_ = std::make_unique<rawdraw::PhotoDetailRenderer>();
-    weather_renderer_ = std::make_unique<rawdraw::WeatherRenderer>();
-    weather_detail_renderer_ = std::make_unique<rawdraw::WeatherDetailRenderer>();
-    news_renderer_ = std::make_unique<rawdraw::NewsRenderer>();
-    lifebar_renderer_ = std::make_unique<rawdraw::LifeBarRenderer>();
-    almanac_renderer_ = std::make_unique<rawdraw::AlmanacRenderer>();
-    log_renderer_ = std::make_unique<rawdraw::LogRenderer>();
-    yearprogress_renderer_ = std::make_unique<rawdraw::YearProgressRenderer>();
     calendar_renderer_ = std::make_unique<rawdraw::CalendarRenderer>();
     memo_renderer_ = std::make_unique<rawdraw::VoiceMemoRenderer>();
-    font_debug_renderer_ = std::make_unique<rawdraw::FontDebugRenderer>();
-    font_metrics_renderer_ = std::make_unique<rawdraw::FontMetricsRenderer>();
     ap_transfer_renderer_ = std::make_unique<rawdraw::ApTransferRenderer>();
     ap_transfer_server_ = std::make_unique<rawdraw::ApTransferServer>();
     ap_transfer_server_->SetHotspotPasswordCallback([this](const std::string& password) {
@@ -579,23 +555,11 @@ void RawDrawUiManager::SetCurrentPageWithoutRender(RawDrawPageId page) {
 
 rawdraw::PageRenderer* RawDrawUiManager::GetRendererForPage(RawDrawPageId page) const {
     switch (page) {
-        case RawDrawPageId::Chat:     return chat_renderer_.get();
-        case RawDrawPageId::Ebook:    return ebook_renderer_.get();
-        case RawDrawPageId::Wifi:     return wifi_renderer_.get();
         case RawDrawPageId::Settings: return settings_renderer_.get();
         case RawDrawPageId::Gallery:  return photo_gallery_renderer_.get();
-        case RawDrawPageId::Weather:  return weather_renderer_.get();
-        case RawDrawPageId::News:     return news_renderer_.get();
-        case RawDrawPageId::WeatherDetail: return weather_detail_renderer_.get();
         case RawDrawPageId::PhotoDetail: return photo_detail_renderer_.get();
-        case RawDrawPageId::LifeBar:  return lifebar_renderer_.get();
-        case RawDrawPageId::Almanac:  return almanac_renderer_.get();
-        case RawDrawPageId::Log:      return log_renderer_.get();
-        case RawDrawPageId::YearProgress: return yearprogress_renderer_.get();
         case RawDrawPageId::Calendar:   return calendar_renderer_.get();
         case RawDrawPageId::VoiceMemos: return memo_renderer_.get();
-        case RawDrawPageId::FontDebug:  return font_debug_renderer_.get();
-        case RawDrawPageId::FontMetrics: return font_metrics_renderer_.get();
         case RawDrawPageId::APTransfer: return ap_transfer_renderer_.get();
         default:               return nullptr;
     }
@@ -606,8 +570,7 @@ rawdraw::PageRenderer* RawDrawUiManager::GetActiveRenderer() const {
 }
 
 bool RawDrawUiManager::IsInteractivePage(RawDrawPageId page) {
-    return page == RawDrawPageId::Settings || page == RawDrawPageId::APTransfer ||
-           page == RawDrawPageId::Wifi;
+    return page == RawDrawPageId::Settings || page == RawDrawPageId::APTransfer;
 }
 
 void RawDrawUiManager::SetCurrentPageId(RawDrawPageId page) {
@@ -626,16 +589,13 @@ bool RawDrawUiManager::HasGlobalChrome() const {
     const bool gallery_fullscreen =
         current_page_ == RawDrawPageId::Gallery &&
         photo_gallery_renderer_ && photo_gallery_renderer_->IsFullscreenMode();
-    const bool ebook_portrait_reader =
-        current_page_ == RawDrawPageId::Ebook &&
-        ebook_renderer_ && ebook_renderer_->IsPortraitReader();
     // Every page reachable from the desktop menu draws its own header, with
     // the battery and alerts in the same place on each. The status bar is
     // left to pages nothing opens any more.
     (void)gallery_fullscreen;
     return current_page_ != RawDrawPageId::Calendar && current_page_ != RawDrawPageId::VoiceMemos &&
            current_page_ != RawDrawPageId::Settings && current_page_ != RawDrawPageId::Gallery &&
-           current_page_ != RawDrawPageId::APTransfer && !ebook_portrait_reader;
+           current_page_ != RawDrawPageId::APTransfer;
 }
 
 PersistentDisplayContract RawDrawUiManager::GetCurrentPersistentDisplayContract() const {
@@ -1299,20 +1259,7 @@ void RawDrawUiManager::RenderAll(uint8_t* fb, int width, int height) {
         framebuffer_holds_page_ = true;
         return;
     }
-    const bool ebook_portrait_reader =
-        current_page_ == RawDrawPageId::Ebook &&
-        ebook_renderer_ &&
-        ebook_renderer_->IsPortraitReader();
-
-    // Update central_text based on current page state
     status_bar_data_.central_text.clear();
-    if (current_page_ == RawDrawPageId::Ebook && ebook_renderer_ && !ebook_portrait_reader) {
-        if (ebook_renderer_->IsReaderMode()) {
-            status_bar_data_.central_text = ebook_renderer_->GetReaderFilename()
-                + "  " + std::to_string(ebook_renderer_->GetCurrentPage() + 1)
-                + "/" + std::to_string(ebook_renderer_->GetTotalPages());
-        }
-    }
     // Draw the active page content in the content area
     auto* renderer = GetActiveRenderer();
     if (renderer) {
@@ -2201,103 +2148,6 @@ void RawDrawUiManager::PumpClockRefresh() {
 }
 
 // ============================================================
-// Chat page data updates
-// ============================================================
-
-void RawDrawUiManager::AddChatMessage(const std::string& text, rawdraw::ChatRole role) {
-    if (chat_renderer_) {
-        chat_renderer_->AddMessage(text, role);
-        chat_renderer_->MarkFullRefresh();
-
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-void RawDrawUiManager::ClearChat() {
-    if (chat_renderer_) {
-        chat_renderer_->Clear();
-        chat_renderer_->MarkFullRefresh();
-    }
-}
-
-void RawDrawUiManager::BeginChatStream() {
-    if (chat_renderer_) {
-        chat_renderer_->BeginStream();
-        chat_renderer_->MarkFullRefresh();
-
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-bool RawDrawUiManager::AppendChatText(const char* chunk) {
-    if (!chat_renderer_ || !chunk) return false;
-
-    bool appended = chat_renderer_->AppendText(chunk);
-    if (appended && current_page_ == RawDrawPageId::Chat) {
-        chat_renderer_->MarkFullRefresh();
-        RequestActivePageRefresh();
-    }
-    return appended;
-}
-
-void RawDrawUiManager::EndChatStream() {
-    if (chat_renderer_) {
-        chat_renderer_->EndStream();
-        chat_renderer_->MarkFullRefresh();
-
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-void RawDrawUiManager::ShowChatStatus(const std::string& status, rawdraw::ChatRole role) {
-    if (chat_renderer_) {
-        chat_renderer_->ShowStatus(status, role);
-        chat_renderer_->MarkFullRefresh();
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-void RawDrawUiManager::HideChatStatus() {
-    if (chat_renderer_) {
-        chat_renderer_->HideStatus();
-        chat_renderer_->MarkFullRefresh();
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-void RawDrawUiManager::SetChatListening(bool listening) {
-    if (chat_renderer_) {
-        chat_renderer_->SetListening(listening);
-        chat_renderer_->MarkFullRefresh();
-
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-void RawDrawUiManager::SetChatBottomStatus(const std::string& status) {
-    if (chat_renderer_) {
-        chat_renderer_->SetBottomStatus(status);
-        chat_renderer_->MarkFullRefresh();
-
-        if (current_page_ == RawDrawPageId::Chat) {
-            RequestActivePageRefresh();
-        }
-    }
-}
-
-// ============================================================
 // Settings page data updates
 // ============================================================
 
@@ -2335,84 +2185,6 @@ void RawDrawUiManager::UpdateSettingsChecked(int index, bool checked) {
         settings_renderer_->UpdateChecked(index, checked);
         settings_renderer_->MarkFullRefresh();
     }
-}
-
-// ============================================================
-// WiFi page data updates
-// ============================================================
-
-void RawDrawUiManager::UpdateWifiStatus(const rawdraw::WifiStatus& status) {
-    if (wifi_renderer_) {
-        wifi_renderer_->Update(status);
-        wifi_renderer_->MarkFullRefresh();
-
-        // Also update status bar WiFi indicator
-        {
-            std::lock_guard<std::mutex> lock(ui_state_mutex_);
-            status_bar_data_.wifi_connected = (status.state == rawdraw::WifiState::Connected);
-            status_bar_data_.server_connected = status.server_connected;
-        }
-
-        if (current_page_ == RawDrawPageId::Wifi) {
-            auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
-            if (fb) {
-                auto* mutex = lcd_->GetMutex();
-                if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-
-                rawdraw::Clear(fb, width_, height_);
-                RenderAll(fb, width_, height_);
-
-                if (mutex) xSemaphoreGive(mutex);
-
-                TriggerRefresh(RefreshIntent::FastBwDeferredInteraction);
-            }
-        }
-    }
-}
-
-rawdraw::WifiStatus RawDrawUiManager::GetWifiStatus() const {
-    if (wifi_renderer_) {
-        return wifi_renderer_->GetStatus();
-    }
-    return {};
-}
-
-void RawDrawUiManager::SetWifiBlinking(bool blinking) {
-    if (wifi_renderer_) {
-        wifi_renderer_->SetBlinking(blinking);
-        wifi_renderer_->MarkFullRefresh();
-    }
-}
-
-// ============================================================
-// LifeBar visibility toggle
-// ============================================================
-
-void RawDrawUiManager::SetLifeBarVisible(bool visible) {
-    if (lifebar_renderer_) {
-        lifebar_renderer_->SetVisible(visible);
-        lifebar_renderer_->MarkFullRefresh();
-
-        // If currently on the LifeBar page, re-render
-        if (current_page_ == RawDrawPageId::LifeBar) {
-            auto* fb = lcd_ ? lcd_->GetFramebuffer() : nullptr;
-            if (fb) {
-                auto* mutex = lcd_->GetMutex();
-                if (mutex) xSemaphoreTake(mutex, portMAX_DELAY);
-                rawdraw::Clear(fb, width_, height_);
-                RenderAll(fb, width_, height_);
-                if (mutex) xSemaphoreGive(mutex);
-                TriggerRefresh(RefreshIntent::FullColor);
-            }
-        }
-    }
-}
-
-bool RawDrawUiManager::IsLifeBarVisible() const {
-    if (lifebar_renderer_) {
-        return lifebar_renderer_->IsVisible();
-    }
-    return true;
 }
 
 // ============================================================

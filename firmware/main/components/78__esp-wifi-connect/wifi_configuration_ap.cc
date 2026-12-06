@@ -18,6 +18,7 @@
 #if !CONFIG_IDF_TARGET_ESP32P4
 #include <esp_smartconfig.h>
 #endif
+#include "gzip_page.h"
 #include "ssid_manager.h"
 #include "wifi_credentials.h"
 #include "wifi_request_body.h"
@@ -29,8 +30,8 @@
 #define WIFI_GOT_IP_BIT BIT0
 #define WIFI_FAIL_BIT   BIT1
 
-extern const char index_html_start[] asm("_binary_wifi_configuration_html_start");
-extern const char done_html_start[] asm("_binary_wifi_configuration_done_html_start");
+GZIP_PAGE_DECLARE(wifi_configuration);
+GZIP_PAGE_DECLARE(wifi_configuration_done);
 
 static int PortalBody(httpd_req_t* req, char* dst, size_t size) {
     const auto until = esp_timer_get_time() + 15000000;
@@ -321,7 +322,7 @@ esp_err_t WifiConfigurationAp::StartWebServer()
             }
             httpd_resp_set_hdr(req,"X-Frame-Options","DENY");
             httpd_resp_set_hdr(req,"Cache-Control","no-store");
-            httpd_resp_send(req, index_html_start, strlen(index_html_start));
+            gzip_page::Send(req, GZIP_PAGE(wifi_configuration));
             return ESP_OK;
         },
         .user_ctx = NULL
@@ -510,7 +511,7 @@ esp_err_t WifiConfigurationAp::StartWebServer()
         .method = HTTP_GET,
         .handler = [](httpd_req_t *req) -> esp_err_t {
             httpd_resp_set_hdr(req, "Connection", "close");
-            httpd_resp_send(req, done_html_start, strlen(done_html_start));
+            gzip_page::Send(req, GZIP_PAGE(wifi_configuration_done));
             return ESP_OK;
         },
         .user_ctx = NULL

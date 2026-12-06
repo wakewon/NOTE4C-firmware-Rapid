@@ -20,6 +20,7 @@
 #include <ctime>
 #include "settings.h"
 #include "wifi_manager.h"
+#include "gzip_page.h"
 
 #include <esp_log.h>
 #include <esp_wifi.h>
@@ -45,6 +46,15 @@
 #include <utility>
 #include <vector>
 
+// Pages are composed from the .inc fragments in this directory and stored
+// gzip-compressed (gzip_page_embed() in main/CMakeLists.txt). They stay
+// self-contained because the device serves them from flash in AP mode.
+GZIP_PAGE_DECLARE(gallery);
+GZIP_PAGE_DECLARE(voice);
+GZIP_PAGE_DECLARE(manage_login);
+GZIP_PAGE_DECLARE(management);
+GZIP_PAGE_DECLARE(planner);
+
 namespace rawdraw {
 
 namespace {
@@ -62,12 +72,6 @@ constexpr int kScreenWidth = 400;
 constexpr int kScreenHeight = 300;
 constexpr size_t kImage1bppSize = kScreenWidth * kScreenHeight / 8;
 constexpr size_t kImage2bppSize = kScreenWidth * kScreenHeight * 2 / 8;
-
-// Embedded HTML. Kept self-contained because the ESP-IDF HTTP server serves
-// this page from flash while the device is in AP mode.
-const char kUploadHtml[] =
-#include "gallery_web.inc"
-;
 
 bool SessionCookieValid(httpd_req_t* req) {
     const auto length = httpd_req_get_hdr_value_len(req, "Cookie");
@@ -116,11 +120,11 @@ void CloseCurrentSession(httpd_req_t* req) {
     }
 }
 
-esp_err_t SendPage(httpd_req_t* req, const char* html, size_t length) {
+esp_err_t SendPage(httpd_req_t* req, const gzip_page::Page& page) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "Connection", "close");
-    const esp_err_t result = httpd_resp_send(req, req->method == HTTP_HEAD ? nullptr : html, length);
+    const esp_err_t result = gzip_page::Send(req, page);
     CloseCurrentSession(req);
     return result;
 }
@@ -529,6 +533,9 @@ bool ApTransferServer::StartHttpServer() {
     // for a reused private IP. IDF allocates its header scratch buffer on demand.
     config.max_req_hdr_len = 8192;
     config.max_open_sockets = 4;
+    // The voice page sets seven headers on its way through ManagementRequest
+    // and SendPage; Content-Encoding is the eighth, the default limit.
+    config.max_resp_headers = 12;
     config.stack_size = 16384; // TLS collection discovery and NVS configuration run on this task.
     // Per-recv wait. httpd_stop() on the app task waits for the handler in
     // progress, so this (together with the upload's overall deadline) bounds
@@ -583,15 +590,12 @@ const char* VoiceString(const cJSON* object, const char* field) {
 }  // namespace
 
 esp_err_t ApTransferServer::VoicePageHandler(httpd_req_t* req) {
-    static constexpr char page[] =
-#include "voice_web.inc"
-    ;
     httpd_resp_set_hdr(req, "Content-Security-Policy",
         "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
-    return SendPage(req, page, sizeof(page) - 1);
+    return SendPage(req, GZIP_PAGE(voice));
 }
 
 esp_err_t ApTransferServer::OutlookPageHandler(httpd_req_t* req) {
@@ -620,10 +624,7 @@ esp_err_t ApTransferServer::ManagementRequest(httpd_req_t* req) {
     if (!SessionCookieValid(req)) {
         if (route.handler == IndexHandler || route.handler == PlannerPageHandler || route.handler == OutlookPageHandler ||
             route.handler == GalleryPageHandler || route.handler == VoicePageHandler) {
-            static constexpr char page[] =
-#include "manage_login.inc"
-            ;
-            return SendPage(req,page,sizeof(page)-1);
+            return SendPage(req, GZIP_PAGE(manage_login));
         }
         return VoiceReply(req, "401 Unauthorized", R"({"error":"本次管理授权已失效，请重新输入屏幕编辑码"})");
     }
@@ -852,23 +853,15 @@ esp_err_t ApTransferServer::VoiceConfigHandler(httpd_req_t* req) {
 }
 
 esp_err_t ApTransferServer::IndexHandler(httpd_req_t* req) {
-    static constexpr char page[] =
-#include "management_web.inc"
-    ;
-    return SendPage(req, page, sizeof(page) - 1);
+    return SendPage(req, GZIP_PAGE(management));
 }
 
 esp_err_t ApTransferServer::GalleryPageHandler(httpd_req_t* req) {
-    return SendPage(req, kUploadHtml, sizeof(kUploadHtml) - 1);
+    return SendPage(req, GZIP_PAGE(gallery));
 }
 
 esp_err_t ApTransferServer::PlannerPageHandler(httpd_req_t* req) {
-    static constexpr char page[] =
-#include "planner_web.inc"
-#include "calendar_editor.inc"
-        "</main></body></html>"
-    ;
-    return SendPage(req, page, sizeof(page) - 1);
+    return SendPage(req, GZIP_PAGE(planner));
 }
 
 esp_err_t ApTransferServer::AgendaConfigHandler(httpd_req_t* req) {

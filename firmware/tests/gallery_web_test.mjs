@@ -17,7 +17,7 @@ async function embedded(name) {
   return parts.join('');
 }
 const html=await embedded('gallery_web.inc'), home=await embedded('management_web.inc'), voice=await embedded('voice_web.inc');
-const planner=await embedded('planner_web.inc')+await embedded('calendar_editor.inc')+'</main></body></html>';
+const planner=await embedded('planner_page.inc');
 let noticeSeconds=120, failNotice=true;
 let voiceConfig={mock:false,configured:true,audio_base:'https://audio.example.org',chat_base:'https://chat.example.org',chat_model:'chat-test',cache_hours:0,has_audio_key:true,has_chat_key:true};
 const serverSource=await readFile(new URL('ap_transfer_server.cc',source),'utf8');

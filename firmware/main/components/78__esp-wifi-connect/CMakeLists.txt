@@ -7,13 +7,14 @@ idf_component_register(
         "dns_server.cc"
     INCLUDE_DIRS
         "include"
-    EMBED_TXTFILES
-        "assets/wifi_configuration.html"
-        "assets/wifi_configuration_done.html"
     REQUIRES
     	"esp_timer"
         "esp_http_server"
         "esp_wifi"
         "nvs_flash"
         "cjson"
+        "gzip_page"
 )
+
+gzip_page_embed(${COMPONENT_LIB} wifi_configuration "assets/wifi_configuration.html")
+gzip_page_embed(${COMPONENT_LIB} wifi_configuration_done "assets/wifi_configuration_done.html")
