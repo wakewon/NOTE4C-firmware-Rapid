@@ -109,6 +109,24 @@ public:
     // consequence is one extra full-color waveform.
     bool FramebufferDiffersFromLastRefresh(uint32_t timeout_ms = 250);
 
+    // CRC of the frame the last completed waveform left on the glass, so a
+    // deep-sleep wake can tell whether a rebuilt page is already showing.
+    // Without it every wake started with no baseline: a scheduled wake
+    // repainted a planner whose pixels had not changed (a monthly almanac
+    // re-download, an Outlook sync), and after a charger wake the first
+    // change check of the day always reported "differs".
+    //
+    // SettledGlassFrameCrc() is 0 when unknown or while FAST_BW colour debt
+    // is outstanding; it is what CommitLowPowerSleep() retains. Seed it on a
+    // deep-sleep wake only -- after a reset the glass may hold a cut waveform.
+    void SeedGlassFrameCrc(uint32_t crc);
+    uint32_t SettledGlassFrameCrc() const;
+    // True if the framebuffer is known to be exactly what the idle glass
+    // shows. Before this boot's first waveform that takes a match against the
+    // seeded CRC, and the framebuffer then becomes the comparison baseline.
+    // Bounded like FramebufferDiffersFromLastRefresh(); false on timeout.
+    bool AdoptFramebufferIfOnGlass(uint32_t timeout_ms = 250);
+
     // Bounded framebuffer access for renderers. Returns false without taking
     // the mutex if it could not be acquired in time; the caller must then skip
     // drawing rather than block.
@@ -249,6 +267,9 @@ private:
     ssd2683_fast_bw::ColorFrameClock color_clock_;
     int64_t frame_visible_since_us_ = 0;
     bool prev_buffer_synced = false;  // 标志：prev_buffer 是否已与屏幕同步
+    // See SeedGlassFrameCrc(). Written by CommitWaveformLocked() and cleared
+    // whenever the glass changes outside it; 0 = unknown.
+    std::atomic<uint32_t> glass_frame_crc_{0};
     bool refresh_in_progress = false;
     std::atomic<bool> refresh_pending_snapshot_{false};
     // Mirrors fast_bw_since_full_ for lock-free readers on the sleep path.

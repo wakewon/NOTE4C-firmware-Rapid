@@ -838,18 +838,39 @@ PersistentFramePreparation RawDrawUiManager::PreparePersistentFrame() {
 
 bool RawDrawUiManager::PrepareRetainedDisplayInvalidation(
     int retained_index, bool retained_fullscreen) {
-    const bool prepared = displayed_metadata_.contract.restore_kind == PersistentRestoreKind::Planner
-        ? RestoreHomeState(retained_index, retained_fullscreen, true)
-        : PrepareRetainedGalleryFrame(retained_index, retained_fullscreen);
-    if (prepared) {
+    // Rebuild without a waveform, then compare with the glass. What woke the
+    // device -- a calendar revision, a board deadline, an alert -- does not
+    // always change a pixel: a monthly almanac re-download or an Outlook sync
+    // that returned the same events used to repaint the planner in full
+    // colour on a day with nothing new.
+    const bool planner = displayed_metadata_.contract.restore_kind == PersistentRestoreKind::Planner;
+    const bool prepared = planner
+        ? RestoreHomeState(retained_index, retained_fullscreen, false)
+        : PrepareRetainedGalleryFrame(retained_index, retained_fullscreen, false);
+    if (!prepared) return false;
+    if (lcd_ && !lcd_->FramebufferDiffersFromLastRefresh()) {
+        // Still record it: the board deadline and date key move on, and a
+        // stale deadline would schedule a one-second wake loop.
+        RecordCurrentFrameAsDisplayed();
         ESP_LOGI(kTag,
-                 "Retained persistent frame rebuilt for scheduled invalidation");
+                 "Retained persistent frame rebuilt for scheduled invalidation is already on glass");
+        return true;
     }
-    return prepared;
+    ESP_LOGI(kTag,
+             "Retained persistent frame rebuilt for scheduled invalidation");
+    if (planner) TriggerRefresh(RefreshIntent::FullColor);
+    else RefreshActivePage(RefreshIntent::FullColor);
+    return true;
+}
+
+bool RawDrawUiManager::AdoptFrameIfOnGlass() {
+    if (!lcd_ || !lcd_->AdoptFramebufferIfOnGlass()) return false;
+    RecordCurrentFrameAsDisplayed();
+    return true;
 }
 
 bool RawDrawUiManager::PrepareRetainedGalleryFrame(
-    int retained_index, bool retained_fullscreen) {
+    int retained_index, bool retained_fullscreen, bool refresh) {
     if (!displayed_metadata_.contract.restorable ||
         displayed_metadata_.contract.restore_kind != PersistentRestoreKind::Gallery) {
         ESP_LOGW(kTag, "Retained gallery display cannot be reconstructed");
@@ -857,7 +878,7 @@ bool RawDrawUiManager::PrepareRetainedGalleryFrame(
         displayed_metadata_.contract.wake_dependencies = 0;
         return false;
     }
-    return RestoreRetainedGalleryState(retained_index, retained_fullscreen, true);
+    return RestoreRetainedGalleryState(retained_index, retained_fullscreen, refresh);
 }
 
 bool RawDrawUiManager::RestoreHomeState(int photo_index, bool fullscreen, bool refresh) {
@@ -868,7 +889,16 @@ bool RawDrawUiManager::RestoreHomeState(int photo_index, bool fullscreen, bool r
     calendar_renderer_->ReturnToToday();
     if (!RenderActivePageToFramebuffer()) return false;
     current_state_matches_display_ = true;
-    if (refresh) TriggerRefresh(RefreshIntent::FullColor);
+    if (refresh) {
+        TriggerRefresh(RefreshIntent::FullColor);
+    } else {
+        // The glass should still show this planner (a charger wake, a
+        // scheduled wake turning interactive). Confirmed, it becomes the
+        // comparison baseline; otherwise the first change check after a
+        // charger wake compared against nothing, reported "differs" and ran a
+        // fast refresh plus a full-colour recovery over identical pixels.
+        AdoptFrameIfOnGlass();
+    }
     return true;
 }
 
@@ -900,7 +930,7 @@ bool RawDrawUiManager::RestoreRetainedGalleryState(int retained_index,
         // wake that turned interactive). Rebuild the framebuffer so the next
         // input acts on what is visible, without spending a 20 s waveform on
         // identical pixels.
-        RenderActivePageToFramebuffer();
+        if (RenderActivePageToFramebuffer()) AdoptFrameIfOnGlass();
     }
     return true;
 }

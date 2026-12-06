@@ -294,7 +294,7 @@ public:
     rawdraw::PersistentDisplayDependencies GetVisiblePersistentChanges() const;
     void AdoptRetainedPersistentMetadata(const PersistentDisplayMetadata& metadata);
     bool PrepareRetainedGalleryFrame(int retained_index,
-                                     bool retained_fullscreen);
+                                     bool retained_fullscreen, bool refresh);
     // Rebuilds the retained gallery state (selection + fullscreen) as the
     // current page. With refresh=false only the framebuffer is redrawn, for
     // wakes where the glass is known to still show that frame.
@@ -676,6 +676,10 @@ private:
     PersistentDisplaySnapshot CapturePersistentSnapshot() const;
     rawdraw::PersistentDisplayDependencies GetPersistentChanges() const;
     void RecordCurrentFrameAsDisplayed();
+    // After a rebuild without a waveform: if the framebuffer is what the glass
+    // shows (CustomLcdDisplay::AdoptFramebufferIfOnGlass()), record it as the
+    // displayed frame. Returns whether it was.
+    bool AdoptFrameIfOnGlass();
     // Returns false if the framebuffer mutex could not be acquired in time.
     // Sleep-critical callers must treat that as "frame not prepared" rather
     // than waiting.

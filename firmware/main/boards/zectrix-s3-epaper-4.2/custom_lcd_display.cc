@@ -6,6 +6,7 @@
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
+#include <esp_rom_crc.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -462,6 +463,48 @@ bool CustomLcdDisplay::FramebufferDiffersFromLastRefresh(uint32_t timeout_ms) {
     return differs;
 }
 
+namespace {
+// 0 is reserved for "unknown".
+uint32_t GlassFrameCrc(const uint8_t* frame, size_t length) {
+    const uint32_t crc = esp_rom_crc32_le(0, frame, length);
+    return crc != 0 ? crc : 1;
+}
+}  // namespace
+
+void CustomLcdDisplay::SeedGlassFrameCrc(uint32_t crc) {
+    glass_frame_crc_.store(crc, std::memory_order_release);
+}
+
+uint32_t CustomLcdDisplay::SettledGlassFrameCrc() const {
+    // A fast waveform leaves its black/yellow approximation on the glass; the
+    // CRC names the semantic frame, which the glass shows only once the
+    // full-colour recovery has run.
+    if (full_color_recovery_snapshot_.load(std::memory_order_acquire)) return 0;
+    return glass_frame_crc_.load(std::memory_order_acquire);
+}
+
+bool CustomLcdDisplay::AdoptFramebufferIfOnGlass(uint32_t timeout_ms) {
+    if (!buffer || !prev_buffer) return false;
+    if (!LockFramebuffer(timeout_ms)) return false;
+    const size_t n = lcd_spi_data.buffer_len;
+    bool on_glass = false;
+    const bool idle = !pending && !urgent_refresh && !force_full_refresh_ &&
+                      !fast_bw_refresh_requested_ && !idle_full_refresh_pending_ &&
+                      !refresh_in_progress && !sending_frame_;
+    if (idle && prev_buffer_synced) {
+        on_glass = memcmp(buffer, prev_buffer, n) == 0;
+    } else if (idle) {
+        const uint32_t glass = glass_frame_crc_.load(std::memory_order_acquire);
+        on_glass = glass != 0 && GlassFrameCrc(buffer, n) == glass;
+        if (on_glass) {
+            memcpy(prev_buffer, buffer, n);
+            prev_buffer_synced = true;
+        }
+    }
+    UnlockFramebuffer();
+    return on_glass;
+}
+
 // Compare the actual completed glass image with the requested image. A pending
 // idle colour recovery alone does not hide a menu which is already readable.
 bool CustomLcdDisplay::FrameWaitingToStart(int64_t input_us) {
@@ -495,6 +538,7 @@ void CustomLcdDisplay::CommitWaveformLocked() {
     frame_visible_since_us_ = esp_timer_get_time();
     memcpy(prev_buffer, tx_buf, n);
     prev_buffer_synced = true;
+    glass_frame_crc_.store(GlassFrameCrc(prev_buffer, n), std::memory_order_release);
 }
 
 bool CustomLcdDisplay::AllowsInputDuringRefresh() const {
@@ -1096,6 +1140,7 @@ void CustomLcdDisplay::refresh_task_loop() {
                 // redundant, and the sleep path sees the debt as well.
                 xSemaphoreTake(dirty_mutex, portMAX_DELAY);
                 prev_buffer_synced = false;
+                glass_frame_crc_.store(0, std::memory_order_release);
                 fast_bw_since_full_ = true;
                 force_full_refresh_ = true;
                 urgent_refresh = true;
@@ -1997,8 +2042,10 @@ bool CustomLcdDisplay::DisplayRaw4ColorImage(const uint8_t* data, size_t len, in
         xSemaphoreGive(dirty_mutex);
     }
 
-    // A full-colour image replaces whatever the black/yellow cache described.
+    // A full-colour image replaces whatever the black/yellow cache described,
+    // and is not the framebuffer the glass CRC would describe.
     fast_by_cache_valid_.store(false, std::memory_order_release);
+    glass_frame_crc_.store(0, std::memory_order_release);
     EPD_Init();
     EPD_SendCommand(0x10);   // DTM1 Write, raw SSD2683 2bpp stream
     read_busy();

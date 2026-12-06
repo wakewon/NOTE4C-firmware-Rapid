@@ -262,6 +262,10 @@ struct RetainedSchedule {
     // Wi-Fi was on and the last connection attempt did not get an address.
     // Shown as a mark in the planner header until a connection succeeds.
     uint8_t network_failed;
+    // CustomLcdDisplay::SettledGlassFrameCrc() at the commit: the frame deep
+    // sleep leaves on the glass, 0 if unknown. Lets a wake skip a waveform
+    // whose rebuilt frame is already showing.
+    uint32_t glass_frame_crc;
     uint32_t checksum;
 };
 static_assert(std::is_trivially_default_constructible_v<RetainedSchedule>,
@@ -468,6 +472,10 @@ extern "C" bool ZectrixIsExternalPowerPresent();
 extern "C" ChargeStatus::Snapshot ZectrixGetChargeSnapshot();
 extern "C" bool ZectrixEnterLowPowerWait();
 extern "C" void ZectrixLeaveLowPowerWait();
+
+uint32_t CalendarSourcesRevision() {
+    return outlook::Revision() + almanac::Revision() + official::Revision();
+}
 
 int CurrentLocalDateKey() {
     time_t now = time(nullptr);
@@ -915,6 +923,14 @@ void Application::Initialize(bool display_stall_recovery_boot,
     }
 
     auto* lcd = static_cast<CustomLcdDisplay*>(display);
+    // Only a deep-sleep wake inherits the glass the last commit left. After
+    // any reset the glass may hold a cut waveform, and a cold boot or a
+    // restart knows nothing about it.
+    if (lcd != nullptr && retained_valid &&
+        (boot_kind_ == BootKind::ScheduledWake || boot_kind_ == BootKind::ChargerWake ||
+         boot_kind_ == BootKind::ButtonWake)) {
+        lcd->SeedGlassFrameCrc(s_retained_schedule.glass_frame_crc);
+    }
     RuntimeGuardRegisterDisplay(lcd);
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
     rawdraw_ui_manager_ = std::make_unique<ui::RawDrawUiManager>(planner_home_);
@@ -2330,6 +2346,11 @@ void Application::CommitLowPowerSleep() {
         StoreRetainedDisplayMetadata(
             rawdraw_ui_manager_->GetDisplayedPersistentMetadata());
     }
+    {
+        auto* commit_lcd = static_cast<CustomLcdDisplay*>(Board::GetInstance().GetDisplay());
+        s_retained_schedule.glass_frame_crc =
+            commit_lcd != nullptr ? commit_lcd->SettledGlassFrameCrc() : 0;
+    }
     if (!battery_critical_) {
         s_retained_schedule.low_battery_notice_shown = 0;
     }
@@ -2582,7 +2603,12 @@ void Application::ShowReminderNotice(reminder::Notice notice) {
 
 void Application::Run() {
     bool memo_was_busy = false;
-    uint32_t displayed_calendar_revision = 0;
+    // Every boot republishes the stored agenda settings, which counts in
+    // outlook::Revision() but changes nothing on glass; starting from 0
+    // rebuilt the planner on every scheduled wake once settings existed.
+    // Any other change since boot (a retried provider reset included) is
+    // still a candidate, and the rebuild is compared with the glass anyway.
+    uint32_t displayed_calendar_revision = agenda::settings_revision.load();
     int maintained_day = 0;
     int64_t next_retention_check = 0;
     main_task_.store(xTaskGetCurrentTaskHandle(), std::memory_order_release);
@@ -2862,14 +2888,18 @@ void Application::Run() {
                         MarkBootRecord(kBootFlagFrameRefreshed);
                         continue;
                     }
+                    // A sync bumps these revisions whether or not anything
+                    // visible changed (Outlook does on every run). The rebuild
+                    // is compared with the glass and costs no waveform then.
                     if (metadata.contract.restore_kind == ui::PersistentRestoreKind::Planner &&
-                        displayed_calendar_revision !=
-                            outlook::Revision() + almanac::Revision() + official::Revision()) {
-                        displayed_calendar_revision =
-                            outlook::Revision() + almanac::Revision() + official::Revision();
+                        displayed_calendar_revision != CalendarSourcesRevision()) {
+                        displayed_calendar_revision = CalendarSourcesRevision();
                         if (rawdraw_ui_manager_->PrepareRetainedDisplayInvalidation(
-                                s_retained_schedule.selected_photo_index, s_retained_schedule.gallery_fullscreen != 0)) {
+                                s_retained_schedule.selected_photo_index, s_retained_schedule.gallery_fullscreen != 0) &&
+                            lcd && lcd->IsRefreshPending()) {
+                            ESP_LOGI(kTag, "Planner calendar sources changed during the wake; frame repainted");
                             display_invalidation_refresh_requested_ = true;
+                            MarkBootRecord(kBootFlagFrameRefreshed);
                             continue;
                         }
                     }

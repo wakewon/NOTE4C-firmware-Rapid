@@ -108,8 +108,15 @@ bool Save(Year& next) {
     bool ok = fwrite(&data, 1, sizeof(data), f) == sizeof(data) && !fflush(f) && !fsync(fileno(f));
     if (fclose(f) || !ok) return false;
     std::lock_guard lock(mutex);
-    memory[next.year] = next;
-    ++revision;
+    auto& previous = memory[next.year];
+    // The monthly re-download parses the same tables again and has to persist
+    // its timestamp, but only new rows are news to a page. Bumping the
+    // revision on every save repainted a planner on glass in full colour once
+    // a month for nothing.
+    const bool rows_changed = previous.lunar != next.lunar || previous.holidays != next.holidays ||
+                              memcmp(previous.rows.data(), next.rows.data(), sizeof(next.rows)) != 0;
+    previous = next;
+    if (rows_changed) ++revision;
     return true;
 }
 }  // namespace
