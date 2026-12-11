@@ -33,7 +33,9 @@ and overdue completions crossing week and month boundaries,
 cross-day deduplication, unfocused page entry, long-UP deselection and return to today, idle
 ending date browsing while keeping the date turned to, page changes (flips, views, results) versus
 differential cursor moves, voice results returning to the browsed date,
-deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
+deadline extension, disappearing tasks, empty lists, the evening next-day section (time order,
+no duplicate of a range across midnight, the cursor kept to today's rows, the redraw deadline at the
+chosen minute), settings focus, help rendering and
 single / grouped reminders with long titles and cross-year end times. Month grids cover
 four to six weeks, centered single- and double-digit dates, the 9-to-9+ count
 threshold, highlighted dates and both display palettes.

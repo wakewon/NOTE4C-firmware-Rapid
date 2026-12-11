@@ -62,14 +62,15 @@ constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
 constexpr int kSettingsReminderVolumeIndex = 6;
 constexpr int kSettingsReminderHoldIndex = 7;
-constexpr int kSettingsOutlookIndex = 8;
-constexpr int kSettingsOfficialIndex = 9;
-constexpr int kSettingsSlideshowIndex = 11;
-constexpr int kSettingsBoardIndex = 12;
-constexpr int kSettingsNetworkSyncIndex = 14;
-constexpr int kSettingsWifiIndex = 15;
-constexpr int kSettingsHttpServerIndex = 16;
-constexpr int kSettingsLanIpIndex = 17;
+constexpr int kSettingsNextDayIndex = 8;
+constexpr int kSettingsOutlookIndex = 9;
+constexpr int kSettingsOfficialIndex = 10;
+constexpr int kSettingsSlideshowIndex = 12;
+constexpr int kSettingsBoardIndex = 13;
+constexpr int kSettingsNetworkSyncIndex = 15;
+constexpr int kSettingsWifiIndex = 16;
+constexpr int kSettingsHttpServerIndex = 17;
+constexpr int kSettingsLanIpIndex = 18;
 
 const char* ReminderSoundLabel(reminder::Sound sound) {
     switch (sound) {
@@ -88,6 +89,12 @@ std::string ReminderHoldLabel(int seconds) {
     if (!seconds) return "不自动收起";
     if (seconds < 60) return std::to_string(seconds) + " 秒";
     return std::to_string(seconds / 60) + " 分钟";
+}
+std::string NextDayLabel(int minute) {
+    if (minute < 0) return "关闭";
+    char label[16];
+    snprintf(label, sizeof(label), "%02d:%02d 起", minute / 60, minute % 60);
+    return label;
 }
 constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
@@ -1191,6 +1198,15 @@ void Application::Initialize(bool display_stall_recovery_boot,
             const int next = reminder::NextHoldSeconds(reminder::HoldSeconds());
             if (reminder::SetHoldSeconds(next)) sr->UpdateItem(kSettingsReminderHoldIndex, ReminderHoldLabel(next));
         }});
+        // From this time today's day view also lists tomorrow; the planner
+        // redraws (or a sleeping one wakes) at that minute.
+        items.push_back({"明日待办", NextDayLabel(rawdraw::NextDayFromMinute()), nullptr,
+                         rawdraw::SettingsItemType::Action, false, [sr]() {
+            const auto& choices = rawdraw::kNextDayChoices;
+            const auto at = std::find(std::begin(choices), std::end(choices), rawdraw::NextDayFromMinute());
+            const int next = at == std::end(choices) || at + 1 == std::end(choices) ? choices[0] : at[1];
+            if (rawdraw::SetNextDayFromMinute(next)) sr->UpdateItem(kSettingsNextDayIndex, NextDayLabel(next));
+        }});
         items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
         items.push_back(
@@ -1264,7 +1280,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
              {std::pair{kSettingsRestartIndex, "重启"}, std::pair{kSettingsTimeZoneIndex, "时区"},
               std::pair{kSettingsReminderSoundIndex, "待办提醒"},
               std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
-              std::pair{kSettingsReminderHoldIndex, "提醒屏停留"},
+              std::pair{kSettingsReminderHoldIndex, "提醒屏停留"}, std::pair{kSettingsNextDayIndex, "明日待办"},
               std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "日历同步"},
               std::pair{kSettingsOfficialIndex, "待办同步"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
               std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "网页管理"},

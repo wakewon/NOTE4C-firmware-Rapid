@@ -121,7 +121,88 @@ static void TestCheckedRows() {
         assert(current.size()==(view==PlannerView::Day ? 2u : 1u) && current[0]->id==11);
     }
 }
+// After the chosen minute today's day view lists tomorrow under its own list.
+// Tomorrow is only shown: the cursor keeps to today's rows.
+static void TestNextDay() {
+    const int today = planner::Today(), tomorrow = planner::AddDays(today, 1), yesterday = planner::AddDays(today, -1);
+    using KI = planner::ItemKind;
+    auto task = [](uint32_t id, int date, int minute, const char* title, KI kind = KI::Todo, int end = 0, int end_min = -1) {
+        planner::Task t{id, date, minute, title};
+        t.kind = kind; t.end_date = end; t.end_minutes = end_min;
+        return t;
+    };
+    fixture = {task(1, yesterday, 600, "逾期"), task(2, today, -1, "今天一"), task(3, today, -1, "今天二"),
+               task(4, today, 1320, "跨夜", KI::Calendar, tomorrow, 120),
+               task(30, tomorrow, 900, "下午"), task(31, tomorrow, 540, "九点"),
+               task(32, tomorrow, 510, "晨会", KI::Calendar, tomorrow, 570), task(33, tomorrow, -1, "全天"),
+               task(34, tomorrow, -1, "生日", KI::Holiday, planner::AddDays(tomorrow, 1), 0)};
+    calendar_fixture.clear();
+    ++version;
+    test_view = 0;
+    // Tomorrow is by the clock (the day list puts to-dos before events), without
+    // the range already on today's list or a board entry.
+    const auto next = NextDayItems(tomorrow, fixture, today, 0);
+    std::vector<uint32_t> ids;
+    for (auto* t : next) ids.push_back(t->id);
+    assert((ids == std::vector<uint32_t>{33, 32, 31, 30}));
+    assert(SetNextDayFromMinute(0));
+    CalendarRenderer cal;
+    cal.Init(400, 300);
+    std::array<uint8_t, 30000> actual{}, expected{};
+    auto draw = [&] { cal.Render(actual.data(), 400, 300); };
+    auto press = [&](K::Type k) { assert(cal.HandleInput({k})); draw(); };
+    auto rows_of = [&](std::initializer_list<uint32_t> list) {
+        std::vector<const planner::Task*> rows;
+        for (auto id : list) {
+            auto it = std::find_if(fixture.begin(), fixture.end(), [&](const auto& t) { return t.id == id; });
+            assert(it != fixture.end());
+            rows.push_back(&*it);
+        }
+        return rows;
+    };
+    auto expect = [&](std::initializer_list<uint32_t> today_ids, std::initializer_list<uint32_t> next_ids, int cursor) {
+        const auto rows = rows_of(today_ids);
+        const NextDaySection section{tomorrow, rows_of(next_ids)};
+        DrawPlanner(expected.data(), 400, 300, PlannerView::Day, today, today, fixture, cursor, {}, false, {}, false, {},
+                    &rows, section);
+        for (int y = 48; y < 250; ++y)
+            for (int x = 148; x < 392; ++x)
+                assert(get_pixel(actual.data(), 400, x, y) == get_pixel(expected.data(), 400, x, y));
+    };
+    draw();
+    expect({1, 2, 3, 4}, {33, 32, 31, 30}, -1);
+    // Down past today's last row wraps to its first; up starts at its last.
+    for (int i = 0; i < 4; ++i) press(K::kDownClick);
+    expect({1, 2, 3, 4}, {33, 32, 31, 30}, 3);
+    press(K::kDownClick);
+    expect({1, 2, 3, 4}, {33, 32, 31, 30}, 0);
+    press(K::kUpLongPress);
+    press(K::kUpClick);
+    expect({1, 2, 3, 4}, {33, 32, 31, 30}, 3);
+    press(K::kUpClick); press(K::kBootClick);
+    assert(last_toggle == 3);
+    expect({1, 2, 3, 4}, {33, 32, 31, 30}, 2);
+    clock_us += 20000001;
+    draw();
+    expect({1, 2, 4, 3}, {33, 32, 31, 30}, -1);
+    // The next day appears at the chosen minute: the page asks to be redrawn then.
+    assert(SetNextDayFromMinute(23 * 60 + 59));
+    draw();
+    const time_t now = time(nullptr);
+    struct tm local{};
+    assert(localtime_r(&now, &local));
+    if (local.tm_hour * 60 + local.tm_min < 23 * 60 + 59) {
+        const time_t due = cal.BoardDeadline();
+        assert(localtime_r(&due, &local) && local.tm_hour == 23 && local.tm_min == 59 && local.tm_sec == 0);
+    }
+    assert(SetNextDayFromMinute(-1));
+    draw();
+    assert(!cal.BoardDeadline());
+}
+
 int main(){
+    // The next day's section follows the real clock; its own test turns it on.
+    assert(SetNextDayFromMinute(-1) && NextDayFromMinute() == -1);
     std::array<uint8_t,30000> fb{};
     ApTransferRenderer web;
     web.Init(400, 300);
@@ -202,7 +283,7 @@ int main(){
     auto drawBoard=[&](int64_t t){DrawPlanner(fb.data(),400,300,PlannerView::Day,20261207,20261207,exhibits,-1,{},false,{},false,{t,live,false});};
     drawBoard(now);auto first=fb;drawBoard(now+1);assert(first==fb);
     drawBoard(next_slot);assert(first!=fb);
-    assert(std::equal(first.begin(),first.begin()+220*100,fb.begin()));
+    assert(std::equal(first.begin(),first.begin()+250*100,fb.begin()));  // the one-line board starts at 250
     assert(bulletin::Publish("",60,now) && bulletin::Current(now).text.empty());
     // Measure the date ink itself: the corner count must not move a single-
     // or double-digit date, even with six weeks and both footers visible.
@@ -427,5 +508,6 @@ int main(){
     expect_line(16,248,"稍后自动收起，完成后可在清单勾选",BLACK);
     assert(!std::equal(single.begin()+kFooterTop*100,single.end(),fb.begin()+kFooterTop*100));
     TestCheckedRows();
-    puts("Planner idle and focus, completion order, navigation, help, reminders, settings and fonts passed");
+    TestNextDay();
+    puts("Planner idle and focus, next day, completion order, navigation, help, reminders, settings and fonts passed");
 }

@@ -315,7 +315,7 @@ bool InDayBoard(const planner::Task& item) {
 }
 
 void Day(const Paper& p, int date, int today, const Entries& entries, const Tasks& tasks, int selection,
-         int bottom, const BoardFrame& frame, int minute) {
+         int bottom, const BoardFrame& frame, int minute, const NextDaySection& next_day) {
     constexpr int x = 148, right = 392;
     Entries list, board;
     int pick = -1, focused_board = -1;
@@ -326,6 +326,7 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
         if (i == selection) (info ? focused_board : pick) = group.Count();
         group.items.push_back(item);
     }
+    const Entries ahead{next_day.items};
     const auto info = DescribePlannerDay(date);
     const auto official = almanac::Lookup(date);
     const int total = list.TodoCount(), completed = total - list.Open();
@@ -358,66 +359,139 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
     if (completed) p.Fill(20, progress_y + 24, 104 * completed / total, 2, YELLOW);
 
     const int count = list.Count();
-    p.Fill(x, 48, right - x, 34, YELLOW);
-    p.Fill(x + 8, 55, 3, 20, BLACK);
-    p.Text(x + 18, 57, "当日清单");
-    p.Right(right - 8, 57, pick < 0 ? std::to_string(count) + " 项"
-                                    : std::to_string(pick + 1) + "/" + std::to_string(count));
-    constexpr int top = 86, row_h = 25, title_x = x + 23;
-    auto title_width = [&](const planner::Task& t) {
-        const auto clock = When(t,date);
-        return right-title_x-6-(clock.empty()?0:MeasureTextWidth(clock.c_str(),kBody)+8)
-               -(date == today && planner::Overdue(t,today,minute)?36:0);
-    };
-    const int board_y = bottom - 68;
+    constexpr int top = 86, title_x = x + 23;
+    const bool evening = next_day.date != 0;
+    constexpr int row_h = 25;
+    // The board is its band and one line, which ends level with the date card:
+    // a second line for a long title left a blank strip under most entries.
+    const int board_y = bottom - 44;
     const int space = board_y - 4 - top;
-    if (!count) {
+    // A chip at the right end of a section's last row counts what is below it.
+    auto title_width = [&](const planner::Task& t, int viewed, int chip) {
+        const auto clock = When(t, viewed);
+        return right - title_x - 6 - (clock.empty() ? 0 : MeasureTextWidth(clock.c_str(), kBody) + 8)
+               - (viewed == today && planner::Overdue(t, today, minute) ? 36 : 0) - (chip ? chip + 4 : 0);
+    };
+    auto title_lines = [&](const planner::Task& t, int viewed) {
+        int lines = 1;
+        const char* cursor = t.title.c_str();
+        while (*cursor) {
+            cursor = LineEnd(cursor, title_width(t, viewed, 0));
+            if (*cursor) ++lines;
+        }
+        return lines;
+    };
+    // Rows [first, first + n) of `group` as seen on `viewed`, from `y`; the
+    // focused one shows its whole title. Returns the y below them.
+    auto draw_rows = [&](const Entries& group, int first, int n, int focus, int extra_lines, int viewed, int y,
+                         int more) {
+        for (int i = first; i < std::min(group.Count(), first + n); ++i) {
+            const auto& item = *group.items[i];
+            const bool focused = i == focus;
+            const int lines = focused ? 1 + extra_lines : 1;
+            const int h = row_h + 16 * (lines - 1);
+            const bool late = viewed == today && planner::Overdue(item, today, minute);
+            const auto chip_label = more > 0 && i + 1 == first + n ? "+" + std::to_string(more) : std::string();
+            const int chip = chip_label.empty() ? 0 : MeasureTextWidth(chip_label.c_str(), kBody) + 8;
+            const Color paper = focused ? BLACK : WHITE;
+            const Color ink = focused ? WHITE : BLACK;
+            p.Fill(x, y, right - x, h - 2, paper);
+            if (viewed == date) {
+                ItemMark(p, x + 4, y + 5, item, ink, paper);
+            } else {
+                // The next day's rows cannot be checked here: 明 instead of a box.
+                p.Fill(x + 2, y + 3, 18, 18, YELLOW);
+                p.Text(x + 3, y + 4, "明");
+            }
+            int left = title_x;
+            if (late) {
+                // A short dotted rail and a text label survive monochrome refresh.
+                const Color accent = focused ? WHITE : RED;
+                for (int dot = y + 3; dot < y + h - 3; dot += 4)
+                    p.Fill(x, dot, 2, 2, accent);
+                p.Text(left, y + 4, "逾期", kBody, accent);
+                left += 36;
+            }
+            if (chip) {
+                p.Fill(right - 4 - chip, y + 3, chip, 17, BLACK);
+                p.Text(right - chip, y + 4, chip_label, kBody, YELLOW);
+            }
+            const auto clock = When(item, viewed);
+            if (!clock.empty()) p.Right(right - 4 - (chip ? chip + 4 : 0), y + 4, clock, focused ? YELLOW : RED);
+            const int width = title_width(item, viewed, chip);
+            const char* title = item.title.c_str();
+            for (int line = 0; line < lines; ++line) {
+                const char* end = LineEnd(title, width);
+                p.Text(left, y + 4 + 16 * line, line + 1 == lines ? Fit(title, width) : std::string(title, end), kBody,
+                       ink);
+                title = end;
+            }
+            y += h;
+        }
+        return y;
+    };
+    auto list_header = [&](const std::string& label) {
+        p.Fill(x, 48, right - x, 34, YELLOW);
+        p.Fill(x + 8, 55, 3, 20, BLACK);
+        p.Text(x + 18, 57, "当日清单");
+        p.Right(right - 8, 57, label);
+    };
+    auto empty_sheet = [&] {
         SheetIllustration(p, x + 7, top + 15);
         p.Text(x + 81, top + 21, "当天无待办");
         p.Text(x + 81, top + 45, "按住 BOOT 说话");
-    }
-    // Reserve room for the whole selected title before choosing its neighbours.
-    int focus_lines = 1;
-    if (pick >= 0) {
-        const char* cursor = list.items[pick]->title.c_str();
-        while (*cursor) {
-            cursor = LineEnd(cursor, title_width(*list.items[pick]));
-            if (*cursor) ++focus_lines;
+    };
+    const auto position = [](int index, int total) {
+        return std::to_string(index + 1) + "/" + std::to_string(total);
+    };
+
+    if (!evening) {
+        list_header(pick < 0 ? std::to_string(count) + " 项" : position(pick, count));
+        if (!count) empty_sheet();
+        // Reserve room for the whole selected title before choosing its neighbours.
+        const int focus_lines = pick >= 0 ? title_lines(*list.items[pick], date) : 1;
+        const int extra_lines = std::min(focus_lines - 1, (space - row_h) / 16);
+        const int visible = std::max(1, (space - 16 * extra_lines) / row_h);
+        const int first = std::clamp(pick - visible / 2, 0, std::max(0, count - visible));
+        draw_rows(list, first, visible, pick, extra_lines, date, top, 0);
+    } else {
+        // A plain rule parts the days: two pixels of ink with room around them.
+        constexpr int rule_space = 6, sheet_h = 74;
+        const int area = space - rule_space;
+        const int ahead_count = ahead.Count();
+        const int focus_lines = pick >= 0 ? title_lines(*list.items[pick], date) : 1;
+        // The focused title may grow, but never past room for one more row.
+        const int extra_lines = std::clamp(focus_lines - 1, 0, std::max(0, (area - 2 * row_h) / 16));
+        const int fit = std::max(2, (area - 16 * extra_lines) / row_h);
+        const auto split = SplitDayRows(fit, list.Open(), count, ahead_count, pick >= 0);
+        list_header(pick >= 0                   ? position(pick, count)
+                    : count && split.today == 0 ? std::string("已全部完成")
+                                                : std::to_string(count) + " 项");
+        int y = top;
+        if (count) {
+            const int first = pick >= 0 ? std::clamp(pick - split.today / 2, 0, std::max(0, count - split.today)) : 0;
+            // Completed items are below the open ones and only shown in spare
+            // room, so the chip counts the open items that did not fit.
+            int open_below = 0;
+            for (int i = first + split.today; pick < 0 && i < count; ++i) open_below += !list.items[i]->done;
+            y = draw_rows(list, first, split.today, pick, extra_lines, date, y, open_below);
+        } else if (!ahead_count && area >= sheet_h) {
+            empty_sheet();
+            y += sheet_h;
+        } else if (fit - split.next >= 1) {
+            p.Text(title_x, y + 4, "当天无待办");
+            y += row_h;
         }
-    }
-    const int extra_lines = std::min(focus_lines - 1, (space - row_h) / 16);
-    const int visible = std::max(1, (space - 16 * extra_lines) / row_h);
-    const int first = std::clamp(pick - visible / 2, 0, std::max(0, count - visible));
-    int y = top;
-    for (int i = first; i < std::min(count, first + visible); ++i) {
-        const auto& item = *list.items[i];
-        const bool focus = i == pick;
-        const int lines = focus ? 1 + extra_lines : 1;
-        const int h = row_h + 16 * (lines - 1);
-        const bool late = date == today && planner::Overdue(item,today,minute);
-        const Color paper = focus ? BLACK : WHITE;
-        const Color ink = focus ? WHITE : BLACK;
-        p.Fill(x, y, right - x, h - 2, paper);
-        ItemMark(p,x+4,y+5,item,ink,paper);
-        int left = title_x;
-        if (late) {
-            // A short dotted rail and a text label survive monochrome refresh.
-            const Color accent = focus ? WHITE : RED;
-            for (int dot = y + 3; dot < y + h - 3; dot += 4)
-                p.Fill(x, dot, 2, 2, accent);
-            p.Text(left, y + 4, "逾期", kBody, accent);
-            left += 36;
+        // A free tomorrow is worth a row when there is one to spare.
+        const bool free_day = !ahead_count && top + space - y >= rule_space + row_h;
+        if (y > top && (ahead_count || free_day)) p.Fill(x, y + 2, right - x, 2, BLACK);
+        if (y > top) y += rule_space;
+        if (free_day) {
+            p.Fill(x + 2, y + 3, 18, 18, YELLOW);
+            p.Text(x + 3, y + 4, "明");
+            p.Text(title_x, y + 4, "无待办");
         }
-        const auto clock = When(item,date);
-        if (!clock.empty()) p.Right(right-4,y+4,clock,focus ? YELLOW : RED);
-        const int width = title_width(item);
-        const char* title = item.title.c_str();
-        for (int n=0;n<lines;++n) {
-            const char* end=LineEnd(title,width);
-            p.Text(left,y+4+16*n,n+1==lines ? Fit(title,width) : std::string(title,end),kBody,ink);
-            title=end;
-        }
-        y += h;
+        draw_rows(ahead, 0, split.next, -1, 0, next_day.date, y, ahead_count - split.next);
     }
 
     const bool upcoming = board.items.empty();
@@ -442,12 +516,9 @@ void Day(const Paper& p, int date, int today, const Entries& entries, const Task
         title = "暂无纪念日";
     }
     const int text_x = x + (holiday ? 14 : 6);
-    if (holiday) p.Fill(x + 5, board_y + 32, 4, 13, RED);
-    if (focused_board >= 0 && frame.manual_focus && !show_live) p.Fill(x, board_y + 28, 3, 20, RED);
-    const char* line = title.c_str();
-    const char* end = LineEnd(line, right - text_x);
-    p.Text(text_x, board_y + 30, std::string(line, end));
-    if (*end) p.Text(text_x, board_y + 48, Fit(end, right - text_x));
+    if (holiday) p.Fill(x + 5, board_y + 28, 4, 13, RED);
+    if (focused_board >= 0 && frame.manual_focus && !show_live) p.Fill(x, board_y + 24, 3, 20, RED);
+    p.Text(text_x, board_y + 26, Fit(title, right - text_x));
 }
 
 // The weekly row has room for one interval and one reminder inside it.
@@ -636,6 +707,18 @@ std::vector<const planner::Task*> NextAnniversaries(const std::vector<planner::T
     return result;
 }
 
+std::vector<const planner::Task*> NextDayItems(int next_date, const Tasks& tasks, int today, int minute) {
+    auto rows = PlannerPeriodTasks(PlannerView::Day, next_date, tasks, today, minute);
+    std::erase_if(rows, [&](const auto* t) {
+        return InDayBoard(*t) || t->done || planner::IntersectsDates(*t, today, today);
+    });
+    // By the clock alone: the day list puts to-dos before calendar events, which
+    // would hide an 08:30 meeting behind an afternoon to-do here. All-day items
+    // (-1) still lead; ties keep the day list's order.
+    std::stable_sort(rows.begin(), rows.end(), [](const auto* a, const auto* b) { return a->minutes < b->minutes; });
+    return rows;
+}
+
 
 void DrawFooterHints(uint8_t* fb, int width, int height, const KeyHints& hints) {
     const Paper p{fb, width, height};
@@ -788,7 +871,7 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
                  int today, const Tasks& tasks, int selected_task,
                  const std::string& notice, bool notice_is_error,
                  const DeviceIndicators& indicators, bool browsing_dates,const BoardFrame& board,
-                 const std::vector<const planner::Task*>* displayed_items) {
+                 const std::vector<const planner::Task*>* displayed_items, const NextDaySection& next_day) {
     if (!fb || width != 400 || height != 300) return;
     const Paper p{fb, width, height};
     SetFramebufferHeightHint(height);
@@ -799,7 +882,9 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
     time_t now = board.now ? board.now : time(nullptr);
     struct tm local{};
     const int minute = localtime_r(&now,&local) ? local.tm_hour*60+local.tm_min : -1;
-    const Entries period{displayed_items ? *displayed_items : PlannerPeriodTasks(view, date, tasks,today,minute)};
+    const NextDaySection none;
+    const auto& section = view == PlannerView::Day && date == today ? next_day : none;
+    const Entries period{displayed_items ? *displayed_items : PlannerPeriodTasks(view, date, tasks, today, minute)};
     const auto* focus = selected_task >= 0 && selected_task < period.Count() ? period.items[selected_task] : nullptr;
     if (view != PlannerView::Day && focus) {
         p.Fill(kMargin, bottom - 26, 384, 26, BLACK);
@@ -819,7 +904,7 @@ void DrawPlanner(uint8_t* fb, int width, int height, PlannerView view, int date,
     } else {
         switch (view) {
         case PlannerView::Day:
-            Day(p, date, today, period, tasks, selected_task, bottom, board,minute);
+            Day(p, date, today, period, tasks, selected_task, bottom, board, minute, section);
             break;
         case PlannerView::Week:
             Week(p, date, today, tasks, bottom, focus);

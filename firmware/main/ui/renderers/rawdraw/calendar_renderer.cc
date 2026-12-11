@@ -5,6 +5,7 @@
 #include "common/almanac.h"
 
 #include <algorithm>
+#include <atomic>
 #include <ctime>
 #include <esp_timer.h>
 
@@ -24,7 +25,29 @@ int Today() {
     int date = (1900 + local.tm_year) * 10000 + (1 + local.tm_mon) * 100 + local.tm_mday;
     return planner::ValidDate(date) ? date : 0;
 }
+
+// Read once from NVS; -2 = not read yet. The settings item only offers
+// kNextDayChoices, but any minute of the day is honoured.
+std::atomic<int> next_day_from{-2};
+bool ValidNextDayMinute(int minute) { return minute == -1 || (minute >= 0 && minute < 24 * 60); }
 }  // namespace
+
+int NextDayFromMinute() {
+    int minute = next_day_from.load();
+    if (minute == -2) {
+        minute = Settings("display", false).GetInt("next_day_min", kNextDayDefault);
+        if (!ValidNextDayMinute(minute)) minute = kNextDayDefault;
+        next_day_from.store(minute);
+    }
+    return minute;
+}
+
+bool SetNextDayFromMinute(int minute) {
+    if (!ValidNextDayMinute(minute)) return false;
+    Settings("display", true).SetInt("next_day_min", minute);
+    next_day_from.store(minute);
+    return true;
+}
 
 void CalendarRenderer::Init(int width, int height) {
     width_ = width;
@@ -137,6 +160,20 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
     bulletin_revision_ = version;
     BoardFrame board{now, {}, now < manual_board_until_, calendar_offset_, bulletin::RotationMinutes() * 60};
     board_deadline_ = 0;
+    next_day_deadline_ = 0;
+    // Today's page changes by itself when the next day appears under it;
+    // BoardDeadline() carries that instant to the awake redraw and the wake.
+    if (const int from = NextDayFromMinute(); view_ == PlannerView::Day && today && date == today && from >= 0) {
+        struct tm local{};
+        if (localtime_r(&now, &local)) {
+            const int64_t into_day = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+            if (into_day < from * 60) next_day_deadline_ = now + from * 60 - into_day;
+        }
+    }
+    const int minute = CurrentMinute();
+    NextDaySection next_day;
+    next_day.date = NextDayShown(date, today, minute);
+    if (next_day.date) next_day.items = NextDayItems(next_day.date, tasks_, today, minute);
     if (view_ == PlannerView::Day) {
         if (date == today) board.live = bulletin::Current(now);
         int count = std::count_if(items.begin(), items.end(), [](const auto* t) {
@@ -146,7 +183,7 @@ void CalendarRenderer::Render(uint8_t* fb, int width, int height) {
         board_deadline_ = bulletin::NextChange(now, count, board.live, calendar_offset_, board.period);
     }
     DrawPlanner(fb, width, height, view_, date, today, tasks_, cursor, notice, failure || result_is_error_,
-                indicators_, BrowsingDates(), board, &items);
+                indicators_, BrowsingDates(), board, &items, next_day);
     needs_full_refresh_ = false;
 }
 
@@ -159,6 +196,12 @@ bool CalendarRenderer::RowKey::Matches(const planner::Task& t) const {
         return t.event_key == event_key && (kind == planner::ItemKind::Holiday) == (t.kind == planner::ItemKind::Holiday);
     return id && t.id == id && t.kind == kind &&
            (kind == planner::ItemKind::Todo || (t.calendar != planner::CalendarLink::None) == linked);
+}
+
+int CalendarRenderer::NextDayShown(int date, int today, int minute) const {
+    const int from = NextDayFromMinute();
+    if (view_ != PlannerView::Day || !today || date != today || from < 0 || minute < from) return 0;
+    return planner::AddDays(today, 1);
 }
 
 std::vector<const planner::Task*> CalendarRenderer::DisplayedItems(int date, int today) const {

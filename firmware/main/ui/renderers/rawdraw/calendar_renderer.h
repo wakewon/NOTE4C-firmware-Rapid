@@ -2,9 +2,17 @@
 
 #include "page_renderer.h"
 #include "planner_view.h"
+#include <algorithm>
 #include <utility>
 
 namespace rawdraw {
+
+// From this minute of the day (NVS display/next_day_min) today's day view also
+// lists the next day; -1 turns it off.
+constexpr int kNextDayChoices[] = {-1, 16 * 60, 17 * 60, 18 * 60, 19 * 60, 20 * 60, 21 * 60, 22 * 60};
+constexpr int kNextDayDefault = 21 * 60;
+int NextDayFromMinute();
+bool SetNextDayFromMinute(int minute);
 
 class CalendarRenderer : public PageRenderer {
 public:
@@ -26,7 +34,12 @@ public:
     bool TakePageChange() { return std::exchange(page_change_, false); }
     bool TasksChanged() const;
     bool BulletinChanged() const;
-    int64_t BoardDeadline() const { return board_deadline_; }
+    // When the page next changes on its own: the board turns, or the next day
+    // appears. Zero for none; midnight is the page date's own dependency.
+    int64_t BoardDeadline() const {
+        return board_deadline_ && next_day_deadline_ ? std::min(board_deadline_, next_day_deadline_)
+                                                     : board_deadline_ + next_day_deadline_;
+    }
     bool InteractionExpired() const;
     bool TakeCompletionRefresh() { return std::exchange(completion_refresh_, false); }
     bool Interacting() const { return interaction_until_us_ != 0; }
@@ -61,7 +74,7 @@ private:
     bool completion_refresh_ = false;
     int loaded_day_ = 0;
     uint32_t bulletin_revision_=0;
-    int64_t board_deadline_=0, manual_board_until_=0;
+    int64_t board_deadline_=0, manual_board_until_=0, next_day_deadline_=0;
     uint32_t almanac_revision_ = 0;
     uint32_t calendar_revision_ = 0;
     int calendar_offset_ = 0;
@@ -79,6 +92,8 @@ private:
     bool page_change_ = false;
 
     void LoadTasks();
+    // The next day's date while today's day view also lists it, else 0.
+    int NextDayShown(int date, int today, int minute) const;
     std::vector<const planner::Task*> DisplayedItems(int date, int today) const;
     int SelectedIndex(const std::vector<const planner::Task*>& items) const;
     void Select(const planner::Task& item);
