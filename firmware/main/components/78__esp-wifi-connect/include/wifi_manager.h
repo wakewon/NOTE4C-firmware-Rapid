@@ -91,7 +91,7 @@ public:
     // ==================== Config AP Mode ====================
     
     void StartConfigAp();  // Non-blocking, auto-stops station if active
-    void StopConfigAp();   // Non-blocking
+    bool StopConfigAp();   // Non-blocking; false if no config AP was running
     
     bool IsConfigMode() const;
     std::string GetApSsid() const;

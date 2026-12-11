@@ -1,6 +1,7 @@
 // Host regression test: c++ -std=c++17 -fsanitize=address,undefined \
 //   -I main/components/78__esp-wifi-connect/include tests/wifi_provisioning_test.cc \
 //   -o /tmp/wifi_provisioning_test && /tmp/wifi_provisioning_test
+#include "provision_state.h"
 #include "wifi_credentials.h"
 #include "wifi_request_body.h"
 #include <algorithm>
@@ -16,6 +17,66 @@ struct Station {
     uint8_t password[64];
     uint8_t guard = 0xA5;
 };
+
+// The portal's credential test runs after /submit has answered; see
+// provision_state.h for the channel switch that used to lose its reply.
+static void CheckProvisionTracker() {
+    using namespace provisioning;
+    Tracker t;
+    t.Begin();
+    const uint32_t first_session = t.session();
+    assert(t.phase() == Phase::Idle && t.attempt() == 0);
+
+    // Nothing to leave for on the page's say-so before credentials are saved,
+    // but the explicit /exit is honoured as before.
+    assert(!t.TakeExit(first_session, ExitReason::DonePage));
+    assert(!t.TakeExit(first_session, ExitReason::Fallback));
+
+    uint32_t a1 = 0;
+    assert(t.Start(&a1) == Submit::Accepted && a1 == 1 && t.phase() == Phase::Connecting);
+    uint32_t ignored = 0;
+    assert(t.Start(&ignored) == Submit::Busy && ignored == 0 && t.attempt() == 1);
+
+    // A wrong password: the next submit is a new attempt, and a late result
+    // for the old one changes nothing.
+    assert(t.Finish(first_session, a1, Failure::Connect));
+    assert(t.phase() == Phase::Failed && t.failure() == Failure::Connect);
+    assert(!t.Finish(first_session, a1, Failure::None));
+    assert(!t.TakeExit(first_session, ExitReason::DonePage));
+    uint32_t a2 = 0;
+    assert(t.Start(&a2) == Submit::Accepted && a2 == 2 && t.failure() == Failure::None);
+    assert(!t.Finish(first_session, a1, Failure::None) && t.phase() == Phase::Connecting);
+
+    // Saved: further submits are refused, and the portal is left exactly
+    // once whichever of the page, the fallback or /exit comes first.
+    assert(t.Finish(first_session, a2, Failure::None) && t.phase() == Phase::Connected);
+    assert(t.Start(&ignored) == Submit::Done && t.attempt() == 2);
+    assert(t.TakeExit(first_session, ExitReason::DonePage));
+    assert(!t.TakeExit(first_session, ExitReason::Fallback));
+    assert(!t.TakeExit(first_session, ExitReason::Requested));
+
+    // A portal reopened while an old worker or fallback is still pending:
+    // neither may report into or close the new session.
+    t.Begin();
+    const uint32_t second_session = t.session();
+    assert(second_session != first_session && t.phase() == Phase::Idle);
+    assert(!t.Finish(first_session, a2, Failure::None));
+    assert(!t.TakeExit(first_session, ExitReason::Fallback));
+    uint32_t a3 = 0;
+    assert(t.Start(&a3) == Submit::Accepted && a3 == 3);
+    assert(!t.Finish(first_session, a3, Failure::None));
+    assert(t.Finish(second_session, a3, Failure::Stopped) && t.phase() == Phase::Failed);
+    assert(!t.TakeExit(second_session, ExitReason::Fallback));
+    assert(t.TakeExit(second_session, ExitReason::Requested));
+    assert(!t.TakeExit(second_session, ExitReason::Requested));
+
+    static_assert(PhaseName(Phase::Connecting)[0] == 'c');
+    assert(std::string(PhaseName(Phase::Idle)) == "idle");
+    assert(std::string(PhaseName(Phase::Connected)) == "connected");
+    assert(std::string(PhaseName(Phase::Failed)) == "failed");
+    assert(std::string(FailureName(Failure::Save)) == "save");
+    assert(std::string(FailureName(Failure::None)).empty());
+}
 
 int main() {
     Station station{};
@@ -77,4 +138,6 @@ int main() {
     std::cout << "Special SSID JSON round trips passed\n";
 #endif
     std::cout << "WiFi credential boundaries and fragmented requests passed\n";
+    CheckProvisionTracker();
+    std::cout << "Asynchronous provisioning attempts and portal exits passed\n";
 }

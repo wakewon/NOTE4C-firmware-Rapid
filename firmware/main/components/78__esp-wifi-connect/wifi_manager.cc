@@ -372,8 +372,8 @@ void WifiManager::StartConfigAp() {
     // Web handler calls this when user submits config
     config_ap->OnExitRequested([this]() {
         ESP_LOGI(TAG, "Config exit requested from web");
-        StopConfigAp();
-        StartStation();
+        // A portal someone already closed by hand must not start the station.
+        if (StopConfigAp()) StartStation();
     });
     
     if (config_ap->Start() != ESP_OK) {
@@ -393,12 +393,12 @@ void WifiManager::StartConfigAp() {
     NotifyEvent(WifiEvent::ConfigModeEnter);
 }
 
-void WifiManager::StopConfigAp() {
+bool WifiManager::StopConfigAp() {
     std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
     WifiConfigurationAp* config_ap = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!config_mode_active_) return;
+        if (!config_mode_active_) return false;
         config_mode_active_ = false;
         config_ap = config_ap_.get();
     }
@@ -407,6 +407,7 @@ void WifiManager::StopConfigAp() {
     config_ap->Stop();
     lifecycle_lock.unlock();
     NotifyEvent(WifiEvent::ConfigModeExit);
+    return true;
 }
 
 bool WifiManager::IsConfigMode() const {

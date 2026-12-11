@@ -15,6 +15,7 @@
 #include <esp_wifi_types_generic.h>
 
 #include "dns_server.h"
+#include "provision_state.h"
 #include "sdkconfig.h"
 
 /**
@@ -85,6 +86,16 @@ private:
 
     esp_err_t StartAccessPoint();
     esp_err_t StartWebServer();
+
+    // The credential test runs after /submit has answered; see provision_state.h.
+    struct ProvisionJob;
+    std::mutex provision_mutex_;  // not mutex_: /scan holds that while it sends
+    provisioning::Tracker provision_;
+    std::atomic<int> provision_workers_{0};
+    void StartProvisionWorker(uint32_t session, uint32_t attempt, std::string ssid, std::string password);
+    static void ProvisionTask(void* arg);
+    uint32_t CurrentSession();
+    void RequestExit(provisioning::ExitReason reason, uint32_t session);
 
     // Event handlers
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);

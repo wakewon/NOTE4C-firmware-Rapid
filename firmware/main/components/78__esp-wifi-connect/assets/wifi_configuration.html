@@ -1269,6 +1269,112 @@
 
         // ========== Form Submission ==========
         
+        // Messages of the connection test; other languages fall back to English.
+        const provisionText = {
+            'en-US': {
+                connect: 'Could not join this network. Check the password and that it is a 2.4 GHz network.',
+                save: 'Joined the network but could not save it. Please try again.',
+                stopped: 'Wi-Fi setup was closed on the device.',
+                busy: 'The device is still trying the previous network. Please wait a moment.',
+                done: 'Wi-Fi is already set up; the device is leaving setup mode.',
+                lost: 'The device did not receive the request. Reconnect to its hotspot and try again.',
+                unsure: 'No answer from the device. If it has left the setup page, the network was saved.'
+            },
+            'zh-CN': {
+                connect: '无法连接这个网络。请检查密码，并确认是 2.4G 网络。',
+                save: '已连上网络，但没能保存。请再试一次。',
+                stopped: '设备上的配网已关闭。',
+                busy: '设备还在尝试上一个网络，请稍候。',
+                done: 'Wi-Fi 已配置好，设备正在退出配网。',
+                lost: '设备没有收到请求。请重新连接设备热点后再试。',
+                unsure: '设备没有回应。如果设备已退出配网页面，说明网络已保存。'
+            },
+            'zh-TW': {
+                connect: '無法連接這個網路。請檢查密碼，並確認是 2.4G 網路。',
+                save: '已連上網路，但未能儲存。請再試一次。',
+                stopped: '裝置上的配網已關閉。',
+                busy: '裝置仍在嘗試上一個網路，請稍候。',
+                done: 'Wi-Fi 已設定好，裝置正在退出配網。',
+                lost: '裝置沒有收到請求。請重新連接裝置熱點後再試。',
+                unsure: '裝置沒有回應。如果裝置已退出配網頁面，表示網路已儲存。'
+            }
+        };
+
+        function provisionError(key) {
+            const lang = document.getElementById('language').value;
+            const text = (provisionText[lang] || {})[key] || provisionText['en-US'][key] ||
+                provisionText['en-US'].connect;
+            const failure = new Error(text);
+            failure.fatal = true;
+            return failure;
+        }
+
+        // A request caught by the hotspot's channel switch can hang until TCP
+        // gives up; bound each one so the next poll goes out.
+        async function fetchJson(url, options, timeoutMs) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+                const response = await fetch(url, Object.assign({ cache: 'no-store', signal: controller.signal }, options || {}));
+                return await response.json();
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        /**
+         * Hand the credentials to the device and wait for its test.
+         *
+         * The device answers /submit at once and joins the network afterwards:
+         * a router on another channel moves its hotspot, which can drop this
+         * phone for a moment, so the result is polled from /provision_status.
+         * Even a lost /submit reply is recovered that way: the attempt counter
+         * read beforehand tells whether the device took the request.
+         */
+        async function provision(payload) {
+            let before = 0;
+            try {
+                before = (await fetchJson('/provision_status', null, 4000)).attempt || 0;
+            } catch (e) {}
+
+            let attempt = 0;
+            try {
+                const data = await fetchJson('/submit', {
+                    method: 'POST',
+                    headers: {
+                        'X-Note4C-UI': '1',
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(payload)
+                }, 15000);
+                if (!data.success) {
+                    if (data.reason) throw provisionError(data.reason);
+                    const rejected = new Error(data.error || 'Connection failed');
+                    rejected.fatal = true;
+                    throw rejected;
+                }
+                attempt = data.attempt;
+            } catch (err) {
+                if (err.fatal) throw err;
+            }
+
+            let missing = 0;
+            const deadline = Date.now() + 60000;
+            while (Date.now() < deadline) {
+                try {
+                    const status = await fetchJson('/provision_status', null, 4000);
+                    const mine = attempt ? status.attempt === attempt : status.attempt > before;
+                    if (mine && status.state === 'connected') return;
+                    if (mine && status.state === 'failed') throw provisionError(status.reason || 'connect');
+                    if (!mine && ++missing >= 3) throw provisionError('lost');
+                } catch (err) {
+                    if (err.fatal) throw err;
+                }
+                await new Promise(resolve => setTimeout(resolve, 500));
+            }
+            throw provisionError('unsure');
+        }
+
         /**
          * Submit Wi-Fi connection form
          */
@@ -1281,28 +1387,11 @@
             const loadingOverlay = document.getElementById('loadingOverlay');
             loadingOverlay.classList.add('show');
 
-            const payload = {
-                ssid: ssid.value,
-                password: document.getElementById('password').value
-            };
-
             try {
-                const response = await fetch('/submit', {
-                    method: 'POST',
-                    headers: {
-                        'X-Note4C-UI': '1',
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(payload)
+                await provision({
+                    ssid: ssid.value,
+                    password: document.getElementById('password').value
                 });
-
-                const data = await response.json();
-                if (!data.success) {
-                    throw new Error(data.error || 'Connection failed');
-                }
-
-                // Connection successful, redirect to done page
-                button.disabled = false;
                 window.location.href = '/done.html';
             } catch (err) {
                 // Hide loading animation on error

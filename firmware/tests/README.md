@@ -151,11 +151,20 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 Coverage: full-width 32-byte SSIDs and 64-digit hexadecimal PSKs, UTF-8 names,
 open networks, invalid credential lengths, fragmented HTTP bodies, receive
-errors, and JSON escaping for quotes, backslashes and long names.
+errors, and JSON escaping for quotes, backslashes and long names. It also
+drives `provisioning::Tracker` (`provision_state.h`), the asynchronous
+credential test behind `/submit` and `/provision_status`: a submit while a test
+runs is refused, a failed attempt can be retried, results of an earlier attempt
+or portal session are dropped, and the portal is left exactly once, by the
+success page or the fallback only after the credentials were saved, never by a
+late exit from an earlier session.
 
 Hardware validation remains required: provision on a 2.4 GHz network, reboot
 and reconnect, retry after a wrong password, test a slow DHCP server, and
-verify that credentials survive reboot. The device obtains the household
+verify that credentials survive reboot. Provision once through a router on a
+channel other than the hotspot's (the hotspot follows the router there) and
+check that the phone reaches the success page and the device leaves setup by
+itself, within 15 s even if the phone dropped off the hotspot. The device obtains the household
 address and gateway via DHCP; the router need not use `192.168.0.1`.
 The configuration hotspot uses `192.168.4.1`; same-subnet AP/STA conflicts
 and WPA3/router-specific compatibility are not addressed by these tests.

@@ -1,5 +1,7 @@
 #include "wifi_configuration_ap.h"
+#include <cinttypes>
 #include <cstdio>
+#include <new>
 #include <memory>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -29,6 +31,13 @@
 
 #define WIFI_GOT_IP_BIT BIT0
 #define WIFI_FAIL_BIT   BIT1
+
+// Lets the /submit reply leave before the station scan takes the radio off
+// the hotspot's channel.
+constexpr uint32_t kProvisionStartDelayMs = 300;
+// Leaves the portal once credentials are saved even if the page never comes
+// back for the result (a phone that dropped off at the channel switch).
+constexpr uint32_t kProvisionFallbackExitMs = 15000;
 
 GZIP_PAGE_DECLARE(wifi_configuration);
 GZIP_PAGE_DECLARE(wifi_configuration_done);
@@ -113,6 +122,10 @@ esp_err_t WifiConfigurationAp::Start()
 {
     if (!event_group_) return ESP_ERR_NO_MEM;
     stopping_ = false;
+    {
+        std::lock_guard<std::mutex> lock(provision_mutex_);
+        provision_.Begin();
+    }
     // Register event handlers
     ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT,
                                                         ESP_EVENT_ANY_ID,
@@ -482,24 +495,34 @@ esp_err_t WifiConfigurationAp::StartWebServer()
                 return ESP_OK;
             }
 
-            // 获取当前对象
-            auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
-            if (!this_->ConnectToWifi(ssid_str, password_str)) {
-                cJSON_Delete(json);
-                httpd_resp_send(req, "{\"success\":false,\"error\":\"Failed to connect to the Access Point\"}", HTTPD_RESP_USE_STRLEN);
-                return ESP_OK;
-            }
-
-            if (!this_->Save(ssid_str,password_str)) {
-                cJSON_Delete(json);
-                return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"Wi-Fi credentials not saved");
-            }
             cJSON_Delete(json);
-            // 设置成功响应
+            // Answer before testing: joining a router on another channel moves
+            // the hotspot, and a reply held across that switch was lost. The
+            // page polls /provision_status for the result.
+            auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
+            uint32_t attempt = 0;
+            uint32_t session = 0;
+            provisioning::Submit result;
+            {
+                std::lock_guard<std::mutex> lock(this_->provision_mutex_);
+                result = this_->provision_.Start(&attempt);
+                session = this_->provision_.session();
+            }
             httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
             httpd_resp_set_hdr(req, "Connection", "close");
-            httpd_resp_send(req, "{\"success\":true}", HTTPD_RESP_USE_STRLEN);
-            return ESP_OK;
+            if (result == provisioning::Submit::Busy) {
+                return httpd_resp_sendstr(req, "{\"success\":false,\"reason\":\"busy\",\"error\":\"A connection attempt is already running\"}");
+            }
+            if (result == provisioning::Submit::Done) {
+                return httpd_resp_sendstr(req, "{\"success\":false,\"reason\":\"done\",\"error\":\"Wi-Fi is already configured\"}");
+            }
+            char reply[64];
+            snprintf(reply, sizeof(reply), "{\"success\":true,\"accepted\":true,\"attempt\":%" PRIu32 "}", attempt);
+            const esp_err_t sent = httpd_resp_sendstr(req, reply);
+            // Even if the reply was lost the page finds this attempt by polling.
+            this_->StartProvisionWorker(session, attempt, std::move(ssid_str), std::move(password_str));
+            return sent;
         },
         .user_ctx = this
     };
@@ -510,11 +533,16 @@ esp_err_t WifiConfigurationAp::StartWebServer()
         .uri = "/done.html",
         .method = HTTP_GET,
         .handler = [](httpd_req_t *req) -> esp_err_t {
+            auto* this_ = static_cast<WifiConfigurationAp*>(req->user_ctx);
             httpd_resp_set_hdr(req, "Connection", "close");
             gzip_page::Send(req, GZIP_PAGE(wifi_configuration_done));
+            // The page's own POST /exit crosses the same channel switch and
+            // was often lost; fetching the page is enough once credentials are
+            // saved (TakeExit refuses before that).
+            this_->RequestExit(provisioning::ExitReason::DonePage, this_->CurrentSession());
             return ESP_OK;
         },
-        .user_ctx = NULL
+        .user_ctx = this
     };
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &done_html), TAG, "Portal route registration failed");
 
@@ -532,26 +560,38 @@ esp_err_t WifiConfigurationAp::StartWebServer()
             httpd_resp_set_hdr(req, "Connection", "close");
             // 发送响应
             httpd_resp_send(req, "{\"success\":true}", HTTPD_RESP_USE_STRLEN);
-            
-            // 延迟调用回调，确保HTTP响应完全发送
-            ESP_LOGI(TAG, "Exiting config mode...");
-            xTaskCreate([](void *ctx) {
-                // 等待200ms确保HTTP响应完全发送
-                vTaskDelay(pdMS_TO_TICKS(200));
-                
-                auto* self = static_cast<WifiConfigurationAp*>(ctx);
-                // 通知回调退出配网模式
-                if (self->on_exit_requested_) {
-                    self->on_exit_requested_();
-                }
-                vTaskDelete(NULL);
-            }, "exit_config_task", 8192, this_, 5, NULL);
-            
+            this_->RequestExit(provisioning::ExitReason::Requested, this_->CurrentSession());
             return ESP_OK;
         },
         .user_ctx = this
     };
     ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &exit_config), TAG, "Portal route registration failed");
+
+    httpd_uri_t provision_status = {
+        .uri = "/provision_status",
+        .method = HTTP_GET,
+        .handler = [](httpd_req_t *req) -> esp_err_t {
+            auto* this_ = static_cast<WifiConfigurationAp*>(req->user_ctx);
+            uint32_t attempt = 0;
+            provisioning::Phase phase;
+            provisioning::Failure failure;
+            {
+                std::lock_guard<std::mutex> lock(this_->provision_mutex_);
+                attempt = this_->provision_.attempt();
+                phase = this_->provision_.phase();
+                failure = this_->provision_.failure();
+            }
+            char reply[96];
+            snprintf(reply, sizeof(reply), "{\"attempt\":%" PRIu32 ",\"state\":\"%s\",\"reason\":\"%s\"}",
+                     attempt, provisioning::PhaseName(phase), provisioning::FailureName(failure));
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_set_hdr(req, "Connection", "close");
+            return httpd_resp_sendstr(req, reply);
+        },
+        .user_ctx = this
+    };
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &provision_status), TAG, "Portal route registration failed");
 
     auto captive_portal_handler = [](httpd_req_t *req) -> esp_err_t {
         auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
@@ -788,6 +828,115 @@ void WifiConfigurationAp::OnExitRequested(std::function<void()> callback)
     on_exit_requested_ = callback;
 }
 
+struct WifiConfigurationAp::ProvisionJob {
+    WifiConfigurationAp* self;
+    uint32_t session;
+    uint32_t attempt;
+    std::string ssid;
+    std::string password;
+};
+
+uint32_t WifiConfigurationAp::CurrentSession()
+{
+    std::lock_guard<std::mutex> lock(provision_mutex_);
+    return provision_.session();
+}
+
+void WifiConfigurationAp::StartProvisionWorker(uint32_t session, uint32_t attempt,
+                                               std::string ssid, std::string password)
+{
+    auto* job = new (std::nothrow) ProvisionJob{this, session, attempt, std::move(ssid), std::move(password)};
+    ++provision_workers_;
+    // The same stack the test had on the HTTP task: Save() writes NVS.
+    if (job && xTaskCreate(&WifiConfigurationAp::ProvisionTask, "wifi_prov", 8192, job, 5, nullptr) == pdPASS) {
+        return;
+    }
+    ESP_LOGE(TAG, "Provisioning worker not started");
+    delete job;
+    --provision_workers_;
+    std::lock_guard<std::mutex> lock(provision_mutex_);
+    provision_.Finish(session, attempt, provisioning::Failure::Connect);
+}
+
+void WifiConfigurationAp::ProvisionTask(void* arg)
+{
+    std::unique_ptr<ProvisionJob> job(static_cast<ProvisionJob*>(arg));
+    auto* self = job->self;
+    const uint32_t session = job->session;
+    vTaskDelay(pdMS_TO_TICKS(kProvisionStartDelayMs));
+
+    bool current = false;
+    {
+        std::lock_guard<std::mutex> lock(self->provision_mutex_);
+        current = self->provision_.Current(session, job->attempt);
+    }
+    auto failure = provisioning::Failure::Stopped;
+    if (current && !self->stopping_) {
+        if (!self->ConnectToWifi(job->ssid, job->password)) {
+            failure = self->stopping_ ? provisioning::Failure::Stopped : provisioning::Failure::Connect;
+        } else if (!self->Save(job->ssid, job->password)) {
+            failure = self->stopping_ ? provisioning::Failure::Stopped : provisioning::Failure::Save;
+        } else {
+            failure = provisioning::Failure::None;
+        }
+    }
+    bool saved = false;
+    {
+        std::lock_guard<std::mutex> lock(self->provision_mutex_);
+        saved = self->provision_.Finish(session, job->attempt, failure) &&
+                failure == provisioning::Failure::None;
+    }
+    ESP_LOGI(TAG, "Provisioning attempt %" PRIu32 ": %s", job->attempt,
+             saved ? "saved" : provisioning::FailureName(failure));
+    job.reset();
+    // From here on only the tracker is touched, under its lock, and this
+    // object outlives every portal session: Stop() need not wait any longer.
+    --self->provision_workers_;
+
+    if (saved) {
+        vTaskDelay(pdMS_TO_TICKS(kProvisionFallbackExitMs));
+        self->RequestExit(provisioning::ExitReason::Fallback, session);
+    }
+    vTaskDelete(nullptr);
+}
+
+void WifiConfigurationAp::RequestExit(provisioning::ExitReason reason, uint32_t session)
+{
+    {
+        std::lock_guard<std::mutex> lock(provision_mutex_);
+        if (!provision_.TakeExit(session, reason)) return;
+    }
+    struct ExitJob {
+        WifiConfigurationAp* self;
+        uint32_t session;
+        uint32_t delay_ms;
+    };
+    // The success page must finish loading before the hotspot goes away.
+    const uint32_t delay_ms = reason == provisioning::ExitReason::DonePage ? 1000 : 200;
+    ESP_LOGI(TAG, "Exiting config mode in %" PRIu32 " ms (reason %d)", delay_ms, static_cast<int>(reason));
+    auto* job = new (std::nothrow) ExitJob{this, session, delay_ms};
+    auto task = [](void* ctx) {
+        std::unique_ptr<ExitJob> job(static_cast<ExitJob*>(ctx));
+        vTaskDelay(pdMS_TO_TICKS(job->delay_ms));
+        auto* self = job->self;
+        bool current = false;
+        {
+            std::lock_guard<std::mutex> lock(self->provision_mutex_);
+            current = self->provision_.Current(job->session);
+        }
+        // A portal closed by hand meanwhile (or reopened) is not this exit's.
+        if (current && !self->stopping_ && self->on_exit_requested_) {
+            self->on_exit_requested_();
+        }
+        job.reset();
+        vTaskDelete(nullptr);
+    };
+    if (!job || xTaskCreate(task, "exit_config_task", 8192, job, 5, nullptr) != pdPASS) {
+        delete job;
+        ESP_LOGE(TAG, "Config exit task not started");
+    }
+}
+
 void WifiConfigurationAp::WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
     WifiConfigurationAp* self = static_cast<WifiConfigurationAp*>(arg);
@@ -888,6 +1037,11 @@ void WifiConfigurationAp::SmartConfigEventHandler(void *arg, esp_event_base_t ev
 void WifiConfigurationAp::Stop() {
     stopping_ = true;
     if (event_group_) xEventGroupSetBits(event_group_, WIFI_FAIL_BIT);
+    // The fail bit ends a running credential test at once. Wait for it: its
+    // closing esp_wifi_disconnect() must not land on the radio's next owner.
+    for (int i = 0; provision_workers_.load() > 0 && i < 100; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
 #if !CONFIG_IDF_TARGET_ESP32P4
     // 停止SmartConfig服务
     if (sc_event_instance_) {
