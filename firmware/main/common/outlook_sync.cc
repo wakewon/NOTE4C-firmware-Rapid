@@ -68,6 +68,11 @@ RTC_DATA_ATTR int64_t retry_after = 0;
 RTC_DATA_ATTR agenda::SyncBackoff backoff{};
 RTC_DATA_ATTR int64_t throttle_until = 0;
 RTC_DATA_ATTR char last_failure[144]{};
+// Quick tries after a transient failure (sync_policy.h). While one is pending
+// Busy() stays true, so the link, the scheduled session and the awake device
+// wait for it; the hold ends on its own if the try cannot start (link gone).
+agenda::QuickRetry quick_retry;
+std::atomic<int64_t> retry_hold_until_us{0};
 
 bool CalendarDue(int64_t now) {
     return now >= throttle_until && backoff.Due(now, retry_after, agenda::calendar_interval);
@@ -376,18 +381,22 @@ class GraphReader {
             else if (err == ESP_ERR_HTTP_READ_TIMEOUT || err == ESP_ERR_TIMEOUT) failure = "日历读取超时";
             else if (!complete) failure = "日历连接中断或响应不完整";
             const bool temporary = !complete || status == 502 || status == 503 || status == 504;
-            if (complete && !overflow_ && (!temporary || !retry_available_ || retry_seconds))
+            if (complete && !overflow_ && (!temporary || !reconnects_left_ || retry_seconds))
                 return {status, std::move(data_)};
             const char* stage = url.find("/calendarView?") != std::string::npos ? "events" :
                                 url.find("/calendars?") != std::string::npos ? "directory" : "event";
             printf("Graph GET failed stage=%s err=%d http=%d complete=%d overflow=%d bytes=%u\n",
                    stage, int(err), status, complete, overflow_, unsigned(data_.size()));
             esp_http_client_close(client_);
-            if (overflow_ || !retry_available_ || retry_seconds || deadline - esp_timer_get_time() < 2 * kSecond) {
+            if (overflow_ || !reconnects_left_ || retry_seconds || deadline - esp_timer_get_time() < 2 * kSecond) {
                 if (complete && !overflow_) return {status, std::move(data_)};
                 return {};
             }
-            retry_available_ = false; // One reconnect for the entire calendar snapshot.
+            // Two reconnects for the entire calendar snapshot. A kept-alive
+            // Graph connection sometimes stops answering mid-snapshot (seen
+            // after a boot: one read sat 12 s, the reconnect finished in 2 s);
+            // a second stall used to fail the whole sync.
+            --reconnects_left_;
             retrying = true;
             vTaskDelay(pdMS_TO_TICKS(750));
             failure.clear();
@@ -414,7 +423,8 @@ class GraphReader {
     }
     esp_http_client_handle_t client_{};
     std::string data_;
-    bool overflow_ = false, retry_available_ = true;
+    bool overflow_ = false;
+    int reconnects_left_ = 2;
 };
 
 bool WritableDestination(const Source& s) {
@@ -425,13 +435,21 @@ void Worker(void* arg) {
     // Mutations of the client ID and removal are excluded while running.
     bool manual = arg != nullptr;
     std::string access, error;
+    // The HTTP status behind `error` when a request caused it (0 = no response),
+    // which tells a transient failure from one a retry cannot fix.
+    int failed_status = -1;
+    const char* stage = "";
+    const int64_t started_us = esp_timer_get_time();
     if (!refresh.empty() && esp_timer_get_time() < access_until) {
         access = session_access;
     } else if (!refresh.empty()) {
-        Token(RequestWithRetry(std::string(kAuth) + "token", "client_id=" + client_id +
-                                                                 "&grant_type=refresh_token&scope=" + kScope +
-                                                                 "&refresh_token=" + FormValue(refresh)),
-              access, error);
+        const auto r = RequestWithRetry(std::string(kAuth) + "token", "client_id=" + client_id +
+                                                                      "&grant_type=refresh_token&scope=" + kScope +
+                                                                      "&refresh_token=" + FormValue(refresh));
+        if (!Token(r, access, error)) {
+            failed_status = r.status;
+            stage = "token";
+        }
         if (error == "invalid_grant" || error == "interaction_required") {
             error = "请在同步设置解绑再登录";
         }
@@ -495,8 +513,11 @@ void Worker(void* arg) {
                 }
                 if (!InstallLocked(cached, subscriptions, &next)) error = "日历回执未能保存";
             }
-        } else
+        } else {
             error = r.status ? "日历写入待重试 HTTP " + std::to_string(r.status) : "日历写入未获响应，设备会再试";
+            failed_status = r.status;
+            stage = "write";
+        }
     }
     bool missing_destination = false;
     int service_delay = 0;
@@ -522,6 +543,8 @@ void Worker(void* arg) {
                 url.find("?$select=id,subject,") != std::string::npos)
                 return R"({"isCancelled":true})";
             if (r.status == 401) access_until = 0;
+            failed_status = r.status;
+            stage = "read";
             error = r.status == 429          ? "日历服务限流"
                     : r.status               ? "日历服务 HTTP " + std::to_string(r.status)
                     : reader.failure.empty() ? "日历请求未能启动"
@@ -598,6 +621,8 @@ void Worker(void* arg) {
                 auto lookup = reader.Read(EventUrl(bound.event_key) + "?$select=id", "UTC", deadline);
                 if (lookup.status != 200 && lookup.status != 404 && lookup.status != 410) {
                     service_delay = reader.retry_seconds;
+                    failed_status = lookup.status;
+                    stage = "lookup";
                     error = lookup.status ? "日历关联查询 HTTP " + std::to_string(lookup.status) : reader.failure;
                     if (error.empty()) error = "日历关联查询失败";
                     break;
@@ -739,6 +764,8 @@ void Worker(void* arg) {
             auto r = Http(EventUrl("", dest->id), create.payload, access, "UTC", HTTP_METHOD_POST);
             if (r.status != 201) {
                 if (r.status == 401) access_until = 0;
+                failed_status = r.status;
+                stage = "draft";
                 error = "Outlook 日程待重试";
                 break;
             }
@@ -755,11 +782,29 @@ void Worker(void* arg) {
         std::lock_guard lock(mutex);
         last_sync_failed = !error.empty();
         const auto now = time(nullptr);
+        const long elapsed_ms = static_cast<long>((esp_timer_get_time() - started_us) / 1000);
         if (last_sync_failed) {
             throttle_until = std::max<int64_t>(throttle_until, service_delay ? now + service_delay : 0);
-            retry_after = std::max<int64_t>(throttle_until, backoff.Fail(now));
+            // No response, a timeout, a server error or an access token the
+            // service stopped taking (the retry refreshes it): try again in
+            // this session. A refusal, a throttle or a local error waits.
+            const bool transient =
+                failed_status >= 0 && failed_status != 429 && !service_delay &&
+                (Transient(failed_status) || (failed_status == 401 && std::string_view(stage) != "token"));
+            const int64_t quick = transient ? quick_retry.Next() : 0;
+            if (quick) {
+                retry_after = now + quick;
+                retry_hold_until_us = esp_timer_get_time() + (quick + 20) * kSecond;
+            } else {
+                retry_after = std::max<int64_t>(throttle_until, backoff.Fail(now));
+            }
             snprintf(last_failure, sizeof(last_failure), "%s", error.c_str());
+            ESP_LOGW("Outlook", "sync failed after %ld ms at %s (HTTP %d): %s; %s retry in %lld s", elapsed_ms,
+                     *stage ? stage : "local", failed_status, error.c_str(), quick ? "quick" : "backoff",
+                     static_cast<long long>(retry_after - now));
         } else {
+            ESP_LOGI("Outlook", "synced %u events in %ld ms", unsigned(cached.size()), elapsed_ms);
+            quick_retry = {};
             backoff = {};
             throttle_until = 0;
             last_failure[0] = 0;
@@ -767,7 +812,9 @@ void Worker(void* arg) {
                                      ? 2
                                      : agenda::calendar_interval.load() * 60);
         }
-        message = error.empty() ? "已同步 " + std::to_string(cached.size()) + " 项" : error;
+        message = error.empty() ? "已同步 " + std::to_string(cached.size()) + " 项"
+                  : retry_hold_until_us.load() ? "同步重试中"
+                                               : error;
         if (error.empty() && cached.empty())
             message = !last_report.calendars    ? "账号未返回日历目录"
                       : !last_report.subscribed ? "未订阅任何日历"
@@ -896,6 +943,8 @@ bool ClearConnection() {
     last_sync_failed = false;
     last_failure[0] = 0;
     backoff = {};
+    quick_retry = {};
+    retry_hold_until_us = 0;
     throttle_until = 0;
     retry_after = 0;
     verification_uri.clear();
@@ -1270,6 +1319,10 @@ void Tick(bool online) {
     auto now = time(nullptr);
     ObserveCalendarDrafts(now);
     const bool manual = requested_until != 0;
+    // A pending quick try holds the link only while it could still run: off
+    // line (the session ended, the link dropped) the device may sleep, and
+    // the try waits for the next connection like any other due sync.
+    if (!online) retry_hold_until_us = 0;
     if (!online || now < 1577836800) return;
     if (agenda::calendar_scope ||
         (!manual && (refresh.empty() || !CalendarDue(now)))) {
@@ -1284,6 +1337,7 @@ void Tick(bool online) {
         return;
     }
     running = true;
+    retry_hold_until_us = 0;
     requested_until = 0;
     message = refresh.empty() ? "请求登录码" : "连接微软";
     if (xTaskCreate(WorkerTask, "outlook", 10240, manual ? reinterpret_cast<void*>(1) : nullptr, 3,
@@ -1294,7 +1348,7 @@ void Tick(bool online) {
         message = "内存不足";
     }
 }
-bool Busy() { return running.load(); }
+bool Busy() { return running.load() || esp_timer_get_time() < retry_hold_until_us.load(); }
 std::string Status() {
     if (agenda::calendar_scope == agenda::kNoService) return "日历同步已关闭";
     if (agenda::calendar_scope) return official::CalendarStatus();

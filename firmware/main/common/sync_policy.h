@@ -18,6 +18,29 @@ inline constexpr bool DueAt(int64_t now, int64_t deadline, int minutes) {
 }
 // Civil-time deadlines survive deep sleep. A long failure delay is valid even
 // when the regular check interval is shorter.
+// A request that fails in transit right after a connection (a slow first TLS
+// handshake, DNS, a waking router) usually works seconds later, while the
+// first backoff step is 15 minutes, and on demand Wi-Fi it only ends at the
+// next scheduled session. So a transient failure first gets two quick tries
+// in the same session; only then does the backoff count it. The counter is in
+// ordinary RAM: every boot and every wake starts a session with both.
+struct QuickRetry {
+    static constexpr int64_t kDelays[] = {15, 45};  // seconds after a failure
+    unsigned used = 0;
+    // The delay of the next quick try, or 0 when they are spent (and the next
+    // backoff attempt starts a fresh pair).
+    constexpr int64_t Next() {
+        if (used < std::size(kDelays)) return kDelays[used++];
+        used = 0;
+        return 0;
+    }
+};
+static_assert([] {
+    QuickRetry q;
+    const int64_t a = q.Next(), b = q.Next(), c = q.Next(), d = q.Next();
+    return a == 15 && b == 45 && c == 0 && d == 15;
+}());
+
 struct SyncBackoff {
     int64_t failed_at = 0;
     unsigned failures = 0;
