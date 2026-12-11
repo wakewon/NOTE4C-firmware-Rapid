@@ -71,8 +71,16 @@ BoardPowerBsp::BoardPowerBsp(int epdPowerPin, int audioPowerPin, int audioAmpPin
     gpio_config_t gpio_conf = {};
     gpio_conf.intr_type     = GPIO_INTR_DISABLE;
     gpio_conf.mode          = GPIO_MODE_OUTPUT;
-    gpio_conf.pin_bit_mask  = (0x1ULL << epdPowerPin_) | (0x1ULL << audioPowerPin_) | (0x1ULL << audioAmpPin_) | (0x1ULL << vbatPowerPin_);
+    gpio_conf.pin_bit_mask  = (0x1ULL << epdPowerPin_) | (0x1ULL << audioPowerPin_) | (0x1ULL << audioAmpPin_);
     gpio_conf.pull_down_en  = GPIO_PULLDOWN_DISABLE;
+    // The panel, audio and amplifier rails are off, pad-held low, for most of
+    // the device's life and all of deep sleep, where an internal pull-up on
+    // each drew ~70 uA (3.3 V over ~45 kOhm) against the low level.
+    gpio_conf.pull_up_en    = GPIO_PULLUP_DISABLE;
+    ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
+    // The battery latch is held high, so its pull-up costs nothing and still
+    // keeps it from floating: the whole board switches off if it ever does.
+    gpio_conf.pin_bit_mask  = 0x1ULL << vbatPowerPin_;
     gpio_conf.pull_up_en    = GPIO_PULLUP_ENABLE;
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
     // BoardI2cForcePowerOn() must be able to observe the actual state of the

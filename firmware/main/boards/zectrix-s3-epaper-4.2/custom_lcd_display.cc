@@ -499,6 +499,7 @@ bool CustomLcdDisplay::AdoptFramebufferIfOnGlass(uint32_t timeout_ms) {
         if (on_glass) {
             memcpy(prev_buffer, buffer, n);
             prev_buffer_synced = true;
+            AdoptGlassFrameAsFastStateLocked(buffer);
         }
     }
     UnlockFramebuffer();
@@ -1203,26 +1204,68 @@ void CustomLcdDisplay::spi_gpio_init() {
     int dc   = lcd_spi_data.dc;
     int busy = lcd_spi_data.busy;
 
-    // A previous deep-sleep cycle deliberately retained reset low while panel
-    // power was off. Release that per-pin hold before reconfiguring the bus.
-    gpio_hold_dis(static_cast<gpio_num_t>(rst));
+    // A previous deep-sleep cycle left the panel lines parked and held.
+    // Release those per-pin holds before reconfiguring the bus.
+    for (int pin : {rst, dc, cs}) gpio_hold_dis(static_cast<gpio_num_t>(pin));
     gpio_config_t gpio_conf = {};
     gpio_conf.intr_type     = GPIO_INTR_DISABLE;
     gpio_conf.mode          = GPIO_MODE_OUTPUT;
     gpio_conf.pin_bit_mask  = (0x1ULL << rst) | (0x1ULL << dc) | (0x1ULL << cs);
     gpio_conf.pull_down_en  = GPIO_PULLDOWN_DISABLE;
-    gpio_conf.pull_up_en    = GPIO_PULLUP_ENABLE;
+    // No internal pull-ups on panel lines: the supply is cut between
+    // waveforms, and a pull-up there back-powers the controller through its
+    // ESD diodes or, against a line held low, draws ~70 uA all through deep
+    // sleep. The lines are driven whenever the panel is powered.
+    gpio_conf.pull_up_en    = GPIO_PULLUP_DISABLE;
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
+    // BUSY has no external pull-up; EPD_PowerOn() gives it one while the
+    // panel can drive it.
     gpio_conf.mode         = GPIO_MODE_INPUT;
     gpio_conf.pin_bit_mask = (0x1ULL << busy);
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
-    // The supply remains off until a waveform is requested.
-    set_rst_0();
     KeepPinDrivenInLightSleep(rst);
     KeepPinDrivenInLightSleep(cs);
     KeepPinDrivenInLightSleep(dc);
+    // The supply remains off until a waveform is requested. Park now as
+    // well: a wake that draws nothing must not sleep again with MOSI or SCK
+    // left to the SPI peripheral's idle level.
+    ParkPanelPins();
+}
+
+void CustomLcdDisplay::ParkPanelPins() {
+    const int mosi = lcd_spi_data.mosi, scl = lcd_spi_data.scl;
+    const int pins[] = {lcd_spi_data.rst, lcd_spi_data.dc, lcd_spi_data.cs, mosi, scl};
+    for (int pin : pins) gpio_hold_dis(static_cast<gpio_num_t>(pin));
+    if (!panel_pins_parked_) {
+        // MOSI and SCK leave the SPI peripheral for plain GPIO outputs; an
+        // idle SPI line can rest high.
+        gpio_config_t park = {};
+        park.intr_type    = GPIO_INTR_DISABLE;
+        park.mode         = GPIO_MODE_OUTPUT;
+        park.pin_bit_mask = (0x1ULL << mosi) | (0x1ULL << scl);
+        park.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        park.pull_up_en   = GPIO_PULLUP_DISABLE;
+        ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&park));
+        panel_pins_parked_ = true;
+    }
+    // Held, so the levels survive light sleep and, with the commit's
+    // gpio_deep_sleep_hold_en(), deep sleep.
+    for (int pin : pins) {
+        gpio_set_level(static_cast<gpio_num_t>(pin), 0);
+        gpio_hold_en(static_cast<gpio_num_t>(pin));
+    }
+    gpio_pullup_dis(static_cast<gpio_num_t>(lcd_spi_data.busy));
+}
+
+void CustomLcdDisplay::ReleasePanelPins() {
+    for (int pin : {lcd_spi_data.rst, lcd_spi_data.dc, lcd_spi_data.cs, lcd_spi_data.mosi, lcd_spi_data.scl})
+        gpio_hold_dis(static_cast<gpio_num_t>(pin));
+    if (panel_pins_parked_) {
+        spi_port_init();  // Frees and re-creates the bus, routing MOSI/SCK back.
+        panel_pins_parked_ = false;
+    }
 }
 
 void CustomLcdDisplay::spi_port_init() {
@@ -1490,13 +1533,21 @@ void CustomLcdDisplay::EPD_TurnOnDisplay() {
 
 
 void CustomLcdDisplay::EPD_PowerOn() {
+    ReleasePanelPins();
     gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
     gpio_set_level((gpio_num_t)lcd_spi_data.power, 1);
     gpio_hold_en((gpio_num_t)lcd_spi_data.power);
+    gpio_pullup_en(static_cast<gpio_num_t>(lcd_spi_data.busy));
+    // Idle bus levels once the controller is supplied. Reset stays asserted
+    // until the init sequence pulses it.
+    set_cs_1();
+    set_dc_1();
 }
 
 void CustomLcdDisplay::EPD_PowerOff(){
-    set_rst_0();
+    // Drive every line low before cutting 3V3_EPD, so nothing feeds the
+    // unpowered controller.
+    ParkPanelPins();
     gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
     gpio_set_level((gpio_num_t)lcd_spi_data.power, 0);
     gpio_hold_en((gpio_num_t)lcd_spi_data.power);
@@ -1745,6 +1796,23 @@ void CustomLcdDisplay::AdoptFullColorFrameAsFastState() {
     memcpy(fast_by_glass_, tx_buf, lcd_spi_data.buffer_len);
     fast_by_singles_since_pair_ = 0;
     fast_by_cache_valid_.store(true, std::memory_order_release);
+#endif
+}
+
+void CustomLcdDisplay::AdoptGlassFrameAsFastStateLocked(const uint8_t* frame) {
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+    if (!IsFourColorPanel() || !frame || !fast_by_glass_) return;
+    // A deep-sleep wake whose rebuilt frame matches the CRC the commit left:
+    // that CRC is recorded only with no fast debt, so the glass shows exactly
+    // this frame in native colour. Without this, the first fast update of
+    // every wake was a ~5.5 s takeover pair for unknown glass, where a
+    // differential single over the changed pixels takes ~1.5 s.
+    memcpy(fast_by_glass_, frame, lcd_spi_data.buffer_len);
+    fast_by_singles_since_pair_ = 0;
+    fast_by_cache_valid_.store(true, std::memory_order_release);
+    ESP_LOGW(TAG, "[FAST_BY] retained frame is on glass; fast cache adopted");
+#else
+    (void)frame;
 #endif
 }
 

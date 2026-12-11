@@ -200,6 +200,11 @@ private:
     void EPD_ReadBytes(uint8_t *buf, size_t len);
     void EPD_PowerOn();
     void EPD_PowerOff();
+    // Every panel line low and pad-held while 3V3_EPD is off; undone by the
+    // next EPD_PowerOn(), which routes MOSI/SCK back to the SPI peripheral.
+    void ParkPanelPins();
+    void ReleasePanelPins();
+    bool panel_pins_parked_ = false;
     void EPD_SendData(uint8_t data);
     void EPD_SendCommand(uint8_t command);
     void writeBytes(uint8_t *buf,int len);
@@ -218,6 +223,10 @@ private:
     // After a full-colour waveform: make the frame the fast refresh's
     // starting state, white and red included.
     void AdoptFullColorFrameAsFastState();
+    // The same for a frame known to be on glass in native colour without
+    // having been drawn this boot (a deep-sleep wake). Caller holds dirty_mutex
+    // while no frame is in flight.
+    void AdoptGlassFrameAsFastStateLocked(const uint8_t* frame);
     void BuildFastByMask(const uint8_t *semantic, uint8_t *mask) const;
     void EPD_TurnOnDisplayPart();
     void EPD_SetFullWindowAndCounter(); // ***关键：恢复全屏窗口+计数器***
