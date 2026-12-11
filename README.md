@@ -407,15 +407,23 @@ Note4C 四色屏默认启用面板厂商 `epaper_refresh_demo` 提供的黑/黄�
 - 两次 RAM 波形之间至少间隔 4 秒（官方要求，一对刷新的两半也算），期间的新操作会合并到下一次。
 - 日程簿选中或翻日历时由页面在静置约 20 秒后清除焦点并补色。手动换图在最后一次快刷后约 10 秒、菜单和状态变化约 30 秒执行一次标准 `FULL_COLOR` 四色全刷恢复颜色；
   进入深睡前若仍有快刷欠账，也会先补一次全刷。
+- 四色补色只刷需要的那一块：驱动记下快刷留下黑/黄的像素范围，连同新画面改动的范围合成一个矩形。
+  不超过屏幕 15% 时用控制器的局部窗口（PTLW）只对这个矩形做标准四色刷新，耗时仍约 23 秒，但只有这一块闪；
+  更大的变化（翻页、预刷）照旧整屏。页眉状态、资讯轮换这类只改一小块的更新，补色时因此不再整屏闪烁。
+  每个窗口都会在白底上留下约 1 像素的边框细线，与窗口内容无关，外扩窗口只会把线移开；
+  所以连续 4 次窗口补色后，下一次四色刷新改为整屏，清掉这些细线（计数跨深睡保留，任何整屏四色刷新都会清零）。
+  画面已经是原色时不再刷新。
 
 相关配置：`CONFIG_ZECTRIX_EPD_FAST_BW`（总开关，沿用旧名）、
 `CONFIG_ZECTRIX_EPD_FAST_BW_{IDLE,QUALITY}_FULL_SECONDS`、
 `CONFIG_ZECTRIX_EPD_FAST_BY_MIN_PERIOD_MS`、
 `CONFIG_ZECTRIX_EPD_FAST_BY_PAGE_CHANGE_PERCENT`、
-`CONFIG_ZECTRIX_EPD_FAST_BY_CLEANUP_INTERVAL`。波形只写入控制器易失 RAM，每次刷新前重新加载；
+`CONFIG_ZECTRIX_EPD_FAST_BY_CLEANUP_INTERVAL`、
+`CONFIG_ZECTRIX_EPD_COLOR_WINDOW_PERCENT`（窗口上限，默认 15，0 关闭窗口）、
+`CONFIG_ZECTRIX_EPD_COLOR_WINDOW_MAX_IN_A_ROW`（默认 4）。波形只写入控制器易失 RAM，每次刷新前重新加载；
 固件绝不会调用不可逆的 MTP 编程命令。每次快刷输出一行
 `[FAST_BY] complete plan=… waveform=… ms`，波形超过 1.5 秒（说明控制器没接受 RAM 波形）
-会复位控制器并改走一次四色全刷。旧的 OTP 截断方案与调研记录见
+会复位控制器并改走一次四色全刷。四色刷新的开始行写明 `window x=… y=… w=… h=…` 或 `screen`。旧的 OTP 截断方案与调研记录见
 [`docs/SSD2683_FAST_BW_RESEARCH.md`](docs/SSD2683_FAST_BW_RESEARCH.md)。
 
 ## UI 说明

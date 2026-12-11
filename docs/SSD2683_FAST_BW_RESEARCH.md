@@ -516,7 +516,37 @@ general capture utility, not test scaffolding.
 
 ### Untested ideas, if this is ever picked up again
 
-* PTLW (`0x83`) partial window. The datasheet says all gates still scan, so a
-  large gain is unlikely, but it was never measured.
 * An official monochrome waveform table from the panel vendor would make MTP
   programming a far more reasonable proposition than a reverse-engineered one.
+
+## Hardware result: PTLW gives full-colour windows, not speed (2026-12-11)
+
+PTLW (`0x83`) with PMODE=1 restricts the standard OTP colour waveform to a
+window. It is no faster -- a 160x80 window took 22.9 s and a 40x20 one 22.8 s,
+against 23.0 s for the whole screen, as the datasheet's "gate scan both inside
+and outside" suggested -- but only the window flashes, and the glass outside it
+held its colours through every test. The firmware uses it for the colour
+recovery after small fast updates (`ssd2683_fast_bw::PlanColorRefresh`,
+`CustomLcdDisplay::EPD_DisplayWindow`).
+
+Measured on the Note4C (bench builds, not kept):
+
+* **Data format.** Under a window, DTM takes the window's own pixels, row by
+  row (`w/4` bytes per row, `h` rows). A whole frame sent under a window
+  wrapped inside it as horizontal garbage; the same window fed window-only
+  data drew four colour bands exactly. PTLW goes before DTM, after the
+  hardware reset of the four-colour init. HRST/HRED step by four pixels,
+  which is one byte of the 2bpp frame.
+* **Window outline.** Every window leaves a faint one-pixel line along its
+  boundary, visible on white paper. A window over paper whose pixels did not
+  change at all drew the same line as one over a cleared marker, and an 8 px
+  margin moved the line out with the boundary, equally sharp. It comes from
+  the boundary between driven and held pixels, not from the content, so no
+  window placement hides it on light paper; a whole-screen colour refresh
+  removes it. Hence the firmware's limit of four windows in a row
+  (`ZECTRIX_EPD_COLOR_WINDOW_MAX_IN_A_ROW`) before the next colour refresh
+  covers the whole screen. A time limit was considered and left out by
+  choice; the count and every other whole-screen colour refresh (page
+  changes, the slideshow) clear the outlines.
+* One window over a cleared marker also left a single dark pixel inside it,
+  which the next whole-screen refresh removed.

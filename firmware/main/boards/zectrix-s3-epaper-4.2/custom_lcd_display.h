@@ -169,6 +169,10 @@ private:
     uint8_t *fast_by_state_  = nullptr;
     uint8_t *fast_by_target_ = nullptr;
     std::atomic<bool> fast_by_cache_valid_{false};
+    // Every pixel a fast waveform has left in black/yellow since the last
+    // colour refresh lies inside this window. fast_by_glass_ cannot tell a
+    // fast black or yellow from a native one, so it is tracked separately.
+    ssd2683_fast_bw::ColorWindow fast_debt_;
     uint32_t fast_by_singles_since_pair_ = 0;
     int64_t fast_by_last_start_us_ = 0;
     uint32_t fast_by_last_waveform_ms_ = 0;
@@ -214,6 +218,9 @@ private:
     void EPD_SetWindows(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend);
     void EPD_SetCursor(uint16_t Xstart, uint16_t Ystart);
     void EPD_TurnOnDisplay();
+    // Standard full-colour waveform over `win` only (PTLW partial mode),
+    // from tx_buf. See ssd2683_fast_bw::ColorWindow.
+    void EPD_DisplayWindow(const ssd2683_fast_bw::ColorWindow &win);
     // Black/yellow RAM-waveform fast path (vendor epaper_refresh_demo).
     bool EPD_InitFastBy();
     bool EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,

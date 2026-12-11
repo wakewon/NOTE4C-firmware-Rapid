@@ -178,6 +178,88 @@ constexpr FastByPlan PlanFastByUpdate(bool cache_valid,
     return FastByPlan::Single;
 }
 
+// Full-colour refresh of a window. With PTLW (0x83) partial mode on, DTM
+// takes the window's pixels only, row by row, and DRF drives the standard
+// colour waveform there while the rest of the glass holds; it takes as long
+// as a full-screen refresh (~23 s) but only the window flashes. Measured on
+// the Note4C: whole-frame data sent under a window wrapped inside it as
+// garbage. Every window leaves a faint one-pixel outline along its boundary,
+// visible on white paper whatever the window held -- a window over unchanged
+// paper drew one too -- so widening the window only moves the line; a
+// whole-screen refresh removes it. The window's horizontal bounds go in steps
+// of four pixels, which is one byte of the semantic 2bpp frame. Bounds are
+// inclusive; x1 < x0 is empty.
+struct ColorWindow {
+    int16_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    constexpr bool Empty() const { return x1 < x0 || y1 < y0; }
+    constexpr uint32_t Pixels() const {
+        return Empty() ? 0U : static_cast<uint32_t>(x1 - x0 + 1) * static_cast<uint32_t>(y1 - y0 + 1);
+    }
+    constexpr bool operator==(const ColorWindow &) const = default;
+};
+
+constexpr ColorWindow WholeScreen(int width, int height) {
+    return {0, 0, static_cast<int16_t>(width - 1), static_cast<int16_t>(height - 1)};
+}
+
+constexpr ColorWindow WindowUnion(ColorWindow a, ColorWindow b) {
+    if (a.Empty()) return b;
+    if (b.Empty()) return a;
+    return {a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0,
+            a.x1 > b.x1 ? a.x1 : b.x1, a.y1 > b.y1 ? a.y1 : b.y1};
+}
+
+// Bounding window of the bytes in which two semantic 2bpp frames differ, so
+// it is already aligned to PTLW's four-pixel step.
+constexpr ColorWindow DiffWindow(const uint8_t *a, const uint8_t *b, int width, int height) {
+    const int row_bytes = width / 4;
+    int x0 = row_bytes, x1 = -1, y0 = height, y1 = -1;
+    for (int y = 0; y < height; ++y) {
+        const uint8_t *ra = a + y * row_bytes;
+        const uint8_t *rb = b + y * row_bytes;
+        int first = 0;
+        while (first < row_bytes && ra[first] == rb[first]) ++first;
+        if (first == row_bytes) continue;
+        int last = row_bytes - 1;
+        while (ra[last] == rb[last]) --last;
+        if (first < x0) x0 = first;
+        if (last > x1) x1 = last;
+        if (y0 == height) y0 = y;
+        y1 = y;
+    }
+    if (x1 < 0) return {};
+    return {static_cast<int16_t>(x0 * 4), static_cast<int16_t>(y0),
+            static_cast<int16_t>(x1 * 4 + 3), static_cast<int16_t>(y1)};
+}
+
+enum class ColorPlan : uint8_t {
+    // The glass already shows the frame in native colour.
+    Skip,
+    // Only the window has colour debt or new content.
+    Window,
+    Screen,
+};
+
+// `region` covers every pixel a fast waveform left in black/yellow since the
+// last colour refresh plus every pixel the new frame changes. A region over
+// `max_percent` of the screen (a page change, a preflash pair) takes the whole
+// screen: a window that large hides little of the flash and still leaves its
+// outline. The refresh after `max_windows`
+// windows in a row covers the whole screen anyway, which clears the outlines
+// those windows left.
+constexpr ColorPlan PlanColorRefresh(bool glass_known, ColorWindow region, uint32_t total_pixels,
+                                     uint32_t max_percent, uint32_t windows_in_a_row,
+                                     uint32_t max_windows) {
+    if (!glass_known) return ColorPlan::Screen;
+    if (region.Empty()) return ColorPlan::Skip;
+    if (max_percent == 0 || windows_in_a_row >= max_windows) return ColorPlan::Screen;
+    if (static_cast<uint64_t>(region.Pixels()) * 100U >
+        static_cast<uint64_t>(total_pixels) * max_percent) {
+        return ColorPlan::Screen;
+    }
+    return ColorPlan::Window;
+}
+
 // Wrap-safe for deadlines less than half the uint32_t tick range away.
 constexpr bool DeadlineReached(uint32_t now, uint32_t deadline) {
     return static_cast<int32_t>(now - deadline) >= 0;
@@ -266,6 +348,41 @@ static_assert(RecoveryDeadlineFromCompletion(14000, RecoveryMode::Quality,
 static_assert(RecoveryDeadlineFromCompletion(UINT32_MAX - 4,
                                              RecoveryMode::Quality, 10, 30) == 5,
               "completion-based deadline must preserve unsigned tick wrap");
+
+static_assert(WindowUnion({}, {4, 2, 7, 3}) == ColorWindow{4, 2, 7, 3},
+              "an empty window adds nothing");
+static_assert(WindowUnion({0, 10, 3, 12}, {8, 2, 11, 3}) == ColorWindow{0, 2, 11, 12},
+              "a union is the bounding box of both windows");
+static_assert(ColorWindow{0, 0, 3, 1}.Pixels() == 8 && ColorWindow{}.Pixels() == 0,
+              "inclusive bounds");
+namespace detail {
+// A 32x4 frame (8 bytes per row) with the given pixels turned white.
+constexpr ColorWindow DiffOfPixels(int x0, int y0, int x1, int y1) {
+    uint8_t a[32] = {};
+    uint8_t b[32] = {};
+    b[y0 * 8 + x0 / 4] |= static_cast<uint8_t>(0x40 >> ((x0 % 4) * 2));
+    b[y1 * 8 + x1 / 4] |= static_cast<uint8_t>(0x40 >> ((x1 % 4) * 2));
+    return DiffWindow(a, b, 32, 4);
+}
+}  // namespace detail
+static_assert(detail::DiffOfPixels(5, 2, 5, 2) == ColorWindow{4, 2, 7, 2},
+              "one pixel widens to its whole byte");
+static_assert(detail::DiffOfPixels(0, 0, 31, 3) == ColorWindow{0, 0, 31, 3},
+              "opposite corners span the frame");
+static_assert(detail::DiffOfPixels(13, 3, 18, 1) == ColorWindow{12, 1, 19, 3},
+              "the window bounds every changed byte");
+static_assert(PlanColorRefresh(false, {}, 120000, 15, 0, 4) == ColorPlan::Screen,
+              "unknown glass needs the whole screen");
+static_assert(PlanColorRefresh(true, {}, 120000, 15, 0, 4) == ColorPlan::Skip,
+              "glass already in native colour needs nothing");
+static_assert(PlanColorRefresh(true, {0, 0, 399, 44}, 120000, 15, 0, 4) == ColorPlan::Window,
+              "15 % of the screen still takes a window");
+static_assert(PlanColorRefresh(true, {0, 0, 399, 45}, 120000, 15, 0, 4) == ColorPlan::Screen,
+              "more than 15 % takes the whole screen");
+static_assert(PlanColorRefresh(true, {0, 0, 3, 0}, 120000, 15, 4, 4) == ColorPlan::Screen,
+              "the refresh after four windows covers the whole screen");
+static_assert(PlanColorRefresh(true, {0, 0, 3, 0}, 120000, 0, 0, 4) == ColorPlan::Screen,
+              "0 % turns windows off");
 
 }  // namespace ssd2683_fast_bw
 

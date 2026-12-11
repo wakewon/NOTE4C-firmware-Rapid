@@ -112,6 +112,30 @@ config ZECTRIX_EPD_FAST_BY_CLEANUP_INTERVAL
         vendor demo does after its ten dashboard updates. 0 disables it; the
         idle full-colour recovery still runs either way.
 
+config ZECTRIX_EPD_COLOR_WINDOW_PERCENT
+    int "Largest full-colour window, as a percentage of the screen"
+    range 0 100
+    default 15
+    depends on ZECTRIX_EPD_FAST_BW
+    help
+        A full-colour refresh whose colour debt (pixels fast waveforms left in
+        black/yellow) and new content fit in a window this large runs the
+        standard colour waveform over that window only, in the controller's
+        partial mode: it takes as long as a full refresh, but only the window
+        flashes. Larger changes refresh the whole screen. 0 disables windows.
+
+config ZECTRIX_EPD_COLOR_WINDOW_MAX_IN_A_ROW
+    int "Full-colour windows before a whole-screen refresh"
+    range 1 100
+    default 4
+    depends on ZECTRIX_EPD_FAST_BW
+    help
+        After this many window refreshes in a row the next full-colour
+        refresh covers the whole screen. Each window leaves a faint
+        one-pixel outline along its boundary on white paper, and only a
+        whole-screen refresh removes it. The count survives deep sleep; any
+        whole-screen colour refresh resets it.
+
 config ZECTRIX_EPD_READ_CLOCK_HZ
     int "SPI clock for EPD register reads (Hz)"
     range 100000 8000000

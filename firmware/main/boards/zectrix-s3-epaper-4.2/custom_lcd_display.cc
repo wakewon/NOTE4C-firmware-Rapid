@@ -1,8 +1,10 @@
 #include <stdio.h>
 #include <cstring>
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
@@ -75,6 +77,37 @@ static constexpr uint32_t kFastByControlBusyMs = 10000;
 
 #undef ESP_LOGI
 #define ESP_LOGI(tag, fmt, ...) ((void)0)
+
+// Full-colour windows run since the last whole-screen colour refresh. A frame
+// that wakes for a reminder or a status change and sleeps again would
+// otherwise start every count at zero and never reach the whole-screen
+// refresh, so the count survives deep sleep. Any other reset forces a
+// whole-screen baseline first, which clears it.
+struct RetainedColorWindows {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t check;
+};
+static_assert(std::is_trivially_default_constructible_v<RetainedColorWindows>,
+              "a default initializer would overwrite the retained copy on every boot");
+RTC_NOINIT_ATTR static RetainedColorWindows s_color_windows;
+static constexpr uint32_t kColorWindowsMagic = 0x4E345057;  // "N4PW"
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+static constexpr uint32_t kColorWindowPercent = CONFIG_ZECTRIX_EPD_COLOR_WINDOW_PERCENT;
+static constexpr uint32_t kColorWindowsMax = CONFIG_ZECTRIX_EPD_COLOR_WINDOW_MAX_IN_A_ROW;
+#else
+static constexpr uint32_t kColorWindowPercent = 0;
+static constexpr uint32_t kColorWindowsMax = 1;
+#endif
+
+static uint32_t ColorWindowsInARow() {
+    const auto &r = s_color_windows;
+    return r.magic == kColorWindowsMagic && r.check == (r.count ^ kColorWindowsMagic) ? r.count : 0;
+}
+
+static void SetColorWindowsInARow(uint32_t count) {
+    s_color_windows = {kColorWindowsMagic, count, count ^ kColorWindowsMagic};
+}
 
 // --------------------
 // Rect helpers
@@ -1100,10 +1133,49 @@ void CustomLcdDisplay::refresh_task_loop() {
             } else if (partial_since_full >= 10) {
                 full_reason = "partial_refresh_limit";
             }
-            ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s", full_reason);
-            ESP_LOGI(TAG, "[REFRESH] Performing FULL refresh");
-            EPD_Init();
-            EPD_Display();
+            using ssd2683_fast_bw::ColorPlan;
+            auto color_plan = ColorPlan::Screen;
+            auto window = ssd2683_fast_bw::WholeScreen(Width, Height);
+            const uint32_t screen_pixels = static_cast<uint32_t>(Width) * Height;
+            const uint32_t windows_in_a_row = ColorWindowsInARow();
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+            if (IsFourColorPanel() && prev_buffer && prev_buffer_synced) {
+                // Outside fast_debt_, fast_by_glass_ is the native colour on
+                // the glass, so the debt plus whatever the new frame changes
+                // there is all a colour waveform has to cover.
+                const bool glass_known = fast_by_cache_valid_.load(std::memory_order_acquire);
+                const auto region = glass_known
+                    ? ssd2683_fast_bw::WindowUnion(
+                          fast_debt_, ssd2683_fast_bw::DiffWindow(fast_by_glass_, tx_buf, Width, Height))
+                    : window;
+                color_plan = ssd2683_fast_bw::PlanColorRefresh(
+                    glass_known, region, screen_pixels, kColorWindowPercent, windows_in_a_row,
+                    kColorWindowsMax);
+                window = region;
+            }
+#endif
+            const unsigned window_permille =
+                static_cast<unsigned>(static_cast<uint64_t>(window.Pixels()) * 1000U / screen_pixels);
+            if (color_plan == ColorPlan::Skip) {
+                ESP_LOGW(TAG, "[FULL_COLOR] skip reason=%s: the glass already shows the frame in colour",
+                         full_reason);
+            } else if (color_plan == ColorPlan::Window) {
+                ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s window x=%d y=%d w=%d h=%d (%u.%u%%) %u/%u",
+                         full_reason, window.x0, window.y0, window.x1 - window.x0 + 1,
+                         window.y1 - window.y0 + 1, window_permille / 10, window_permille % 10,
+                         static_cast<unsigned>(windows_in_a_row + 1),
+                         static_cast<unsigned>(kColorWindowsMax));
+                EPD_Init();
+                EPD_DisplayWindow(window);
+                SetColorWindowsInARow(windows_in_a_row + 1);
+            } else {
+                ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s screen (changes cover %u.%u%%, windows in a row %u)",
+                         full_reason, window_permille / 10, window_permille % 10,
+                         static_cast<unsigned>(windows_in_a_row));
+                EPD_Init();
+                EPD_Display();
+                SetColorWindowsInARow(0);
+            }
 
             partial_since_full = 0;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -1794,6 +1866,7 @@ void CustomLcdDisplay::AdoptFullColorFrameAsFastState() {
     // included -- so a small update after a full-colour refresh is one
     // waveform over the changed pixels, never a takeover of the whole frame.
     memcpy(fast_by_glass_, tx_buf, lcd_spi_data.buffer_len);
+    fast_debt_ = {};
     fast_by_singles_since_pair_ = 0;
     fast_by_cache_valid_.store(true, std::memory_order_release);
 #endif
@@ -1808,6 +1881,7 @@ void CustomLcdDisplay::AdoptGlassFrameAsFastStateLocked(const uint8_t* frame) {
     // every wake was a ~5.5 s takeover pair for unknown glass, where a
     // differential single over the changed pixels takes ~1.5 s.
     memcpy(fast_by_glass_, frame, lcd_spi_data.buffer_len);
+    fast_debt_ = {};
     fast_by_singles_since_pair_ = 0;
     fast_by_cache_valid_.store(true, std::memory_order_release);
     ESP_LOGW(TAG, "[FAST_BY] retained frame is on glass; fast cache adopted");
@@ -1875,6 +1949,15 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
         // A pair starts from the black/yellow reduction of the glass, like
         // the vendor driver's.
         BuildFastByMask(fast_by_glass_, fast_by_state_);
+    }
+    // Colour debt: a single drives or holds only pixels whose glass colour
+    // differs from the frame, and each of them is left in black/yellow --
+    // including a native yellow held under new white. A pair drives them all.
+    if (plan == ssd2683_fast_bw::FastByPlan::InverseRestore) {
+        fast_debt_ = ssd2683_fast_bw::WholeScreen(Width, Height);
+    } else {
+        fast_debt_ = ssd2683_fast_bw::WindowUnion(
+            fast_debt_, ssd2683_fast_bw::DiffWindow(fast_by_glass_, tx_buf, Width, Height));
     }
     bool ok = true;
     bool glass_is_target = false;
@@ -2089,6 +2172,29 @@ void CustomLcdDisplay::EPD_Display() {
     EPD_TurnOnDisplay();
 }
 
+void CustomLcdDisplay::EPD_DisplayWindow(const ssd2683_fast_bw::ColorWindow &win) {
+    const int row_bytes = (Width * 2 + 7) >> 3;
+    const uint16_t bounds[4] = {static_cast<uint16_t>(win.x0), static_cast<uint16_t>(win.x1),
+                                static_cast<uint16_t>(win.y0), static_cast<uint16_t>(win.y1)};
+    EPD_SendCommand(0x83);  // PTLW: HRST, HRED, VRST, VRED, PMODE
+    for (const uint16_t bound : bounds) {
+        EPD_SendData(static_cast<uint8_t>((bound >> 8) & 0x01));
+        EPD_SendData(static_cast<uint8_t>(bound & 0xFF));
+    }
+    EPD_SendData(0x01);
+    EPD_SendCommand(0x10);  // DTM: the window's pixels only
+    read_busy();
+    const int first_byte = win.x0 / 4;
+    const int window_bytes = (win.x1 - win.x0 + 1) / 4;
+    for (int y = win.y0; y <= win.y1; ++y) {
+        writeBytes(tx_buf + y * row_bytes + first_byte, window_bytes);
+        if ((y % 16) == 15) {
+            vTaskDelay(1);
+        }
+    }
+    EPD_TurnOnDisplay();
+}
+
 bool CustomLcdDisplay::DisplayRaw4ColorImage(const uint8_t* data, size_t len, int width, int height) {
     if (!IsFourColorPanel() || data == nullptr || width != Width || height != Height) {
         return false;
@@ -2120,6 +2226,7 @@ bool CustomLcdDisplay::DisplayRaw4ColorImage(const uint8_t* data, size_t len, in
     // and is not the framebuffer the glass CRC would describe.
     fast_by_cache_valid_.store(false, std::memory_order_release);
     glass_frame_crc_.store(0, std::memory_order_release);
+    SetColorWindowsInARow(0);
     EPD_Init();
     EPD_SendCommand(0x10);   // DTM1 Write, raw SSD2683 2bpp stream
     read_busy();
