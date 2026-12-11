@@ -30,7 +30,9 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread \
 Coverage includes all 21,824 glyphs, day/week/month selection and completion,
 in-place checks and undo through fast redraws, newest-first settlement at color recovery,
 and overdue completions crossing week and month boundaries,
-cross-day deduplication, unfocused page entry, long-UP deselection, idle return to today,
+cross-day deduplication, unfocused page entry, long-UP deselection and return to today, idle
+ending date browsing while keeping the date turned to, page changes (flips, views, results) versus
+differential cursor moves, voice results returning to the browsed date,
 deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
 single / grouped reminders with long titles and cross-year end times. Month grids cover
 four to six weeks, centered single- and double-digit dates, the 9-to-9+ count
@@ -280,7 +282,7 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread -DPLANNER_DIRECTORY='"."' \
 /tmp/n4-agenda-test
 ```
 
-The Dida fixture covers server-assigned IDs, a lost create response, a failed ID lookup, multiple candidates, and later items in the same queue. It also covers completion readback, preservation of a local time range when the service returns only the due time, remote rescheduling and soft-deleted tasks.
+The Dida fixture covers server-assigned IDs, a lost create response, a failed ID lookup, multiple candidates, and later items in the same queue. It also covers completion readback, remote rescheduling and soft-deleted tasks. Its fake service keeps only `dueDate`, like a free account: a range is sent as its start with an on-time reminder and its end as the last line of the notes (the official service's syntax), an end changed in those notes on a phone comes back, an end point left by earlier firmware moves to the start without undoing a title changed on the phone, and with the membership option a range is written whole -- or, when the account still collapses it, moved to its start at once.
 
 ### Independent migration of existing items
 

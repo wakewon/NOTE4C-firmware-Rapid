@@ -40,9 +40,11 @@ struct MenuRefreshWindow {
     }
 };
 
-// Each of the four pixels in a packed byte has its low bit set for red or white.
-constexpr bool MenuNeedsPreflash(bool entering, bool glass_known, uint8_t glass_colors) {
-    return entering && (!glass_known || (glass_colors & 0x55) != 0);
+// A menu entry or another manual page change takes native-colour glass over
+// with the inverse/restore pair. Each of the four pixels in a packed byte has
+// its low bit set for red or white; glass already all black/yellow needs none.
+constexpr bool NeedsPreflash(bool requested, bool glass_known, uint8_t glass_colors) {
+    return requested && (!glass_known || (glass_colors & 0x55) != 0);
 }
 
 enum class RecoveryMode : uint8_t {

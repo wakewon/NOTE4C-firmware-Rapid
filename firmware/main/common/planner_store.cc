@@ -1303,12 +1303,38 @@ bool MemoRecorded(uint32_t memo) {
            });
 }
 
+bool DidaStartPoint(const Task& pending, const Task& copy) {
+    if (!pending.end_date || pending.undated || copy.undated || copy.end_date) return false;
+    return copy.date == pending.date && copy.minutes == pending.minutes;
+}
+
 bool DidaDueOnly(const Task& pending, const Task& copy) {
-    // Dida may create an open point task at the requested range's due time.
     if (!pending.end_date || pending.undated || copy.undated || copy.end_date) return false;
     const bool all_day = pending.minutes < 0;
     return copy.date == (all_day ? AddDays(pending.end_date, -1) : pending.end_date) &&
            copy.minutes == (all_day ? -1 : pending.end_minutes);
+}
+
+bool DidaCollapsed(const Task& pending, const Task& copy) {
+    return DidaStartPoint(pending, copy) || DidaDueOnly(pending, copy);
+}
+
+bool ResendSchedule(const Task& expected, const std::string& version) {
+    std::lock_guard lock(mutex);
+    if (!Load() || current.revision == UINT32_MAX) return false;
+    Snapshot next = current;
+    auto it = std::find_if(next.tasks.begin(), next.tasks.end(), [&](const Task& t) { return t.id == expected.id; });
+    if (it == next.tasks.end() || it->delivery != Delivery::Clean || !it->cloud_id) return false;
+    Task compare = *it;
+    compare.reminded = expected.reminded;
+    if (compare != expected) return false;
+    // Only the schedule is claimed: the import keeps the local interval and
+    // still takes a title or completion changed on the service since then.
+    it->delivery = Delivery::Edit;
+    it->changes = kScheduleChanged;
+    if (!version.empty()) it->remote_version = version;
+    ++next.revision;
+    return Install(next) == Result::Saved;
 }
 
 bool CanAttachDidaReceipt(const Task& pending, const Task& copy) {
@@ -1319,7 +1345,7 @@ bool CanAttachDidaReceipt(const Task& pending, const Task& copy) {
         copy.source_memo || copy.origin_id || copy.detached_sides || copy.auto_purge ||
         pending.title != copy.title || (!pending.done && copy.done)) return false;
     if (SameMigrationDetails(pending, copy)) return true;
-    return DidaDueOnly(pending, copy);
+    return DidaCollapsed(pending, copy);
 }
 
 // Both IDs name local records. Keep the original row (including voice/calendar

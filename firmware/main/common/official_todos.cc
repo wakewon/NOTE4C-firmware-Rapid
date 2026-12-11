@@ -47,6 +47,7 @@ std::string LastSpanLine(const std::string& description) {
     if (line.starts_with(kLegacySpanPrefix)) line.erase(0, kLegacySpanPrefix.size());
     return line;
 }
+} // namespace
 void ReadSpan(const std::string& description, Task& t) {
     const auto span = LastSpanLine(description);
     int y, m, d, h, minute, ey, em, ed, eh, end_min, n = 0, first, last;
@@ -73,6 +74,36 @@ void ReadSpan(const std::string& description, Task& t) {
         }
     }
 }
+std::string WithSpan(std::string description, const Task* previous, const Task& t, bool append) {
+    if (previous) {
+        // Replace only a recognized schedule for the previously observed start.
+        auto parsed = *previous;
+        parsed.end_date = 0;
+        ReadSpan(description, parsed);
+        char single[48];
+        snprintf(single, sizeof(single), "[NOTE4C] 全天 %04d-%02d-%02d", parsed.date / 10000,
+                 parsed.date / 100 % 100, parsed.date % 100);
+        const auto start = description.find_last_of('\n') + 1;
+        if (parsed.end_date || description.substr(start) == single)
+            description.erase(start ? start - 1 : 0);
+    }
+    char span[96]{};
+    if (append && t.end_date && t.minutes >= 0)
+        snprintf(span, sizeof(span), "%04d-%02d-%02d %02d:%02d – %04d-%02d-%02d %02d:%02d", t.date / 10000,
+                 t.date / 100 % 100, t.date % 100, t.minutes / 60, t.minutes % 60, t.end_date / 10000,
+                 t.end_date / 100 % 100, t.end_date % 100, t.end_minutes / 60, t.end_minutes % 60);
+    else if (append && t.end_date && t.end_date > planner::AddDays(t.date, 1)) {
+        const int last = planner::AddDays(t.end_date, -1);
+        snprintf(span, sizeof(span), "全天 %04d-%02d-%02d – %04d-%02d-%02d", t.date / 10000, t.date / 100 % 100,
+                 t.date % 100, last / 10000, last / 100 % 100, last % 100);
+    }
+    if (*span) {
+        if (!description.empty()) description += '\n';
+        description += span;
+    }
+    return description;
+}
+namespace {
 // Zectrix has no conditional update. Keep a local fingerprint for each independently editable field.
 std::string Fingerprint(std::string_view value) {
     uint64_t h = 14695981039346656037ULL;
@@ -233,33 +264,7 @@ std::string Payload(const Task& t, const std::string& device, const std::string&
     if (!receipt.empty() && description.starts_with(receipt) &&
         (description.size() == receipt.size() || description[receipt.size()] == '\n'))
         description.erase(0, receipt.size() + (description.size() > receipt.size()));
-    if (schedule) {
-        if (previous) {
-            // Replace only a recognized schedule for the previously observed start.
-            auto parsed = *previous;
-            parsed.end_date = 0;
-            ReadSpan(description, parsed);
-            char single[48];
-            snprintf(single, sizeof(single), "[NOTE4C] 全天 %04d-%02d-%02d", parsed.date / 10000,
-                     parsed.date / 100 % 100, parsed.date % 100);
-            const auto start = description.find_last_of('\n') + 1;
-            if (parsed.end_date || description.substr(start) == single)
-                description.erase(start ? start - 1 : 0);
-        }
-        char span[96]{};
-        if (t.end_date && t.minutes >= 0)
-            snprintf(span, sizeof(span), "%s %s – %04d-%02d-%02d %02d:%02d", date, time, t.end_date / 10000,
-                     t.end_date / 100 % 100, t.end_date % 100, t.end_minutes / 60, t.end_minutes % 60);
-        else if (t.end_date && t.end_date > planner::AddDays(t.date, 1)) {
-            const int last = planner::AddDays(t.end_date, -1);
-            snprintf(span, sizeof(span), "全天 %s – %04d-%02d-%02d", date, last / 10000, last / 100 % 100,
-                     last % 100);
-        }
-        if (*span) {
-            if (!description.empty()) description += '\n';
-            description += span;
-        }
-    }
+    if (schedule) description = WithSpan(std::move(description), previous, t);
     if (!device.empty() && !receipt.empty()) {
         if (!description.empty()) description.insert(0, "\n");
         description.insert(0, receipt);

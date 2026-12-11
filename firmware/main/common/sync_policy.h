@@ -10,6 +10,8 @@ constexpr uint32_t kNoService = 0xffffffffu; // Outside the three provider names
 inline std::atomic<uint32_t> reminder_scope{}, calendar_scope{}, settings_revision{};
 inline std::atomic<bool> push_completed{false}, push_ended{false};
 inline std::atomic<bool> mirror_intervals{true}, delete_reminders{}, delete_events{};
+// Time ranges are a Dida membership feature; a free account keeps only dueDate.
+inline std::atomic<bool> dida_ranges{false};
 inline std::atomic<int> reminder_interval{30}, calendar_interval{1440}; // minutes
 inline constexpr bool DueAt(int64_t now, int64_t deadline, int minutes) {
     return now >= deadline || deadline - now > int64_t(minutes) * 60;

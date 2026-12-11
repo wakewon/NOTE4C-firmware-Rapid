@@ -106,7 +106,16 @@ Result CopyExisting(bool reminders, bool events, MigrationCounts& queued);
 // expected_revision protects a browser edit from overwriting intervening
 // changes on another phone or the device itself.
 Result MaintainCompleted(int today);
-bool DidaDueOnly(const Task& local, const Task& remote);
+// Dida's Open API keeps one instant per task: a timed or all-day range comes
+// back as a point at its dueDate (measured 2026-12-11, same- and multi-day,
+// with or without timeZone). The device sends a range as its start instead,
+// where its reminder belongs, and keeps the interval itself.
+bool DidaStartPoint(const Task& local, const Task& remote);
+bool DidaDueOnly(const Task& local, const Task& remote); // The end point earlier firmware left.
+bool DidaCollapsed(const Task& local, const Task& remote);
+// Queues a bound, clean row's schedule for one more write without claiming
+// its title or completion as local edits; `version` is the copy it replaces.
+bool ResendSchedule(const Task& expected, const std::string& version);
 bool CanAttachDidaReceipt(const Task& pending, const Task& copy);
 struct TaskAction {
     Operation op = Operation::Check;

@@ -67,7 +67,7 @@ R"PLANNER(</style></head><body><main>
 <div id="dav-todo-fields"><label>待办集合地址<input id="todo_url" type="url" placeholder="https://…/tasks/"></label>
 <label>待办账号<input id="todo_user" autocomplete="off"></label><label>待办专用密码<input id="todo_password" type="password" autocomplete="new-password"></label>
 <div class="action-row"><button type="button" id="find-todo">查找待办集合</button></div><select aria-label="可用待办集合" id="choices-todo" hidden></select></div>
-<div id="dida-fields"><label>滴答清单项目 ID<input id="project" autocomplete="off" aria-describedby="project-help" autocapitalize="none" spellcheck="false"></label><small id="project-help">填写普通清单的项目 ID，暂不支持收集箱（inbox）。若滴答只返回区间的截止时刻，起止时间仍保存在设备上。</small><label>滴答 API Token<input id="token" type="password" autocomplete="new-password"></label></div>
+<div id="dida-fields"><label>滴答清单项目 ID<input id="project" autocomplete="off" aria-describedby="project-help" autocapitalize="none" spellcheck="false"></label><small id="project-help">填写普通清单的项目 ID，暂不支持收集箱（inbox）。</small><label>滴答 API Token<input id="token" type="password" autocomplete="new-password"></label><label><input type="checkbox" id="dida_ranges" aria-describedby="dida-ranges-help"> 滴答会员：同步时间段</label><small id="dida-ranges-help">时间段是滴答会员功能，免费账号只保存一个时刻。关闭时按开始时刻同步；开启时写入起止时间。设备新建的定时待办都在开始时提醒，起止时间始终保存在设备上。</small></div>
 <p><small id="credential-help">更换服务、清单或选「不同步」后，设备会清除这一类的旧连接。设备上的事项和原云端内容会保留，切回需重新配置。</small></p>
 <label><input type="checkbox" id="mirror"> 将有起止时间的待办同时写入日历</label>
 <details class="advanced"><summary>高级设置 · 已完成事项清理</summary>
@@ -182,7 +182,7 @@ async function readServices(){
   }
 
  }
- for(const id of ['mirror','delete_tasks','delete_events'])el(id).checked=d[id];
+ for(const id of ['mirror','delete_tasks','delete_events','dida_ranges'])el(id).checked=!!d[id];
  for(const id of secretIds)el(id).placeholder=d[id+'_set']?'已保存，留空沿用':'';
 
  el('service-fields').disabled=false;showServices();
@@ -193,7 +193,7 @@ el('service-form').onsubmit=async e=>{
  const body={version:serviceConfig.version,reminder_interval:+el('reminder_interval').value,calendar_interval:+el('calendar_interval').value};
  for(const id of ['calendar','reminder',...credentialIds])body[id]=el(id).value.trim();
  for(const id of ['reminder_days','calendar_days'])body[id]=Number(el(id).value==='custom'?el(id+'-custom').value:el(id).value);
- for(const id of ['mirror','delete_tasks','delete_events'])body[id]=el(id).checked;
+ for(const id of ['mirror','delete_tasks','delete_events','dida_ranges'])body[id]=el(id).checked;
  for(const id of ['push_completed','push_ended'])body[id]=el(id).checked;
 
  if(body.calendar==='caldav'){

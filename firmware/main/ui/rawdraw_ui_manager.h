@@ -137,8 +137,11 @@ struct PersistentFramePreparation {
     bool refresh_requested = false;
 };
 
+// `page_change`: a key press or page switch replaced most of the screen. A
+// fast refresh then first drives glass still in native colour to black and
+// yellow, so the new page does not read through the old one's white and red.
 using RefreshCallback =
-    std::function<void(const rawdraw::Rect& dirty_rect, RefreshIntent intent)>;
+    std::function<void(const rawdraw::Rect& dirty_rect, RefreshIntent intent, bool page_change)>;
 using PageSwitchCallback = std::function<void(RawDrawPageId page)>;
 
 /**
@@ -411,7 +414,7 @@ public:
      *               the default interactive mode; menus explicitly opt into
      *               FastBwDeferredInteraction.
      */
-    void TriggerRefresh(RefreshIntent intent = RefreshIntent::FullColor);
+    void TriggerRefresh(RefreshIntent intent = RefreshIntent::FullColor, bool page_change = false);
     bool TryDisplayCurrentPhotoRaw4Color();
 
     /**
@@ -523,6 +526,7 @@ private:
 
     // Global quick switch overlay
     std::atomic<bool> menu_frame_active_{false};
+    bool planner_position_restored_ = false;
     bool quick_switch_open_ = false;
     bool desktop_save_failed_ = false;
     int help_page_ = -1;
@@ -531,7 +535,7 @@ private:
     // Internal helpers
     rawdraw::PageRenderer* GetRendererForPage(RawDrawPageId page) const;
     void InitRenderer(RawDrawPageId page);
-    void RefreshActivePage(RefreshIntent intent = RefreshIntent::FullColor);
+    void RefreshActivePage(RefreshIntent intent = RefreshIntent::FullColor, bool page_change = false);
     void RefreshActivePageRect(
         const rawdraw::Rect& rect,
         RefreshIntent intent = RefreshIntent::FullColor);

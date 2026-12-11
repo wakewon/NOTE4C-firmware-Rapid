@@ -23,10 +23,12 @@
 #include "settings.h"
 #include "wifi_manager.h"
 
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <algorithm>
 #include <cstring>
+#include <type_traits>
 #include <cstdio>
 #include <string>
 #include <ctime>
@@ -521,7 +523,7 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
             auto intent = RefreshIntent::FastBwDeferredInteraction;
             if (page == RawDrawPageId::Calendar) intent = RefreshIntent::FastBwQuality;
             if (page == RawDrawPageId::Settings) intent = RefreshIntent::FastBwMenuEntry;
-            TriggerRefresh(intent);
+            TriggerRefresh(intent, true);
         }
     }
 
@@ -529,11 +531,41 @@ void RawDrawUiManager::SwitchPage(RawDrawPageId page) {
     full_refresh_pending_ = true;
 }
 
+namespace {
+// The date the planner on glass shows (0 = today), so a wake draws the page
+// the user left rather than jumping to today. Survives deep sleep and
+// restarts, not a power loss; trivially constructible, like every
+// RTC_NOINIT record, or a startup constructor would overwrite it.
+struct RetainedPlannerPosition {
+    uint32_t magic;
+    int32_t date;
+    uint32_t check;
+};
+static_assert(std::is_trivially_default_constructible_v<RetainedPlannerPosition>);
+constexpr uint32_t kPlannerPositionMagic = 0x4e34504cu;  // "N4PL"
+RTC_NOINIT_ATTR RetainedPlannerPosition s_planner_position;
+int RetainedPlannerDate() {
+    const auto& p = s_planner_position;
+    return p.magic == kPlannerPositionMagic && p.check == (static_cast<uint32_t>(p.date) ^ ~kPlannerPositionMagic)
+               ? p.date : 0;
+}
+void RetainPlannerDate(int date) {
+    if (s_planner_position.magic == kPlannerPositionMagic && RetainedPlannerDate() == date) return;
+    s_planner_position = {kPlannerPositionMagic, date, static_cast<uint32_t>(date) ^ ~kPlannerPositionMagic};
+}
+}  // namespace
+
 void RawDrawUiManager::InitRenderer(RawDrawPageId page) {
     auto* renderer = GetRendererForPage(page);
     if (renderer) {
         renderer->Init(width_, height_);
         renderer->MarkFullRefresh();
+    }
+    // Only a planner home's first planner of this boot resumes the retained
+    // date (it is what stayed on glass); opening the planner later starts at today.
+    if (page == RawDrawPageId::Calendar && !planner_position_restored_) {
+        planner_position_restored_ = true;
+        if (home_page_ == RawDrawPageId::Calendar) calendar_renderer_->ShowDate(RetainedPlannerDate());
     }
 }
 
@@ -655,8 +687,10 @@ void RawDrawUiManager::RecordCurrentFrameAsDisplayed() {
     // A render may straddle midnight. Timestamp its pixels with the date
     // sampled before drawing, so rollover gets a chance to reconcile them.
     displayed_metadata_.snapshot.date_key = framebuffer_date_key_;
-    if(current_page_==RawDrawPageId::Calendar)
+    if(current_page_==RawDrawPageId::Calendar) {
         displayed_metadata_.snapshot.board_deadline=calendar_renderer_->BoardDeadline();
+        RetainPlannerDate(calendar_renderer_->BrowseDate());
+    }
     current_state_matches_display_ = true;
 }
 
@@ -846,7 +880,7 @@ bool RawDrawUiManager::RestoreHomeState(int photo_index, bool fullscreen, bool r
         return RestoreRetainedGalleryState(photo_index, fullscreen, refresh);
     }
     SetCurrentPageWithoutRender(home_page_);
-    calendar_renderer_->ReturnToToday();
+    calendar_renderer_->EndInteraction();
     if (!RenderActivePageToFramebuffer()) return false;
     current_state_matches_display_ = true;
     if (refresh) {
@@ -899,7 +933,7 @@ bool RawDrawUiManager::IsDisplayRefreshPending() const {
     return lcd_ != nullptr && lcd_->IsRefreshPending();
 }
 
-void RawDrawUiManager::RefreshActivePage(RefreshIntent intent) {
+void RawDrawUiManager::RefreshActivePage(RefreshIntent intent, bool page_change) {
     if (!RenderActivePageToFramebuffer()) {
         // The old framebuffer would be pushed and recorded as displayed. On a
         // timer wake that is Init()'s default page, not the requested frame.
@@ -909,7 +943,7 @@ void RawDrawUiManager::RefreshActivePage(RefreshIntent intent) {
     }
 
     if (!TryDisplayCurrentPhotoRaw4Color()) {
-        TriggerRefresh(intent);
+        TriggerRefresh(intent, page_change);
     }
 }
 
@@ -1477,7 +1511,7 @@ bool RawDrawUiManager::HandleDesktopMenuInput(const rawdraw::ButtonEvent& event)
         const auto it = std::find(std::begin(pages), std::end(pages), current_page_);
         desktop_cursor_ = it == std::end(pages) ? Item::Planner : static_cast<Item>(it - pages);
         if (current_page_ == RawDrawPageId::APTransfer && management::Active()) StopApTransferMode(true);
-        if (current_page_ == RawDrawPageId::Calendar) calendar_renderer_->ReturnToToday();
+        if (current_page_ == RawDrawPageId::Calendar) calendar_renderer_->EndInteraction();
         quick_switch_open_ = true;
         help_page_ = -1;
         desktop_save_failed_ = false;
@@ -1531,14 +1565,14 @@ void RawDrawUiManager::RefreshRect(const rawdraw::Rect& rect, RefreshIntent inte
     }
     displayed_metadata_.contract = GetCurrentPersistentDisplayContract();
     current_state_matches_display_ = true;
-    refresh_cb_(refresh_rect, intent);
+    refresh_cb_(refresh_rect, intent, false);
 }
 
 // ============================================================
 // Refresh
 // ============================================================
 
-void RawDrawUiManager::TriggerRefresh(RefreshIntent intent) {
+void RawDrawUiManager::TriggerRefresh(RefreshIntent intent, bool page_change) {
     if (!lcd_) return;
     if (!EnsureFramebufferHoldsPage()) return;
 
@@ -1558,10 +1592,13 @@ void RawDrawUiManager::TriggerRefresh(RefreshIntent intent) {
             if (calendar_renderer_->TakeCompletionRefresh()) intent = RefreshIntent::FullColor;
             else if (calendar_renderer_->Interacting()) intent = RefreshIntent::FastBwPlannerFocus;
         }
+        // Another date, week, month or view. A cursor move or a check stays a
+        // differential update over whatever is on glass.
+        if (current_page_ == RawDrawPageId::Calendar && calendar_renderer_->TakePageChange()) page_change = true;
         if (intent == RefreshIntent::FullColor)
             ESP_LOGI(kTag, "[FULL_COLOR] request page=%s caller=%p",
                      GetPageTitle(current_page_), __builtin_return_address(0));
-        refresh_cb_(full_rect, intent);
+        refresh_cb_(full_rect, intent, page_change);
     }
 
     if (full_refresh_pending_) {
@@ -1749,7 +1786,7 @@ bool RawDrawUiManager::ReturnToHomeForSleep() {
             // the reminder module's read on every timer wake, and taking that
             // for a change repainted the planner in full colour before each
             // sleep (and, on an early wake, just before the reminder itself).
-            const bool moved = calendar_renderer_->ReturnToToday();
+            const bool moved = calendar_renderer_->EndInteraction();
             const bool edited = current_state_matches_display_ && calendar_renderer_->TasksChanged();
             if (!dismiss_menu && !moved && !edited) return false;
             if (!RenderActivePageToFramebuffer()) return false;
@@ -1847,7 +1884,7 @@ bool RawDrawUiManager::ShowLowBatteryNotice(int battery_level) {
     current_state_matches_display_ = false;
     ESP_LOGW(kTag, "[FULL_COLOR] low-battery notice level=%d", battery_level);
     rawdraw::Rect full_rect = {0, 0, width_, height_};
-    refresh_cb_(rawdraw::align_x8(full_rect), RefreshIntent::FullColor);
+    refresh_cb_(rawdraw::align_x8(full_rect), RefreshIntent::FullColor, false);
     return true;
 }
 
@@ -1974,7 +2011,7 @@ void RawDrawUiManager::SwitchToPlannerAt(int date, const std::string& notice, bo
     calendar_renderer_->ShowResult(date, notice, is_error);
     if (page_switch_cb_) page_switch_cb_(RawDrawPageId::Calendar);
     RefreshActivePage(notice.empty() ? RefreshIntent::FastBwQuality
-                                     : RefreshIntent::FastBwDeferredInteraction);
+                                     : RefreshIntent::FastBwDeferredInteraction, true);
     transient_pending_ = !notice.empty();
     transient_end_us_ = 0;
 }

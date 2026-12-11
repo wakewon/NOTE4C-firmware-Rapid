@@ -13,7 +13,17 @@ public:
     bool HandleInput(const ButtonEvent& event) override;
     PersistentDisplayDependencies GetPersistentDisplayDependencies() const override;
 
+    // Back to today (长按上). Also ends the interaction.
     bool ReturnToToday(bool keep_checked_positions = false);
+    // Leaves date browsing and the cursor, but stays on the date and view the
+    // user chose: idle, sleep and the desktop menu only end the interaction.
+    bool EndInteraction(bool keep_checked_positions = false);
+    // 0 follows today. ShowDate() puts a retained position back after a wake.
+    int BrowseDate() const { return browse_date_; }
+    void ShowDate(int date);
+    // Set by a change to most of the page -- another date, week, month or
+    // view -- which the refresh takes over with a black/yellow preflash.
+    bool TakePageChange() { return std::exchange(page_change_, false); }
     bool TasksChanged() const;
     bool BulletinChanged() const;
     int64_t BoardDeadline() const { return board_deadline_; }
@@ -27,8 +37,8 @@ public:
     // memo finishes: the planner is where its result is visible.
     void ShowResult(int date, const std::string& notice, bool is_error);
     bool HasResult() const { return !result_notice_.empty(); }
-    // Takes the message down, and the view back to today if only the result
-    // had moved it: both leave in the same waveform.
+    // Takes the message down, and the view back to where it was if only the
+    // result had moved it: both leave in the same waveform.
     void ClearResult();
 
 private:
@@ -65,6 +75,8 @@ private:
     std::string result_notice_;
     bool result_is_error_ = false;
     bool result_moved_view_ = false;
+    int result_return_date_ = 0;
+    bool page_change_ = false;
 
     void LoadTasks();
     std::vector<const planner::Task*> DisplayedItems(int date, int today) const;

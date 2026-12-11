@@ -73,10 +73,17 @@ bool DidaResource(const cJSON* obj, const std::string& project, int today, int o
         int m;
         if (!Stamp(Str(obj, "completedTime"), false, offset, t.completed_date, m)) t.completed_date = today;
     }
+    // A free account keeps one instant: the end of a range lives in the notes,
+    // where a phone shows it and a user may change it.
+    if (!t.end_date) official::ReadSpan(Str(obj, "content"), t);
     return planner::ValidTask(t);
 }
+// Set when a range came back as its due point: this account keeps no ranges
+// although the settings say it does. Saving the settings tries again.
+std::atomic<uint32_t> ranges_refused{UINT32_MAX};
+bool DidaRanges() { return dida_ranges && ranges_refused != settings_revision; }
 std::string DidaBody(const Task& t, const std::string& project, const std::string& id, int offset,
-                     const Resource* old, const std::string& local_key) {
+                     const Resource* old, const std::string& local_key, bool ranges) {
     Json j = old ? Parse(old->document) : Json(cJSON_CreateObject(), cJSON_Delete);
     if (!j) return {};
     if (auto tags = cJSON_GetObjectItemCaseSensitive(j.get(), "tags"); old && cJSON_IsArray(tags)) {
@@ -108,13 +115,29 @@ std::string DidaBody(const Task& t, const std::string& project, const std::strin
         if (!cJSON_AddNullToObject(j.get(), "startDate") || !cJSON_AddNullToObject(j.get(), "dueDate"))
             return {};
     } else {
-        int zone = t.minutes < 0 ? 0 : offset;
-        if (!str("startDate", Utc(t.date, std::max(t.minutes, 0), zone, true)) ||
-            !str("dueDate",
-                 Utc(t.end_date ? (t.minutes < 0 ? planner::AddDays(t.end_date, -1) : t.end_date) : t.date,
-                     std::max(t.end_date ? t.end_minutes : t.minutes, 0), zone, true)))
-            return {};
+        const int zone = t.minutes < 0 ? 0 : offset;
+        const auto start = Utc(t.date, std::max(t.minutes, 0), zone, true);
+        // Without the membership a range is sent as its start, when it should
+        // remind, and its end as a line of notes (official::WithSpan).
+        const auto due = ranges && t.end_date
+            ? Utc(t.minutes < 0 ? planner::AddDays(t.end_date, -1) : t.end_date, std::max(t.end_minutes, 0), zone, true)
+            : start;
+        if (!str("startDate", start) || !str("dueDate", due)) return {};
+        // Dida notifies only through `reminders`, and its API adds none, so a
+        // task the device created never alerted the phone. Give it the app's
+        // own "on time" default, relative to the start; the end point earlier
+        // firmware left gets it when it is moved. A user's reminders stay.
+        const auto* listed = Get(j.get(), "reminders");
+        if (t.minutes >= 0 && (!old || planner::DidaDueOnly(t, old->task)) &&
+            (!cJSON_IsArray(listed) || !cJSON_GetArraySize(listed))) {
+            cJSON_DeleteItemFromObjectCaseSensitive(j.get(), "reminders");
+            auto* reminders = cJSON_AddArrayToObject(j.get(), "reminders");
+            if (!reminders || !cJSON_AddItemToArray(reminders, cJSON_CreateString("TRIGGER:PT0S"))) return {};
+        }
     }
+    const auto notes = Str(j.get(), "content");
+    const auto with_span = official::WithSpan(notes, old ? &old->task : nullptr, t, !ranges);
+    if (with_span != notes && !str("content", with_span)) return {};
     return Print(j.get());
 }
 using Write =
@@ -330,20 +353,60 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
         // membership. A completed detail is useful for a known binding.
         if (r.task.done || t.delivery == Delivery::Sending) rs.push_back(std::move(r));
     }
-    bool due_only = false;
+    bool collapsed = false, refused = false, ranges = DidaRanges();
     for (auto& r : rs) {
         auto bound = std::find_if(tracked.begin(), tracked.end(), [&](const Task& t) {
             return t.task_scope == scope && t.cloud_id && t.remote_key == r.key;
         });
-        if (bound == tracked.end() || !planner::DidaDueOnly(*bound, r.task)) continue;
-        due_only = true;
+        if (bound == tracked.end() || !planner::DidaCollapsed(*bound, r.task)) continue;
+        collapsed = true;
         if (bound->delivery == Delivery::Edit && (bound->changes & planner::kScheduleMask)) continue;
-        // Keep the interval on this known row when Dida returned just its due point.
+        // Earlier firmware sent the whole range and Dida kept its end; with the
+        // membership the start point becomes the range. The write below sends
+        // an open copy once.
+        const bool start_point = planner::DidaStartPoint(*bound, r.task);
+        if (!bound->done && !r.task.done && (!start_point || ranges) &&
+            planner::ResendSchedule(*bound, r.version))
+            continue;
+        // Keep the interval on this known row when Dida holds just its point.
         // If the user moves that point in Dida, the new schedule is imported normally.
         r.task.date = bound->date;
         r.task.minutes = bound->minutes;
         r.task.end_date = bound->end_date;
         r.task.end_minutes = bound->end_minutes;
+    }
+    // A range the store may reattach by its details (planner::MatchDetached):
+    // a create whose receipt was lost, returning under an ID Dida chose, or a
+    // row detached from this list by a provider switch. Dida holds it as its
+    // start point, so give the one unambiguous copy the row's interval; the
+    // exact match then keeps it, where it used to import a second, shorter item.
+    auto unbound = [&](const Resource& r) {
+        return std::none_of(tracked.begin(), tracked.end(), [&](const Task& t) {
+            return t.task_scope == scope && t.cloud_id && t.remote_key == r.key;
+        });
+    };
+    auto awaiting = [&](const Task& t) {
+        if (t.task_scope == scope && t.delivery == Delivery::Sending && !t.cloud_id) return true;
+        if ((t.detached_sides & planner::CopyReminders) && t.delivery == Delivery::Local) return true;
+        return (t.migration_sides & planner::CopyReminders) && t.delivery == Delivery::Create && t.task_scope == scope;
+    };
+    auto copy_of = [](const Task& t, const Resource& r) {
+        return r.task.title == t.title && r.task.done == t.done && planner::DidaStartPoint(t, r.task);
+    };
+    for (const auto& t : tracked) {
+        if (!awaiting(t)) continue;
+        Resource* match = nullptr;
+        int copies = 0;
+        for (auto& r : rs)
+            if (unbound(r) && copy_of(t, r)) {
+                match = &r;
+                ++copies;
+            }
+        if (copies != 1 || std::count_if(tracked.begin(), tracked.end(), [&](const Task& other) {
+                return awaiting(other) && copy_of(other, *match);
+            }) != 1) continue;
+        match->task.end_date = t.end_date;
+        match->task.end_minutes = t.end_minutes;
     }
     msg.clear(); // A missing ID is an expected outcome of the detail lookup.
     auto write = [&](Task& t, const Resource* old, std::string& id, std::string& version,
@@ -358,7 +421,7 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
                 Resource checked;
                 if (!DidaResource(j.get(), project, today, offset, checked) || checked.key != id ||
                     (t.auto_purge && !checked.task.done) || checked.task.done != t.done || !checked.safe_to_edit || checked.task.title != t.title ||
-                    (!DatesEqual(t, checked.task) && !planner::DidaDueOnly(t, checked.task)) || !old || old->version.empty() ||
+                    (!DatesEqual(t, checked.task) && !planner::DidaCollapsed(t, checked.task)) || !old || old->version.empty() ||
                     checked.version != old->version) {
                     if (t.auto_purge) planner::CancelPurge(t);
                     else if (!planner::StoreSyncResult(t, Delivery::Clean, t.cloud_id, id, checked.version)) return false;
@@ -375,7 +438,7 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
             wanted = old->task;
             wanted.done = t.done;
         }
-        auto body = DidaBody(t, project, id, offset, old, legacy_key(t));
+        auto body = DidaBody(t, project, id, offset, old, legacy_key(t), ranges);
         if (body.empty()) return false;
         auto r =
             req("POST", "/task/batch", "{\"" + std::string(old ? "update" : "add") + "\":[" + body + "]}");
@@ -441,13 +504,39 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
             detail = "滴答读回的事项不一致，请核对标题";
             return false;
         }
-        const bool collapsed = planner::DidaDueOnly(wanted, v.task);
-        if (!DatesEqual(v.task, wanted) && !collapsed) {
+        if (ranges && !DatesEqual(v.task, wanted) && planner::DidaDueOnly(wanted, v.task)) {
+            // The account kept only the end: no membership after all. Move this
+            // copy to its start now and send the others that way until the
+            // settings are saved again.
+            ranges_refused = settings_revision.load();
+            ranges = false;
+            refused = true;
+            Task start = t;
+            start.changes = planner::kScheduleChanged;
+            auto again = DidaBody(start, project, id, offset, &v, legacy_key(t), false);
+            if (again.empty()) return false;
+            auto moved = req("POST", "/task/batch", "{\"update\":[" + again + "]}");
+            auto receipt = Parse(moved.body);
+            const auto* etags = Get(receipt.get(), "id2etag");
+            const auto* moved_ack = cJSON_IsObject(etags) ? etags->child : nullptr;
+            if (!OK(moved) || !moved_ack || !moved_ack->string || id != moved_ack->string) return false;
+            check = req("GET", taskpath);
+            if (!OK(check)) return false;
+            record = Parse(check.body);
+            v = {};
+            if (!DidaResource(record.get(), project, today, offset, v) || v.key != id || v.task.title != wanted.title) {
+                row_rejected = true;
+                detail = "滴答读回的事项不一致，请核对标题";
+                return false;
+            }
+        }
+        const bool point = planner::DidaStartPoint(wanted, v.task);
+        if (!DatesEqual(v.task, wanted) && !point) {
             row_rejected = true;
             detail = "滴答返回的时间不一致，已保留本机修改";
             return false;
         }
-        due_only |= collapsed;
+        collapsed |= point;
         // The real create endpoint accepts status=2 but returns an open task.
         // Complete only the verified new object. A lost response resumes by ID.
         if (!old && t.done && !v.task.done) {
@@ -459,7 +548,7 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
             Resource verified;
             if (!DidaResource(doc.get(), project, today, offset, verified) || verified.key != id ||
                 verified.task.title != wanted.title ||
-                (!DatesEqual(verified.task, wanted) && !planner::DidaDueOnly(wanted, verified.task))) {
+                (!DatesEqual(verified.task, wanted) && !planner::DidaStartPoint(wanted, verified.task))) {
                 row_rejected = true;
                 detail = "滴答完成状态读回不一致，已保留本机记录";
                 return false;
@@ -475,7 +564,10 @@ bool SyncDida(const std::string& project, uint32_t scope, const std::string& ins
         return true;
     };
     if (!Tasks(rs, scope, today, mirror_new, true, key, write, msg)) return false;
-    if (msg.empty()) msg = due_only ? "滴答已同步，云端仅返回区间截止时刻" : "滴答清单已同步";
+    if (msg.empty())
+        msg = refused     ? "滴答未保存时间段（需会员），已按开始时刻同步"
+              : collapsed ? "滴答已同步，时间段按开始时刻保存"
+                          : "滴答清单已同步";
     return true;
 }
 bool SyncDav(const Credentials& cfg, bool event, uint32_t scope, const std::string& install, int today, int offset,

@@ -402,7 +402,7 @@ void DidaMissingReceiptDoesNotBlock() {
     assert(find([](const Task& t) { return t.remote_key == "copy-b"; }).delivery == Delivery::Clean);
     assert(posts == 1);
 }
-void DidaDuePointAndCompletion() {
+void DidaRangeAsStartPoint() {
     reminder_scope = 0x80006a03u;
     const std::string project = "duration";
     const auto project_url = "https://api.dida365.com/open/v1/project/" + project;
@@ -413,15 +413,27 @@ void DidaDuePointAndCompletion() {
     push_completed = true;
     assert(ChangeTask(Operation::Add, t, Revision()) == Result::Saved);
     bool created = false, completed = false, removed = false;
-    std::string due = "2026-12-03T02:00:00+0000";
+    std::string point, notes, etag = "v1";
     auto record = [&] { return "{\"id\":\"real-id\",\"projectId\":\"duration\",\"title\":\"区间回读测试\","
-        "\"etag\":\"v1\",\"status\":" + std::to_string(completed ? 2 : 0) +
-        ",\"startDate\":\"" + due + "\",\"dueDate\":\"" + due + "\"}"; };
+        "\"etag\":\"" + etag + "\",\"status\":" + std::to_string(completed ? 2 : 0) +
+        ",\"startDate\":\"" + point + "\",\"dueDate\":\"" + point + "\",\"content\":\"" + notes + "\"}"; };
     Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
         if (url == project_url + "/data") return {200, "{\"project\":{\"id\":\"duration\"},\"tasks\":[" +
             (created && !completed && !removed ? record() : "") + "]}", {}};
         if (url.ends_with("/task/batch")) {
             assert(!created && body.find("\"add\"") != body.npos);
+            Json j(cJSON_Parse(body.c_str()), cJSON_Delete);
+            auto row = cJSON_GetArrayItem(cJSON_GetObjectItem(j.get(), "add"), 0);
+            // 09:00 local: the start, where the reminder belongs, never 10:00.
+            assert(std::string(field(row, "startDate")) == "2026-12-03T01:00:00+0000");
+            assert(std::string(field(row, "dueDate")) == "2026-12-03T01:00:00+0000");
+            auto reminders = cJSON_GetObjectItem(row, "reminders");
+            assert(cJSON_GetArraySize(reminders) == 1 &&
+                   std::string(cJSON_GetArrayItem(reminders, 0)->valuestring) == "TRIGGER:PT0S");
+            // The end goes to the notes, in the official service's syntax.
+            assert(std::string(field(row, "content")) == "2026-12-03 09:00 – 2026-12-03 10:00");
+            notes = field(row, "content");
+            point = field(row, "dueDate"); // Like the real service: one instant, at dueDate.
             created = true;
             return {200, R"({"id2etag":{"real-id":"v1"},"id2error":{}})", {}};
         }
@@ -436,6 +448,7 @@ void DidaDuePointAndCompletion() {
     auto sync = [&] {
         std::string msg;
         assert(SyncDida(project, reminder_scope, "00112233445566778899aabbccddeeff", 20261202, 480, api, msg, false));
+        return msg;
     };
     auto bound = [&] {
         std::vector<Task> rows;
@@ -443,20 +456,149 @@ void DidaDuePointAndCompletion() {
         for (const auto& row : rows) if (row.task_scope == reminder_scope) return row;
         return Task{};
     };
-    sync();
+    assert(sync() == "滴答清单已同步"); // The notes carry the end: the range reads back whole.
     assert(completed && bound().delivery == Delivery::Clean && bound().remote_key == "real-id");
     sync();
     assert(bound().done && bound().minutes == 540 && bound().end_minutes == 600);
     completed = false;
     sync();
     assert(!bound().done && bound().minutes == 540 && bound().end_minutes == 600);
-    due = "2026-12-04T03:00:00+0000";
+    // The end changed in the notes on a phone, under the user's own text.
+    notes = "带上投影仪\\n2026-12-03 09:00 – 2026-12-03 11:30";
+    etag = "v2";
+    sync();
+    assert(bound().minutes == 540 && bound().end_date == 20261203 && bound().end_minutes == 690);
+    point = "2026-12-04T03:00:00+0000"; // Moved on the phone: the old line no longer applies.
     sync();
     assert(bound().date == 20261204 && bound().minutes == 660 && !bound().end_date);
     removed = true;
     sync();
     assert(!bound().id);
     push_completed = false;
+}
+void DidaLegacyEndPointMovesToStart() {
+    // Earlier firmware sent the whole range, and Dida kept only its end.
+    reminder_scope = 0x80006a04u;
+    const std::string project = "legacy";
+    const auto project_url = "https://api.dida365.com/open/v1/project/" + project;
+    Task t{0, 20261212, 840, "开线上会议", false, 0, 20261212, 1030};
+    t.task_scope = reminder_scope;
+    t.delivery = Delivery::Create;
+    assert(ChangeTask(Operation::Add, t, Revision()) == Result::Saved);
+    auto bound = [&] {
+        std::vector<Task> rows;
+        assert(ReadSyncRows(rows));
+        for (const auto& row : rows) if (row.task_scope == reminder_scope) return row;
+        return Task{};
+    };
+    assert(StoreSyncResult(bound(), Delivery::Clean, KeyNumber("legacy-id"), "legacy-id", "v1"));
+    // Retitled on the phone since: the move must not undo that.
+    std::string title = "改过的标题", start = "2026-12-12T09:10:00.000+0000", etag = "v2", notes = "会议链接见群";
+    auto record = [&] { return "{\"id\":\"legacy-id\",\"projectId\":\"legacy\",\"title\":\"" + title +
+        "\",\"etag\":\"" + etag + "\",\"status\":0,\"isAllDay\":false,\"timeZone\":\"Asia/Shanghai\","
+        "\"startDate\":\"" + start + "\",\"dueDate\":\"" + start + "\",\"content\":\"" + notes + "\"}"; };
+    int writes = 0;
+    Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
+        if (url == project_url + "/data")
+            return {200, "{\"project\":{\"id\":\"legacy\"},\"tasks\":[" + record() + "]}", {}};
+        if (url.ends_with("/task/batch")) {
+            Json j(cJSON_Parse(body.c_str()), cJSON_Delete);
+            auto row = cJSON_GetArrayItem(cJSON_GetObjectItem(j.get(), "update"), 0);
+            assert(row && std::string(field(row, "title")) == title);
+            assert(std::string(field(row, "startDate")) == "2026-12-12T06:00:00+0000");
+            assert(std::string(field(row, "dueDate")) == "2026-12-12T06:00:00+0000");
+            assert(cJSON_GetArraySize(cJSON_GetObjectItem(row, "reminders")) == 1); // As if made by the app.
+            assert(std::string(field(row, "content")) == "会议链接见群\n2026-12-12 14:00 – 2026-12-12 17:10");
+            notes = "会议链接见群\\n2026-12-12 14:00 – 2026-12-12 17:10";
+            start = "2026-12-12T06:00:00.000+0000";
+            etag = "v" + std::to_string(3 + writes++);
+            return {200, "{\"id2etag\":{\"legacy-id\":\"" + etag + "\"},\"id2error\":{}}", {}};
+        }
+        assert(method == "GET" && url == project_url + "/task/legacy-id");
+        return {200, record(), {}};
+    };
+    for (int i = 0; i < 2; ++i) {
+        std::string msg;
+        assert(SyncDida(project, reminder_scope, "00112233445566778899aabbccddeeff", 20261211, 480, api, msg, false));
+        assert(writes == 1);
+        const auto row = bound();
+        assert(row.delivery == Delivery::Clean && row.title == title && row.remote_version == etag);
+        assert(row.date == 20261212 && row.minutes == 840 && row.end_date == 20261212 && row.end_minutes == 1030);
+    }
+}
+void DidaMembership(bool member) {
+    // With the option on, a member's account keeps the range; a free account
+    // keeps only dueDate, and the copy is moved to its start at once.
+    reminder_scope = member ? 0x80006a05u : 0x80006a06u;
+    const std::string project = member ? "member" : "free";
+    const std::string base = "https://api.dida365.com/open/v1", project_url = base + "/project/" + project;
+    dida_ranges = true;
+    ++settings_revision;
+    Task t{0, 20261212, 540, "会员区间", false, 0, 20261212, 720};
+    t.task_scope = reminder_scope;
+    t.delivery = Delivery::Create;
+    assert(ChangeTask(Operation::Add, t, Revision()) == Result::Saved);
+    std::string record, start, due;
+    int version = 0, writes = 0;
+    Transport api = [&](auto& method, auto& url, auto& body, auto&, auto&) -> Reply {
+        if (url == project_url + "/data")
+            return {200, "{\"project\":{\"id\":\"" + project + "\"},\"tasks\":[" + record + "]}", {}};
+        if (url.ends_with("/task/batch")) {
+            Json j(cJSON_Parse(body.c_str()), cJSON_Delete);
+            auto rows = cJSON_GetObjectItem(j.get(), "add");
+            if (!rows) rows = cJSON_GetObjectItem(j.get(), "update");
+            Json row(cJSON_Duplicate(cJSON_GetArrayItem(rows, 0), true), cJSON_Delete);
+            start = field(row.get(), "startDate");
+            due = field(row.get(), "dueDate");
+            if (!member) start = due;
+            cJSON_ReplaceItemInObject(row.get(), "id", cJSON_CreateString("member-id"));
+            cJSON_ReplaceItemInObject(row.get(), "startDate", cJSON_CreateString(start.c_str()));
+            const auto etag = "m" + std::to_string(++version);
+            cJSON_DeleteItemFromObject(row.get(), "etag");
+            cJSON_AddStringToObject(row.get(), "etag", etag.c_str());
+            std::unique_ptr<char, decltype(&cJSON_free)> raw(cJSON_PrintUnformatted(row.get()), cJSON_free);
+            record = raw.get();
+            ++writes;
+            return {200, "{\"id2etag\":{\"member-id\":\"" + etag + "\"},\"id2error\":{}}", {}};
+        }
+        assert(method == "GET" && url == project_url + "/task/member-id" && !record.empty());
+        return {200, record, {}};
+    };
+    auto sync = [&] {
+        std::string msg;
+        assert(SyncDida(project, reminder_scope, "00112233445566778899aabbccddeeff", 20261211, 480, api, msg, false));
+        return msg;
+    };
+    auto bound = [&] {
+        std::vector<Task> rows;
+        assert(ReadSyncRows(rows));
+        for (const auto& row : rows) if (row.task_scope == reminder_scope) return row;
+        return Task{};
+    };
+    auto msg = sync();
+    assert(bound().delivery == Delivery::Clean && bound().minutes == 540 && bound().end_minutes == 720);
+    assert(record.find("TRIGGER:PT0S") != record.npos);
+    if (member) {
+        assert(writes == 1 && start == "2026-12-12T01:00:00+0000" && due == "2026-12-12T04:00:00+0000");
+        assert(msg == "滴答清单已同步");
+        // A copy kept as its start while the option was off becomes the range.
+        start = due = "2026-12-12T01:00:00+0000";
+        record = "{\"id\":\"member-id\",\"projectId\":\"member\",\"title\":\"会员区间\",\"etag\":\"old\","
+                 "\"status\":0,\"startDate\":\"" + start + "\",\"dueDate\":\"" + due + "\"}";
+        sync();
+        assert(writes == 2 && due == "2026-12-12T04:00:00+0000" && bound().remote_version == "m2");
+    } else {
+        // The range came back as 12:00; the copy now sits at 09:00, and later
+        // syncs do not try again until the settings are saved.
+        assert(writes == 2 && start == "2026-12-12T01:00:00+0000" && due == start);
+        assert(msg.find("需会员") != msg.npos);
+        sync();
+        assert(writes == 2);
+    }
+    sync();
+    assert(writes == (member ? 2 : 2) && bound().end_minutes == 720);
+    dida_ranges = false;
+    ++settings_revision;
 }
 void LinkedCleanup() {
     push_ended = true;
@@ -551,7 +693,10 @@ int main() {
     Codec();
     Dida();
     DidaMissingReceiptDoesNotBlock();
-    DidaDuePointAndCompletion();
+    DidaRangeAsStartPoint();
+    DidaLegacyEndPointMovesToStart();
+    DidaMembership(true);
+    DidaMembership(false);
     LinkedCleanup();
     ReboundOfficialList();
     DavSubscriptions();

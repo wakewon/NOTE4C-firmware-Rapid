@@ -25,7 +25,7 @@ struct Settings {
     Credentials events, todos;
     std::vector<DavCalendar> calendars;
     bool include_completed = false, include_ended = false;
-    bool mirror = true, remove_tasks = false, remove_events = false;
+    bool mirror = true, remove_tasks = false, remove_events = false, dida_ranges = false;
     int reminder_interval = 30, calendar_interval = 1440;
     int tasks_days = -1, events_days = -1, version = 0;
     uint8_t reset = 0, copy = 0; // One interrupted settings change, never a history of providers.
@@ -61,6 +61,7 @@ void Publish(const Settings& s) {
     mirror_intervals = s.mirror;
     delete_reminders = s.remove_tasks;
     delete_events = s.remove_events;
+    dida_ranges = s.dida_ranges;
     reminder_days = s.tasks_days;
     event_days = s.events_days;
     ++settings_revision;
@@ -106,6 +107,7 @@ std::string Encode(const Settings& s, bool priv) {
     cJSON_AddBoolToObject(j.get(), "mirror", s.mirror);
     cJSON_AddBoolToObject(j.get(), "delete_tasks", s.remove_tasks);
     cJSON_AddBoolToObject(j.get(), "delete_events", s.remove_events);
+    cJSON_AddBoolToObject(j.get(), "dida_ranges", s.dida_ranges);
     std::unique_ptr<char, decltype(&cJSON_free)> raw(cJSON_PrintUnformatted(j.get()), cJSON_free);
     return raw ? raw.get() : "";
 }
@@ -119,7 +121,8 @@ bool Decode(const cJSON* j, Settings& s) {
         return true;
     };
     if ((cJSON_HasObjectItem(j, "push_completed") && !flag("push_completed", s.include_completed)) ||
-        (cJSON_HasObjectItem(j, "push_ended") && !flag("push_ended", s.include_ended))) return false;
+        (cJSON_HasObjectItem(j, "push_ended") && !flag("push_ended", s.include_ended)) ||
+        (cJSON_HasObjectItem(j, "dida_ranges") && !flag("dida_ranges", s.dida_ranges))) return false;
     auto interval = [&](const char* key, int& minutes) {
         auto v = cJSON_GetObjectItemCaseSensitive(j, key);
         if (!v) return true;

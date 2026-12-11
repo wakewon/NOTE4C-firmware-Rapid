@@ -626,7 +626,7 @@ void CustomLcdDisplay::CompleteFullColorRefreshLocked() {
 }
 
 void CustomLcdDisplay::RequestFastBwRefresh(
-    ssd2683_fast_bw::RecoveryMode recovery_mode, ssd2683_fast_bw::MenuFrame menu) {
+    ssd2683_fast_bw::RecoveryMode recovery_mode, ssd2683_fast_bw::MenuFrame menu, bool preflash) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     RequestUrgentRefresh();
     return;
@@ -657,11 +657,12 @@ void CustomLcdDisplay::RequestFastBwRefresh(
     fast_bw_refresh_requested_ = true;
     if (menu == ssd2683_fast_bw::MenuFrame::Outside) {
         menu_refresh_window_ = {};
-        menu_preflash_requested_ = false;
     } else {
         menu_refresh_window_.Note(esp_timer_get_time());
-        if (menu == ssd2683_fast_bw::MenuFrame::Entry) menu_preflash_requested_ = true;
     }
+    // Sticky until the snapshot: a status update queued behind a page change
+    // shares its frame, and must not cancel the preflash that frame needs.
+    if (menu == ssd2683_fast_bw::MenuFrame::Entry || preflash) preflash_requested_ = true;
     refresh_in_progress = true;
     ArmIdleFullRefreshLocked(xTaskGetTickCount(), recovery_mode);
     const uint32_t kick_ms = (next_kick_ms_ > 0) ? next_kick_ms_ : kFourColorSampleIntervalMs;
@@ -778,7 +779,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         bool force_full = false;
         bool fast_bw = false;
         bool idle_full = false;
-        bool menu_entry = false;
+        bool preflash = false;
         Rect r = {0, 0, 0, 0};
 
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -934,8 +935,8 @@ void CustomLcdDisplay::refresh_task_loop() {
 #endif
         // The snapshot includes all cursor movements received during the cooldown.
         // A subsequent key can request another frame without erasing this entry intent.
-        menu_entry = menu_preflash_requested_;
-        menu_preflash_requested_ = false;
+        preflash = preflash_requested_;
+        preflash_requested_ = false;
         sending_frame_ = true;
         const auto color_frame = color_clock_.Frame();
         last_snapshot_us_ = esp_timer_get_time();
@@ -958,7 +959,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         }
 
         // 快速退出：没有任何变化
-        if (result.diff_bits == 0 && !force_full && !idle_full && !menu_entry) {
+        if (result.diff_bits == 0 && !force_full && !idle_full && !preflash) {
             tiny_diff_streak = 0;
             tiny_diff_accum_bits = 0;
             tiny_diff_first_tick = 0;
@@ -1116,7 +1117,7 @@ void CustomLcdDisplay::refresh_task_loop() {
             stat_fast_bw++;
             const char *plan = "none";
             uint32_t changed_pixels = 0;
-            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels, menu_entry);
+            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels, preflash);
             if (fast_ok) {
                 const TickType_t fast_bw_completed = xTaskGetTickCount();
                 xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -1747,7 +1748,7 @@ void CustomLcdDisplay::AdoptFullColorFrameAsFastState() {
 #endif
 }
 
-bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry) {
+bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool preflash_requested) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     *plan_name = "disabled";
     *changed_pixels = 0;
@@ -1791,8 +1792,13 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
     fast_by_last_waveform_ms_ = 0;
 
     // The low bit of each 2bpp pixel identifies native red or white. A normal
-    // single waveform holds unchanged pixels, including lettering in those inks.
-    const bool preflash = ssd2683_fast_bw::MenuNeedsPreflash(menu_entry, cache_valid, glass_colors);
+    // single waveform holds unchanged pixels, including lettering in those
+    // inks: after a page change the old page's white paper and red marks stay
+    // native around the new page's fast yellow and black, and the old text
+    // shows as pale fast yellow on white. A frame identical to the glass needs
+    // nothing at all.
+    const bool preflash = changed > 0 &&
+                          ssd2683_fast_bw::NeedsPreflash(preflash_requested, cache_valid, glass_colors);
     const auto plan = preflash ? ssd2683_fast_bw::FastByPlan::InverseRestore : ssd2683_fast_bw::PlanFastByUpdate(
         cache_valid, changed, static_cast<uint32_t>(Width) * Height,
         CONFIG_ZECTRIX_EPD_FAST_BY_PAGE_CHANGE_PERCENT,
@@ -1832,7 +1838,7 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
             }
             break;
         case ssd2683_fast_bw::FastByPlan::InverseRestore:
-            *plan_name = preflash ? "menu_preflash" : (cache_valid ? "inverse_restore" : "takeover_pair");
+            *plan_name = preflash ? "preflash" : (cache_valid ? "inverse_restore" : "takeover_pair");
             // fast_by_target_ is reused as the inverted frame, then rebuilt.
             for (size_t i = 0; i < mask_bytes; ++i) {
                 fast_by_target_[i] = static_cast<uint8_t>(~fast_by_target_[i]);

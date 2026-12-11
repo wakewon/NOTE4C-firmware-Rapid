@@ -979,7 +979,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
              external_power_present_ ? 1 : 0);
     const bool defer_initial_refresh = scheduler_timer_wake_ || interactive_button_wake ||
                                        restore_retained_frame || quiet_recovery;
-    rawdraw_ui_manager_->Init(lcd, [this, lcd](const rawdraw::Rect&, ui::RefreshIntent intent) {
+    rawdraw_ui_manager_->Init(lcd, [this, lcd](const rawdraw::Rect&, ui::RefreshIntent intent, bool page_change) {
         if (intent != ui::RefreshIntent::FullColor) {
             // Buttons, menus and cursor movement keep the low-latency path.
             // Photo/content changes recover after 10 s; menu-only operations
@@ -993,7 +993,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
             auto menu = Menu::Outside;
             if (rawdraw_ui_manager_->MenuFrameActive())
                 menu = intent == ui::RefreshIntent::FastBwMenuEntry ? Menu::Entry : Menu::Navigation;
-            lcd->RequestFastBwRefresh(recovery_mode, menu);
+            lcd->RequestFastBwRefresh(recovery_mode, menu, page_change);
         } else {
             // Slideshow, sleep and date rollover draw native color directly.
             lcd->RequestUrgentFullRefresh();

@@ -77,10 +77,14 @@ public:
     // with the vendor RAM waveform, then schedule a standard full-color
     // recovery after the idle timeout. (The name predates the black/yellow
     // waveform; callers and intents keep it.)
+    // `preflash`: a manual change of most of the screen. If the glass still
+    // holds native white or red, the update starts with the black/yellow
+    // inverse/restore pair, so the new page does not read through the old one.
     void RequestFastBwRefresh(
         ssd2683_fast_bw::RecoveryMode recovery_mode =
             ssd2683_fast_bw::RecoveryMode::Quality,
-        ssd2683_fast_bw::MenuFrame menu = ssd2683_fast_bw::MenuFrame::Outside);
+        ssd2683_fast_bw::MenuFrame menu = ssd2683_fast_bw::MenuFrame::Outside,
+        bool preflash = false);
     // The async SSD2683 path snapshots the framebuffer, so navigation can keep
     // updating/queuing the latest frame while a fast waveform is in progress.
     bool AllowsInputDuringRefresh() const;
@@ -210,7 +214,7 @@ private:
     bool EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,
                                const char *step);
     void EPD_AbortFastBy();
-    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry);
+    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool preflash_requested);
     // After a full-colour waveform: make the frame the fast refresh's
     // starting state, white and red included.
     void AdoptFullColorFrameAsFastState();
@@ -246,7 +250,7 @@ private:
     bool force_full_refresh_ = false;
     bool fast_bw_refresh_requested_ = false;
     ssd2683_fast_bw::MenuRefreshWindow menu_refresh_window_;  // protected by dirty_mutex
-    bool menu_preflash_requested_ = false;  // sticky until the next framebuffer snapshot
+    bool preflash_requested_ = false;  // sticky until the next framebuffer snapshot
     // The recovery only has something to restore if a FAST_BW refresh actually
     // ran. Without this, any UI change small enough to be skipped still armed
     // the timer, so an idle device ran a full-color waveform every time the

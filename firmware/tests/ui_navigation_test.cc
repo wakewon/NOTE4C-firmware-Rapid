@@ -282,16 +282,16 @@ int main(){
     burst = {};
     burst.Note(1000000);
     assert(burst.deadline == 1110000);
-    using ssd2683_fast_bw::MenuNeedsPreflash;
-    assert(MenuNeedsPreflash(true, false, 0));
+    using ssd2683_fast_bw::NeedsPreflash;
+    assert(NeedsPreflash(true, false, 0));
     for (int pixels = 0; pixels < 256; ++pixels) {
         bool native_color = false;
         for (int shift : {0, 2, 4, 6}) {
             const int pixel = (pixels >> shift) & 3;
             native_color |= pixel == WHITE || pixel == RED;
         }
-        assert(MenuNeedsPreflash(true, true, pixels) == native_color);
-        assert(!MenuNeedsPreflash(false, true, pixels));
+        assert(NeedsPreflash(true, true, pixels) == native_color);
+        assert(!NeedsPreflash(false, true, pixels));
     }
     // Focus must remain distinguishable after white and yellow collapse to the same fast ink.
     auto fast_frame = [&]() {
@@ -337,18 +337,29 @@ int main(){
         render(); const auto unfocused_period=fb;
         last_toggle=0;press(K::kBootClick);assert(!last_toggle && fb!=unfocused_period);
         cal.Init(400,300);cal.ShowResult(20260311,"",false);render();assert(fb==unfocused_period);
+        assert(cal.TakePageChange()); // The result moved the view to its date.
         press(K::kUpClick);press(K::kBootClick);assert(last_toggle==items.back()->id);
         press(K::kDownClick);press(K::kBootClick);assert(last_toggle==items.front()->id);
-        press(K::kBootDoubleClick);assert(cal.BrowsingDates()); auto date_frame=fb;
+        assert(!cal.TakePageChange()); // Cursor moves and checks stay differential updates.
+        press(K::kBootDoubleClick);assert(cal.BrowsingDates() && !cal.TakePageChange()); auto date_frame=fb;
         clock_us+=19000000;assert(!cal.InteractionExpired());
-        press(K::kDownClick);assert(fb!=date_frame);
+        press(K::kDownClick);assert(fb!=date_frame && cal.TakePageChange());
+        const int turned=cal.BrowseDate();assert(turned && turned!=20260311);
         clock_us+=19999999;assert(!cal.InteractionExpired());++clock_us;assert(cal.InteractionExpired());render();
-        assert(!cal.Interacting() && !cal.BrowsingDates());
+        // Idle ends browsing and the cursor, and stays on the date turned to.
+        assert(!cal.Interacting() && !cal.BrowsingDates() && cal.BrowseDate()==turned && !cal.TakePageChange());
         const auto settled=fb;
-        cal.Init(400,300);render();assert(fb==settled);
-        last_toggle=0;press(K::kBootClick);assert(!last_toggle);
-        press(K::kUpLongPress);assert(fb==settled && !cal.Interacting());
-        press(K::kBootDoubleClick);press(K::kBootClick);assert(test_view==((int)v+1)%3 && cal.BrowsingDates());
+        last_toggle=0;press(K::kBootClick);assert(!last_toggle && cal.BrowseDate()==turned);
+        // A voice result shown elsewhere goes back to the user's date, not today.
+        cal.ShowResult(20260320,"已添加",false);assert(cal.BrowseDate()==20260320 && cal.TakePageChange());
+        cal.ClearResult();render();assert(cal.BrowseDate()==turned && fb==settled);
+        press(K::kUpLongPress);assert(fb!=settled && !cal.Interacting() && !cal.BrowseDate() && cal.TakePageChange());
+        const auto today_frame=fb;
+        cal.Init(400,300);render();assert(fb==today_frame); // Opening the planner starts at today.
+        cal.ShowDate(turned);render();assert(fb==settled);  // A retained position redraws the same page.
+        press(K::kUpLongPress);assert(fb==today_frame);
+        press(K::kBootDoubleClick);press(K::kBootClick);
+        assert(test_view==((int)v+1)%3 && cal.BrowsingDates() && cal.TakePageChange());
         press(K::kBootDoubleClick);assert(!cal.BrowsingDates());press(K::kUpLongPress);
     }
     fixture=scheduled; ++version;
