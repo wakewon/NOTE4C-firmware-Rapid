@@ -16,6 +16,7 @@ struct Memo {
 };
 struct MemoState {
     std::vector<Memo> memos;
+    uint32_t retry_id = 0;  // If present, the first row is this session's failed request.
     Activity activity = Activity::Idle;
     uint32_t active_id = 0;
     size_t buffered = 0;  // Live recordings waiting behind the current request, in RAM only.

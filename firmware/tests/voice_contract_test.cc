@@ -28,6 +28,10 @@ void TestTasks() {
            !tasks.front().id);
     assert(voice::contract::ParseTasksResponse(Reply(With(valid, "\"15:00\"", "null")), tasks, error));
     assert(tasks.front().minutes == -1);
+    for (auto fragment : {"提醒我", "提 醒 我", "提醒我参加", "事项标题"}) {
+        assert(!voice::contract::ParseTasksResponse(Reply(With(valid, "取快递", fragment)), tasks, error));
+        assert(tasks.empty() && error == "没听清事项内容，请说完整");
+    }
 
     for (const auto& inner : {With(valid, "2028-02-29", "2027-02-29"), With(valid, "2028-02-29", "明天"),
                               With(valid, "15:00", "24:00"), With(valid, "15:00", "3:00"),
@@ -186,6 +190,13 @@ void TestNamedReopen() {
     assert(ResolveReopen("撤销设计评审的完成状态",tasks,match)==ReopenResult::Matched && match.id==2);
     assert(ResolveReopen("把提交报销撤销",tasks,match)==ReopenResult::Matched && match.id==1);
     assert(ResolveReopen("明天整理报销",tasks,match)==ReopenResult::Other);
+    const auto phrase = "明天下午两点到三点半，提醒我参加《湖畔周刊》的读书会。";
+    assert(ResolveReopen(phrase,tasks,match)==ReopenResult::Other);
+    assert(voice::contract::RequestsAddition(phrase));
+    assert(voice::contract::RequestsAddition("请提 醒 我参加交流活动"));
+    assert(!voice::contract::RequestsAddition("把提交报销改回未完成"));
+    for (auto fragment : {"报销的完成状态", "设计评审的勾选", "撤销报销", "把报销撤销"})
+        assert(ResolveReopen(fragment,tasks,match)==ReopenResult::Ambiguous);
     for (auto command : {"撤销", "撤销刚才的操作", "不要撤销提交报销", "撤销评审纪念日", "撤销全部", "把不存在的事项改回未完成", "撤销这个"})
         assert(ResolveReopen(command,tasks,match)==ReopenResult::Ambiguous);
     tasks.push_back(tasks.front()); tasks.back().id=4; tasks.back().done=false;

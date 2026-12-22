@@ -6,6 +6,7 @@
 
 namespace voice::contract {
 constexpr size_t kMaxTranscriptBytes = 4096;
+bool RequestsAddition(std::string_view transcript);
 enum class ReopenResult { Other, Matched, Ambiguous };
 ReopenResult ResolveReopen(std::string_view transcript, const std::vector<planner::Task>& tasks,
                            planner::Task& match);

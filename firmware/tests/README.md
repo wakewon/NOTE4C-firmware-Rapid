@@ -107,6 +107,29 @@ c++ -std=c++20 -fsanitize=address,undefined '-DALMANAC_DIRECTORY="."' -I main -I
 
 The firmware ships a read-only 2026–2027 snapshot. To reproduce it, compile `scripts/build_almanac_snapshot.cc` in place of `tests/almanac_test.cc` in the command above. The generator accepts one triple per year. Supply the HKO annual text and the corresponding holiday-cn JSON, then redirect the output to `main/assets/almanac/annual.inc`. Both the generator and the device use the same parsers. The HKO text stores lunar dates and all 24 solar terms. Each holiday JSON links to the State Council notice in its `papers` field.
 
+## Quiet speech and voice retries
+
+Run from `firmware/`. The signal checks cover 16 kHz PCM, startup offsets, short knocks,
+steady noise, low-frequency interference, marginal audio passed through unchanged,
+gain limits and clipping. The worker uses a private planner directory, simulated
+audio and service replies, and a manually advanced task queue. It checks that a
+retry preserves the recording ID, reuses a successful transcript and cannot
+delete, complete or reopen a task. No hardware or network access is required.
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined \
+  -I main tests/voice_input_test.cc -o /tmp/note4c_input
+/tmp/note4c_input
+cc -fsanitize=address,undefined -c managed_components/espressif__cjson/cJSON/cJSON.c \
+  -o /tmp/note4c_worker_json.o
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread '-DPLANNER_DIRECTORY="."' \
+  -I tests/host_voice -I tests/host_storage -I tests/host_ui -I tests/stubs -I main \
+  -I managed_components/espressif__cjson/cJSON tests/voice_memos_test.cc \
+  main/common/voice_memos.cc main/common/voice_contract.cc main/common/planner.cc \
+  main/common/planner_store.cc /tmp/note4c_worker_json.o -o /tmp/note4c_voice_worker
+/tmp/note4c_voice_worker
+```
+
 ## Recording and reminder cue PCM
 
 From `firmware/`, run the waveform checks without ESP-IDF:

@@ -10,10 +10,12 @@
 #include "time_zone.h"
 #include "voice_provider.h"
 #include "voice_contract.h"
+#include "voice_input.h"
 #include "voice_settings.h"
 #include "voice_store.h"
 #include "wifi_manager.h"
 
+#include <esp_log.h>
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -63,9 +65,15 @@ struct Job {
     size_t bytes = 0;
     int64_t captured_us = 0;
     bool legacy = false;
+    bool retry = false;
+    bool retryable = false;
+    uint32_t provider_revision = 0;
     bool removed = false;
 };
 
+// One failed submission can be retried explicitly until the next capture
+// or sleep. Never put new recordings or their transcripts in SPIFFS.
+Job pending;
 constexpr size_t kBufferLimit = 2;
 std::deque<Job> queue;
 uint32_t capture_id = 0, processing_id = 0;
@@ -109,6 +117,11 @@ std::string Record(Job& job) {
         // 麦克风和功放共用双工 I2S，丢弃提示音期间可能排入 RX DMA 的帧。
         for (int i = 0; ok && !released.load() && i < AUDIO_CODEC_DMA_DESC_NUM; ++i)
             ok = codec->ReadPcm(pcm, AUDIO_CODEC_DMA_FRAME_NUM);
+    } else {
+        // Without a cue, the first ~100 ms after powering the ES8311 can
+        // still be at full scale. Let it settle before signaling readiness.
+        for (int i = 1; ok && !released.load() && i < 6; ++i)
+            ok = codec->ReadPcm(pcm, block);
     }
     const bool started = ok && !released.load();
     if (started) Board::GetInstance().FlashActivityLed();
@@ -153,15 +166,35 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
             return "转写保存失败，请重试";
         ProviderConfig config;
         std::string error;
+        const bool replay = job.legacy || job.retry;
+        bool clear_audio = false;
+        if (!replay && job.wav) {
+            constexpr auto prefix = sizeof(store::WavHeader);
+            static_assert(store::kRate == 16000);
+            auto* pcm = reinterpret_cast<int16_t*>(job.wav.get() + prefix);
+            auto levels = input::Prepare({pcm, (job.bytes - prefix) / sizeof(int16_t)});
+            ESP_LOGI("VoiceMemo", "capture ms=%d floor=%d active=%d gain=%d edits=%d",
+                     memo.duration_ms, levels.floor, levels.active, levels.gain, levels.ClearForEdits());
+            if (!levels.Usable()) return "声音太小或噪声过大，请靠近再说";
+            clear_audio = levels.ClearForEdits();
+        }
         bool provider_ready = false;
         auto connect = [&] {
             if (provider_ready) return true;
+            const auto config_revision = ProviderConfigRevision();
             if (!LoadProviderConfig(config, error)) {
                 if (error.empty()) error = "请先配置语音服务";
                 return false;
             }
+            if (config_revision != ProviderConfigRevision() ||
+                (job.retry && job.provider_revision != config_revision)) {
+                error = "语音服务已变更，请重新录音";
+                return false;
+            }
+            job.provider_revision = config_revision;
             SetActivity(Activity::Connecting);
             if (Application::GetInstance().WaitForVoiceConnection(config.allow_lan_mock, 30000) != Application::VoiceConnection::Ready) {
+                job.retryable = true;
                 error = "Wi-Fi 未连接，请检查网络后再试";
                 return false;
             }
@@ -173,7 +206,10 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
             SetActivity(Activity::Transcribing);
             if (job.legacy && !store::LoadAudio(memo, job.wav, job.bytes)) return "无法读取原有录音";
             std::string text;
-            if (!Transcribe(config, job.wav.get(), job.bytes, text, error)) return error.empty() ? "转写失败" : error;
+            if (!Transcribe(config, job.wav.get(), job.bytes, text, error)) {
+                job.retryable = true;
+                return error.empty() ? "转写失败" : "转写失败 · " + error;
+            }
             job.wav.reset();
             if (job.legacy && !store::RetainTranscript(memo, text)) return "转写保存失败，请重试";
             memo.transcript = std::move(text);
@@ -184,8 +220,15 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
         if (!planner::ReadTasks(tasks, &current_revision)) return "日程存储不可用，请重试";
         if (!connect()) return error;
         SetActivity(Activity::Extracting);
+        // A replay may refer to a completely different task list. Enforce
+        // the same limit for local commands and model-selected completions.
+        const bool addition = contract::RequestsAddition(memo.transcript);
+        const char* blocked = replay ? "重试仅可新增，修改原事项请重新录音" :
+            !clear_audio ? "声音不清，未修改原事项，请靠近再说" :
+            addition ? "新增和修改请分开说，原事项未改动" : nullptr;
         std::string name;
         if (contract::DeleteCommand(memo.transcript, name)) {
+            if (blocked) return blocked;
             uint32_t calendar_revision;
             if (!outlook::AppendCached(tasks, calendar_revision, time_zone::OffsetMinutes()))
                 return "日历读取失败，请再试";
@@ -198,9 +241,6 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
                 return "事项正在同步，请稍后再说";
             if (planner::Revision() != current_revision || outlook::Revision() != calendar_revision)
                 return "事项已变化，请核对后再说";
-            // Consume an explicitly retried legacy command before deleting. A reset must
-            // never apply the same words to a different, newly created item with that name.
-            if (job.legacy && !store::Remove(memo)) return "原有备忘无法清理，未执行删除";
             if (!match->cal_scope && !match->event_key.empty()) {
                 const auto key = official::JobId(Board::GetInstance().GetUuid(), memo.id);
                 const auto command = "{\"op\":\"delete\",\"job\":" + contract::JsonString(key) +
@@ -218,6 +258,7 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
         const auto command = contract::ResolveReopen(memo.transcript, tasks, target);
         if (command == contract::ReopenResult::Ambiguous) return "请说出要恢复的唯一事项名称";
         if (command == contract::ReopenResult::Matched) {
+            if (blocked) return blocked;
             const bool was_done = target.done;
             target.done = false;
             const auto result = planner::ChangeTask(planner::Operation::Check, target, current_revision);
@@ -236,14 +277,19 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
         // The model may also be told that something on this day is done. It
         // sees the day's unfinished items, numbered, and may only name those.
         std::vector<planner::Task> open;
-        for (const auto* task : planner::TasksOnDate(tasks, date)) {
-            if (task->kind != planner::ItemKind::Holiday && !task->done && open.size() < kMaxListedTasks)
-                open.push_back(*task);
+        if (!blocked) {
+            for (const auto* task : planner::TasksOnDate(tasks, date)) {
+                if (task->kind != planner::ItemKind::Holiday && !task->done && open.size() < kMaxListedTasks)
+                    open.push_back(*task);
+            }
         }
         Intent intent;
-        if (!ExtractIntent(config, memo.transcript, date, local.tm_hour * 60 + local.tm_min, open, intent, error))
-            return error.empty() ? "时间不明确，请重新录制或手动添加" : error;
+        if (!ExtractIntent(config, memo.transcript, date, local.tm_hour * 60 + local.tm_min, open, intent, error)) {
+            job.retryable = true;
+            return error.empty() ? "日程解析失败，请重新录制" : "日程解析失败 · " + error;
+        }
         if (!intent.complete.empty()) {
+            if (blocked) return blocked;
             const auto result = planner::CompleteTasks(intent.complete);
             if (result == planner::Result::Missing || result == planner::Result::Conflict)
                 return "待办已在别处修改，请重试";
@@ -270,6 +316,7 @@ std::string Process(Job& job, std::string& saved_notice, std::vector<planner::Ta
 }
 
 void BeginBurst() {
+    pending = {};
     if (busy.load()) return;
     finished_count = failed_count = 0;
     first_error.clear();
@@ -324,6 +371,10 @@ void Work(void*) {
         } catch (const std::bad_alloc&) {
             error = "处理内存不足，请稍后再试";
         }
+        ESP_LOGI("VoiceMemo", "source=%s result=%s",
+                 job.legacy ? "legacy" : job.retry ? "retry" : "live",
+                 !error.empty() ? "failed" : job.removed ? "delete" : !completed ? "add" :
+                 !added.empty() && added.front().done ? "complete" : "reopen");
         Application::GetInstance().NoticeVoiceNetworkWork();
         std::lock_guard lock(mutex);
         if (job.legacy) loaded = false;  // Reload the durable transcript or removal.
@@ -332,6 +383,8 @@ void Work(void*) {
             state.completed = completed;
             state.removed = job.removed;
             state.last_saved_memo = job.memo.id;
+        } else if (job.retryable && !job.legacy && !job.retry && !finished_count && !capture_id && queue.empty()) {
+            pending = std::move(job);
         }
         Report(error, notice);
     }
@@ -388,7 +441,16 @@ void Capture(void*) {
 }
 }  // namespace
 
-MemoState GetMemoState() { std::lock_guard lock(mutex); Load(); return state; }
+MemoState GetMemoState() {
+    std::lock_guard lock(mutex);
+    Load();
+    auto snapshot = state;
+    if (pending.memo.id) {
+        snapshot.retry_id = pending.memo.id;
+        snapshot.memos.insert(snapshot.memos.begin(), pending.memo);
+    }
+    return snapshot;
+}
 uint32_t MemoRevision() { return revision.load(); }
 bool MemoBusy() { return busy.load() || reminder_audio.load(); }
 bool MemoWorkerBusy() { return busy.load(); }
@@ -405,7 +467,7 @@ bool StartRecording() {
     if (queue.size() >= kBufferLimit) { Notice("录音缓冲已满，请等一条处理完成"); return false; }
     uint32_t id;
     do { id = esp_random(); }
-    while (!id || id == processing_id || Find(id) != state.memos.end() || planner::MemoRecorded(id) ||
+    while (!id || id == pending.memo.id || id == processing_id || Find(id) != state.memos.end() || planner::MemoRecorded(id) ||
            std::any_of(queue.begin(), queue.end(), [id](const Job& job) { return job.memo.id == id; }));
     BeginBurst();
     capture_id = id;
@@ -423,12 +485,18 @@ void FinishRecording() { released.store(true); }
 
 bool RetryMemo(uint32_t id) {
     std::lock_guard lock(mutex);
-    if (busy.load() || !Load()) return false;
-    auto item = Find(id);
-    if (item == state.memos.end()) { Notice("找不到这条备忘"); return false; }
+    if (busy.load() || !id) return false;
     Job job;
-    job.memo = *item;
-    job.legacy = true;
+    if (id == pending.memo.id) {
+        job = std::move(pending);
+        job.retry = true;
+    } else {
+        if (!Load()) return false;
+        auto item = Find(id);
+        if (item == state.memos.end()) { Notice("找不到这条备忘"); return false; }
+        job.memo = *item;
+        job.legacy = true;
+    }
     BeginBurst();
     if (Enqueue(std::move(job))) return true;
     Report("无法提交语音，请重试", {});
@@ -448,7 +516,13 @@ void ReleaseReminderAudio() {
 
 bool DeleteMemo(uint32_t id) {
     std::lock_guard lock(mutex);
-    if (busy.load() || !Load()) return false;
+    if (busy.load() || !id) return false;
+    if (id == pending.memo.id) {
+        pending = {};
+        Notice("已丢弃本次录音");
+        return true;
+    }
+    if (!Load()) return false;
     auto it = Find(id);
     if (it == state.memos.end()) return false;
     if (!store::Remove(*it)) {

@@ -408,6 +408,18 @@ static std::string CompactTitle(View input) {
     return out;
 }
 
+bool RequestsAddition(View transcript) {
+    const auto compact = CompactTitle(transcript);
+    View text(compact);
+    for (View word : {"提醒我", "提醒一下我", "帮我记"})
+        if (text.find(word) != View::npos) return true;
+    for (View prefix : {"请", "帮我"})
+        if (text.starts_with(prefix)) text.remove_prefix(prefix.size());
+    for (View word : {"添加", "新增", "新建", "明天", "后天"})
+        if (text.starts_with(word)) return true;
+    return false;
+}
+
 bool DeleteCommand(View transcript, std::string& target) {
     const std::string compact = CompactTitle(transcript);
     View text(compact);
@@ -457,11 +469,13 @@ ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& ta
     if (name.starts_with("请")) name.remove_prefix(View("请").size());
     if (name.starts_with("帮我")) name.remove_prefix(View("帮我").size());
     bool command = false;
+    bool explicit_state = false;
     const bool names_target = name.starts_with("把") || name.starts_with("将");
     for (auto prefix : {View("取消勾选"), View("撤销勾选"), View("撤销完成"), View("撤销")}) {
         if (name.starts_with(prefix)) {
             name.remove_prefix(prefix.size());
             command = true;
+            explicit_state = prefix != "撤销";
             break;
         }
     }
@@ -469,8 +483,11 @@ ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& ta
     for (auto suffix : {View("的完成状态"), View("的完成标记"), View("的勾选"), View("改回未完成"),
                         View("恢复为未完成"), View("标记为未完成"), View("改为未完成"), View("取消勾选")}) {
         if (name.ends_with(suffix)) {
+            // “报销的完成状态” can be a fragment or a question, not an undo.
+            if (suffix.starts_with("的") && !command) return ReopenResult::Ambiguous;
             name.remove_suffix(suffix.size());
             command = true;
+            explicit_state = true;
             break;
         }
     }
@@ -503,7 +520,7 @@ ReopenResult ResolveReopen(View transcript, const std::vector<planner::Task>& ta
             exact = &t;
             ++exact_count;
         }
-        if (name.size() >= 4 && title.find(name) != std::string::npos) {
+        if (explicit_state && name.size() >= 4 && title.find(name) != std::string::npos) {
             partial = &t;
             ++partial_count;
         }
@@ -641,6 +658,12 @@ bool ParseIntentResponse(const std::string& body, const std::vector<planner::Tas
     for (const auto* item = items->child; item; item = item->next) {
         planner::Task task;
         if (!ReadItem(item, task)) return false;
+        const auto title = CompactTitle(task.title);
+        if (title == "提醒我" || title == "提醒" || title == "提醒一下" || title == "提醒我参加" ||
+            title == "事项标题") {
+            error = "没听清事项内容，请说完整";
+            return false;
+        }
         const bool duplicate = std::any_of(parsed.begin(), parsed.end(), [&](const planner::Task &previous) {
             return previous.kind == task.kind && previous.undated == task.undated &&
                    previous.title == task.title && previous.date == task.date &&

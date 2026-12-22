@@ -177,9 +177,11 @@ void VoiceMemoRenderer::Reload() {
     revision_ = voice::MemoRevision();
     const bool was_busy = state_.activity != Activity::Idle;
     const auto old_saved = state_.last_saved_memo;
+    const auto old_retry = state_.retry_id;
     state_ = voice::GetMemoState();
     loaded_ = true;
-    if (state_.activity == Activity::Recording || was_busy || !Selected()) {
+    if (state_.activity == Activity::Recording || was_busy || !Selected() ||
+        (state_.retry_id && state_.retry_id != old_retry)) {
         screen_ = Screen::List;
         selected_id_ = state_.memos.empty() ? 0 : state_.memos.front().id;
     }
@@ -196,7 +198,7 @@ std::vector<VoiceMemoRenderer::Action> VoiceMemoRenderer::Actions() const {
 
 const char* VoiceMemoRenderer::ActionLabel(Action action) {
     switch (action) {
-        case Action::Retry: return "立即联网处理";
+        case Action::Retry: return "联网重试（仅新增）";
         case Action::Read: return "查看转写全文";
         case Action::Delete: return "删除这条备忘";
     }
@@ -292,6 +294,7 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
     }
     c.Text(48, 14, "语音备忘", WHITE);
     const std::string pending = state_.buffered ? "排队 " + std::to_string(state_.buffered) :
+        state_.retry_id ? "本条可重试" :
         state_.memos.empty() ? "" : "原有备忘 " + std::to_string(state_.memos.size());
     c.Right(390, 14, pending, YELLOW);
     DrawHeaderStatus(fb, w, h, pending.empty() ? 390 : 376 - MeasureTextWidth(pending.c_str(), &planner_pixel_16), 9, indicators_);
@@ -340,22 +343,26 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
             for (int i = start; i < std::min<int>(start + 3, state_.memos.size()); ++i) {
                 const auto& row = state_.memos[i];
                 const bool text = !row.transcript.empty();
+                const bool recent = row.id == state_.retry_id;
                 Row(c, 124 + 42 * (i - start), 41, text ? FirstLine(row.transcript, 232) : Recorded(row),
-                    text ? "原有转写" : "原有录音", i == index);
+                    recent ? "本条 · BOOT" : text ? "原有转写" : "原有录音", i == index);
             }
             show_notice("原有备忘可立即处理或删除。");
         }
     } else if (screen_ == Screen::Actions) {
         const auto actions = Actions();
         action_index_ = std::clamp(action_index_, 0, int(actions.size()) - 1);
-        Band(c, stamp + (memo->duration_ms ? "   " + Duration(*memo) : ""), std::to_string(action_index_ + 1) + " / " + std::to_string(actions.size()));
+        const bool recent = memo->id == state_.retry_id;
+        Band(c, (recent ? "本条 " : "原有 ") + stamp + (memo->duration_ms ? "   " + Duration(*memo) : ""),
+             std::to_string(action_index_ + 1) + " / " + std::to_string(actions.size()));
         const int start = std::max(0, action_index_ - 3);
         for (int i = start; i < std::min<int>(start + 4, actions.size()); ++i) {
             const auto action = actions[i];
             const bool online = action == Action::Retry;
             Row(c, 78 + (i - start) * 37, 36, ActionLabel(action), online ? "联网" : "", i == action_index_);
         }
-        show_notice("时间不明确时可重新录制，或在网页手动添加。");
+        c.Text(16, 209, recent ? "可重试一次，重新录音将丢弃本条。" : "这是原有备忘，请核对录音时间。");
+        show_notice("修改已有事项请重新录音。");
     } else if (screen_ == Screen::Transcript) {
         const auto lines = Lines(memo->transcript, 374);
         const int pages = (int(lines.size()) + kLinesPerPage - 1) / kLinesPerPage;
@@ -367,7 +374,7 @@ void VoiceMemoRenderer::Render(uint8_t* fb, int w, int h) {
         Band(c, "删除备忘", "不可撤销");
         c.Fill(9, 89, 5, 98, RED);
         c.Text(28, 96, stamp);
-        c.Text(28, 130, "删除这条原有录音或转写？");
+        c.Text(28, 130, "删除这条录音或转写？");
         if (!state_.notice.empty()) c.Text(18, 192, FirstLine(state_.notice, 366));
         Choice(c, confirm_, "删除备忘");
     }
